@@ -59,21 +59,27 @@ function collectMedia(node, out) {
   }
 }
 
-async function parseViaSaver(url) {
+async function parseViaSaver(url, farmat) {
   // YouTube 走专用下载端点 /api/youtube-api（参数名官方就拼作 farmat），文件直链在返回的 url 字段
   if (/(youtube\.com|youtu\.be)/i.test(url)) {
-    const r = await fetch(`${SAVER_BASE}/api/youtube-api?url=${encodeURIComponent(url)}&farmat=720`, {
+    const ALLOWED = ['144', '240', '360', '480', '720', '1080', '1440', '2160', 'mp3'];
+    const f = ALLOWED.includes(String(farmat)) ? String(farmat) : '1080';
+    const r = await fetch(`${SAVER_BASE}/api/youtube-api?url=${encodeURIComponent(url)}&farmat=${f}`, {
       headers: { 'x-api-key': SAVER_KEY, 'Accept': 'application/json' },
     });
     const d = await r.json().catch(() => null);
     if (!r.ok || !d || d.error) throw new Error('HTTP ' + r.status + (d && d.message ? '：' + d.message : ''));
     const out = [];
-    if (typeof d.url === 'string' && /^https?:\/\//i.test(d.url)) out.push({ url: d.url, type: 'video' });
-    if (typeof d.download_url === 'string' && /^https?:\/\//i.test(d.download_url)) out.push({ url: d.download_url, type: 'video' });
-    collectMedia(d, out);
-    const seen = new Set(); const media = out.filter(m => !seen.has(m.url) && seen.add(m.url));
-    if (!media.length) throw new Error('付费解析通道没有返回媒体');
-    return media;
+    if (typeof d.url === 'string' && /^https?:\/\//i.test(d.url)) out.push({ url: d.url, type: f === 'mp3' ? 'audio' : 'video' });
+    if (typeof d.download_url === 'string' && /^https?:\/\//i.test(d.download_url) && d.download_url !== d.url) out.push({ url: d.download_url, type: f === 'mp3' ? 'audio' : 'video' });
+    // 视频模式附带封面图（thumb 字段不在 collectMedia 的收集范围内，单独取）
+    if (f !== 'mp3') {
+      const th = d.thumb || d.thumbnail || (Array.isArray(d.thumbnails) ? (d.thumbnails[0] && (d.thumbnails[0].url || d.thumbnails[0])) : null);
+      if (typeof th === 'string' && /^https?:\/\//i.test(th) && !out.find(m => m.url === th)) out.push({ url: th, type: 'image' });
+    }
+    if (!out.length) throw new Error('付费解析通道没有返回媒体');
+    console.log('[parse] youtube farmat=' + f + ' n=' + out.length, out.map(x => x.type).join(','));
+    return out;
   }
   const r = await fetch(`${SAVER_BASE}/api/all-in-one-downloader-api?url=${encodeURIComponent(url)}`, {
     headers: { 'x-api-key': SAVER_KEY, 'Accept': 'application/json' },
@@ -92,7 +98,7 @@ async function parseViaSaver(url) {
   return media;
 }
 
-async function parseMedia(url) {
+async function parseMedia(url, farmat) {
   if (!/^https?:\/\//i.test(url)) throw new Error('链接格式不对');
   // 直链媒体
   if (/\.(mp4|mov|m4v|webm|jpg|jpeg|png|webp|gif|heic)(\?|$)/i.test(url)) {
@@ -103,7 +109,7 @@ async function parseMedia(url) {
   // 海外平台：先走付费解析通道，失败回落
   let saverMsg = '';
   if (SAVER_KEY && SAVER_HOSTS.test(url)) {
-    try { const m = await parseViaSaver(url); console.log('[parse] via=saver ok n=' + m.length, m.map(x => x.type + ':' + x.url.slice(0, 60)).join(' | ')); return m; }
+    try { const m = await parseViaSaver(url, farmat); console.log('[parse] via=saver ok n=' + m.length, m.map(x => x.type + ':' + x.url.slice(0, 60)).join(' | ')); return m; }
     catch (e) { saverMsg = e.message || ''; console.log('[parse] via=saver FAIL', saverMsg); /* 回落到免费解析 */ }
   }
   const res = await fetch(url, {
@@ -191,7 +197,7 @@ const server = http.createServer(async (req, res) => {
       if (v.error) return json(res, v.code, { ok: false, error: v.error, daysLeft: v.daysLeft ?? null });
       if (!v.card.activatedAt) return json(res, 403, { ok: false, error: '卡密尚未激活，请先激活' });
       try {
-        const media = await parseMedia(String(b.url || ''));
+        const media = await parseMedia(String(b.url || ''), String(b.farmat || ''));
         v.card.useCount++; v.card.lastUsedAt = new Date().toISOString(); saveData(data);
         return json(res, 200, { ok: true, media, daysLeft: daysLeftOf(v.card), expiresAt: v.card.expiresAt });
       } catch (e) { return json(res, 422, { ok: false, error: e.message }); }
