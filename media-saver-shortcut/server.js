@@ -35,12 +35,58 @@ function validateCard(body) {
   return { card };
 }
 
+// ===== 付费解析通道（SaverAPI）：海外平台优先走它，失败自动回落到下面的免费解析 =====
+const SAVER_KEY = process.env.SAVERAPI_KEY || '';
+const SAVER_BASE = process.env.SAVERAPI_BASE || 'https://saverapi.net';
+const SAVER_HOSTS = /(youtube\.com|youtu\.be|instagram\.com|tiktok\.com|facebook\.com|fb\.watch|twitter\.com|x\.com|threads\.net|threads\.com)/i;
+
+function collectMedia(node, out) {
+  if (!node || out.length >= 10) return;
+  if (typeof node === 'string') {
+    if (/^https?:\/\//i.test(node) && /\.(mp4|mov|m4v|webm|jpg|jpeg|png|webp|gif|heic)(\?|$)/i.test(node))
+      out.push({ url: node, type: /\.(mp4|mov|m4v|webm)(\?|$)/i.test(node) ? 'video' : 'image' });
+    return;
+  }
+  if (Array.isArray(node)) { node.forEach(n => collectMedia(n, out)); return; }
+  if (typeof node === 'object') {
+    const t = String(node.type || node.format || '').toLowerCase();
+    const u = node.download_url || node.url || node.link || node.video_url || node.image_url;
+    if (typeof u === 'string' && /^https?:\/\//i.test(u) && !/scontent.*(jpg|png)|thumb|poster/i.test(u + ' ' + (node.quality || '')) || (typeof u === 'string' && node.download_url === u)) {
+      if (/\.(mp4|mov|m4v|webm)(\?|$)/i.test(u) || t.includes('video')) out.push({ url: u, type: 'video' });
+      else if (/\.(jpg|jpeg|png|webp|gif|heic)(\?|$)/i.test(u) || t.includes('image') || t.includes('photo')) out.push({ url: u, type: 'image' });
+    }
+    ['medias', 'media', 'downloads', 'links', 'results', 'data'].forEach(k => { if (node[k]) collectMedia(node[k], out); });
+  }
+}
+
+async function parseViaSaver(url) {
+  const r = await fetch(`${SAVER_BASE}/api/all-in-one-downloader-api?url=${encodeURIComponent(url)}`, {
+    headers: { 'x-api-key': SAVER_KEY, 'Accept': 'application/json' },
+  });
+  const d = await r.json().catch(() => null);
+  if (!d || d.error) throw new Error('付费解析通道失败');
+  const out = [];
+  collectMedia(d, out);
+  // 主下载链接优先（文档标准字段 download_url）
+  if (typeof d.download_url === 'string' && /^https?:\/\//i.test(d.download_url)) {
+    const t = String(d.type || '').toLowerCase().includes('image') ? 'image' : 'video';
+    if (!out.find(m => m.url === d.download_url)) out.unshift({ url: d.download_url, type: t });
+  }
+  const seen = new Set(); const media = out.filter(m => !seen.has(m.url) && seen.add(m.url));
+  if (!media.length) throw new Error('付费解析通道没有返回媒体');
+  return media;
+}
+
 async function parseMedia(url) {
   if (!/^https?:\/\//i.test(url)) throw new Error('链接格式不对');
   // 直链媒体
   if (/\.(mp4|mov|m4v|webm|jpg|jpeg|png|webp|gif|heic)(\?|$)/i.test(url)) {
     const isVideo = /\.(mp4|mov|m4v|webm)(\?|$)/i.test(url);
     return [{ url, type: isVideo ? 'video' : 'image' }];
+  }
+  // 海外平台：先走付费解析通道，失败回落
+  if (SAVER_KEY && SAVER_HOSTS.test(url)) {
+    try { return await parseViaSaver(url); } catch (e) { /* 回落到免费解析 */ }
   }
   const res = await fetch(url, {
     redirect: 'follow',
@@ -97,7 +143,7 @@ const server = http.createServer(async (req, res) => {
   const u = new URL(req.url, 'http://x');
   try {
     if (req.method === 'GET' && u.pathname === '/admin') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(ADMIN_HTML); }
-    if (req.method === 'GET' && u.pathname === '/') return json(res, 200, { ok: true, service: 'media-saver-card-server' });
+    if (req.method === 'GET' && u.pathname === '/') return json(res, 200, { ok: true, service: 'media-saver-card-server', saverApi: !!SAVER_KEY });
 
     if (req.method === 'POST' && u.pathname === '/api/activate') {
       const b = await readBody(req); const card = findCard(b.card);
