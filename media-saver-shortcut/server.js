@@ -60,11 +60,26 @@ function collectMedia(node, out) {
 }
 
 async function parseViaSaver(url) {
+  // YouTube 走专用下载端点 /api/youtube-api（参数名官方就拼作 farmat），文件直链在返回的 url 字段
+  if (/(youtube\.com|youtu\.be)/i.test(url)) {
+    const r = await fetch(`${SAVER_BASE}/api/youtube-api?url=${encodeURIComponent(url)}&farmat=720`, {
+      headers: { 'x-api-key': SAVER_KEY, 'Accept': 'application/json' },
+    });
+    const d = await r.json().catch(() => null);
+    if (!r.ok || !d || d.error) throw new Error('HTTP ' + r.status + (d && d.message ? '：' + d.message : ''));
+    const out = [];
+    if (typeof d.url === 'string' && /^https?:\/\//i.test(d.url)) out.push({ url: d.url, type: 'video' });
+    if (typeof d.download_url === 'string' && /^https?:\/\//i.test(d.download_url)) out.push({ url: d.download_url, type: 'video' });
+    collectMedia(d, out);
+    const seen = new Set(); const media = out.filter(m => !seen.has(m.url) && seen.add(m.url));
+    if (!media.length) throw new Error('付费解析通道没有返回媒体');
+    return media;
+  }
   const r = await fetch(`${SAVER_BASE}/api/all-in-one-downloader-api?url=${encodeURIComponent(url)}`, {
     headers: { 'x-api-key': SAVER_KEY, 'Accept': 'application/json' },
   });
   const d = await r.json().catch(() => null);
-  if (!d || d.error) throw new Error('付费解析通道失败');
+  if (!r.ok || !d || d.error) throw new Error('HTTP ' + r.status + (d && d.message ? '：' + d.message : ''));
   const out = [];
   collectMedia(d, out);
   // 主下载链接优先（文档标准字段 download_url）
@@ -85,8 +100,9 @@ async function parseMedia(url) {
     return [{ url, type: isVideo ? 'video' : 'image' }];
   }
   // 海外平台：先走付费解析通道，失败回落
+  let saverMsg = '';
   if (SAVER_KEY && SAVER_HOSTS.test(url)) {
-    try { return await parseViaSaver(url); } catch (e) { /* 回落到免费解析 */ }
+    try { return await parseViaSaver(url); } catch (e) { saverMsg = e.message || ''; /* 回落到免费解析 */ }
   }
   const res = await fetch(url, {
     redirect: 'follow',
@@ -109,7 +125,7 @@ async function parseMedia(url) {
   }
   const image = pick(/property="og:image"[^>]*content="([^"]+)"/i) || pick(/content="([^"]+)"[^>]*property="og:image/i);
   if (image && !out.length) out.push({ url: image, type: 'image' });
-  if (!out.length) throw new Error('这个链接没解析到可保存的媒体（平台可能拦截或需要登录），请换分享链接重试');
+  if (!out.length) throw new Error('这个链接没解析到可保存的媒体（平台可能拦截或需要登录），请换分享链接重试' + (saverMsg ? '｜付费通道返回：' + saverMsg : ''));
   return out;
 }
 
