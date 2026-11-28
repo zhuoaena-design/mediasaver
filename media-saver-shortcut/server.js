@@ -97,12 +97,14 @@ async function parseMedia(url) {
   // 直链媒体
   if (/\.(mp4|mov|m4v|webm|jpg|jpeg|png|webp|gif|heic)(\?|$)/i.test(url)) {
     const isVideo = /\.(mp4|mov|m4v|webm)(\?|$)/i.test(url);
+    console.log('[parse] via=direct', url.slice(0, 100));
     return [{ url, type: isVideo ? 'video' : 'image' }];
   }
   // 海外平台：先走付费解析通道，失败回落
   let saverMsg = '';
   if (SAVER_KEY && SAVER_HOSTS.test(url)) {
-    try { return await parseViaSaver(url); } catch (e) { saverMsg = e.message || ''; /* 回落到免费解析 */ }
+    try { const m = await parseViaSaver(url); console.log('[parse] via=saver ok n=' + m.length, m.map(x => x.type + ':' + x.url.slice(0, 60)).join(' | ')); return m; }
+    catch (e) { saverMsg = e.message || ''; console.log('[parse] via=saver FAIL', saverMsg); /* 回落到免费解析 */ }
   }
   const res = await fetch(url, {
     redirect: 'follow',
@@ -125,7 +127,8 @@ async function parseMedia(url) {
   }
   const image = pick(/property="og:image"[^>]*content="([^"]+)"/i) || pick(/content="([^"]+)"[^>]*property="og:image/i);
   if (image && !out.length) out.push({ url: image, type: 'image' });
-  if (!out.length) throw new Error('这个链接没解析到可保存的媒体（平台可能拦截或需要登录），请换分享链接重试' + (saverMsg ? '｜付费通道返回：' + saverMsg : ''));
+  if (!out.length) { console.log('[parse] via=og FAIL', url.slice(0, 100)); throw new Error('这个链接没解析到可保存的媒体（平台可能拦截或需要登录），请换分享链接重试' + (saverMsg ? '｜付费通道返回：' + saverMsg : '')); }
+  console.log('[parse] via=og ok n=' + out.length, out.map(x => x.type + ':' + x.url.slice(0, 60)).join(' | '));
   return out;
 }
 
