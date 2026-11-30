@@ -12,8 +12,40 @@ function loadData() {
   try { return JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')); }
   catch { return { adminPassHash: null, cards: [] }; }
 }
-function saveData(d) { fs.writeFileSync(DATA_FILE, JSON.stringify(d, null, 2)); }
-let data = loadData();
+// ===== 数据存储：优先 Upstash Redis（云端，部署/休眠/重启都不丢）；没配 Redis 时才落本地文件。
+// 教训（2026-11-30 实锤）：Render 免费版的本地磁盘不可靠，服务休眠醒来后 data.json 会回退，
+// 激活记录被回退没了两次。卖卡数据必须外置，服务器本身保持无状态。
+const REDIS_URL = process.env.UPSTASH_REDIS_REST_URL || '';
+const REDIS_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN || '';
+const USE_REDIS = !!(REDIS_URL && REDIS_TOKEN);
+let redisReady = false;
+let data = { adminPassHash: null, cards: [] };
+async function redisCmd(cmd) {
+  const r = await fetch(REDIS_URL, { method: 'POST', headers: { 'Authorization': 'Bearer ' + REDIS_TOKEN, 'Content-Type': 'application/json' }, body: JSON.stringify(cmd) });
+  const d = await r.json().catch(() => null);
+  if (!r.ok || !d || d.error) throw new Error('redis HTTP ' + r.status + (d && d.error ? ' ' + d.error : ''));
+  return d.result;
+}
+async function initData() {
+  if (USE_REDIS) {
+    try {
+      const raw = await redisCmd(['GET', 'mediasaver:data']);
+      if (raw) { const p = JSON.parse(raw); if (p && Array.isArray(p.cards)) data = p; }
+      redisReady = true;
+      console.log('[data] redis loaded, cards=' + data.cards.length);
+      return;
+    } catch (e) { console.log('[data] redis load FAIL, fallback to file:', e.message); }
+  }
+  data = loadData();
+  console.log('[data] file loaded, cards=' + (data.cards || []).length);
+}
+function saveData(d) {
+  if (USE_REDIS && redisReady) {
+    redisCmd(['SET', 'mediasaver:data', JSON.stringify(d)]).catch(e => console.log('[data] redis save FAIL', e.message));
+    return;
+  }
+  try { fs.writeFileSync(DATA_FILE, JSON.stringify(d, null, 2)); } catch {}
+}
 
 const sha = s => crypto.createHash('sha256').update(String(s)).digest('hex');
 const genKey = () => {
@@ -40,22 +72,42 @@ const SAVER_KEY = process.env.SAVERAPI_KEY || '';
 const SAVER_BASE = process.env.SAVERAPI_BASE || 'https://saverapi.net';
 const SAVER_HOSTS = /(youtube\.com|youtu\.be|instagram\.com|tiktok\.com|facebook\.com|fb\.watch|twitter\.com|x\.com|threads\.net|threads\.com)/i;
 
+const isVideoUrl = u => /\.(mp4|mov|m4v|webm|mkv)(\?|&|$)/i.test(u);
+const isImageUrl = u => /\.(jpe?g|png|webp|gif|heic|avif)(\?|&|$)/i.test(u);
+
+// 通用媒体收集器：递归扫解析服务的返回 JSON，把视频/图片直链都收齐（图文、轮播一张不漏）
+// 注意：不要按域名/缩略图字样排除 scontent 等 CDN 链接——Instagram 的帖子原图本身就托管在 scontent 上，排掉等于把正文图片排没了
 function collectMedia(node, out) {
-  if (!node || out.length >= 10) return;
+  if (!node || out.length >= 20) return;
   if (typeof node === 'string') {
-    if (/^https?:\/\//i.test(node) && /\.(mp4|mov|m4v|webm|jpg|jpeg|png|webp|gif|heic)(\?|$)/i.test(node))
-      out.push({ url: node, type: /\.(mp4|mov|m4v|webm)(\?|$)/i.test(node) ? 'video' : 'image' });
+    if (/^https?:\/\//i.test(node) && (isVideoUrl(node) || isImageUrl(node)))
+      out.push({ url: node, type: isVideoUrl(node) ? 'video' : 'image' });
     return;
   }
   if (Array.isArray(node)) { node.forEach(n => collectMedia(n, out)); return; }
   if (typeof node === 'object') {
-    const t = String(node.type || node.format || '').toLowerCase();
-    const u = node.download_url || node.url || node.link || node.video_url || node.image_url;
-    if (typeof u === 'string' && /^https?:\/\//i.test(u) && !/scontent.*(jpg|png)|thumb|poster/i.test(u + ' ' + (node.quality || '')) || (typeof u === 'string' && node.download_url === u)) {
-      if (/\.(mp4|mov|m4v|webm)(\?|$)/i.test(u) || t.includes('video')) out.push({ url: u, type: 'video' });
-      else if (/\.(jpg|jpeg|png|webp|gif|heic)(\?|$)/i.test(u) || t.includes('image') || t.includes('photo')) out.push({ url: u, type: 'image' });
+    const t = String(node.type || node.format || node.media_type || '').toLowerCase();
+    // Instagram 风格的版本列表（video_versions / image_versions2.candidates）：按分辨率取最大的一档（原图/最高清）
+    const versionLists = [
+      { arr: node.video_versions, kind: 'video' },
+      { arr: node.image_versions2 && node.image_versions2.candidates, kind: 'image' },
+      { arr: node.image_versions && node.image_versions.candidates, kind: 'image' },
+      { arr: Array.isArray(node.candidates) ? node.candidates : null, kind: isVideoUrl(String((node.candidates || [{}])[0].url || '')) ? 'video' : 'image' },
+    ];
+    for (const vl of versionLists) {
+      if (Array.isArray(vl.arr) && vl.arr.length) {
+        const sorted = vl.arr.filter(c => c && typeof (c.url || c.src) === 'string')
+          .sort((a, b) => (Number(b.width) || 0) * (Number(b.height) || 0) - (Number(a.width) || 0) * (Number(a.height) || 0));
+        if (sorted.length) out.push({ url: sorted[0].url || sorted[0].src, type: vl.kind });
+      }
     }
-    ['medias', 'media', 'downloads', 'links', 'results', 'data'].forEach(k => { if (node[k]) collectMedia(node[k], out); });
+    const u = node.download_url || node.url || node.link || node.video_url || node.image_url || node.src;
+    if (typeof u === 'string' && /^https?:\/\//i.test(u)) {
+      if (isVideoUrl(u) || t.includes('video')) out.push({ url: u, type: 'video' });
+      else if (isImageUrl(u) || t.includes('image') || t.includes('photo') || t.includes('carousel') || t.includes('graphic') || t.includes('album')) out.push({ url: u, type: 'image' });
+      else if (node.download_url === u) out.push({ url: u, type: 'video' }); // 主下载链接且无从判型时按视频兜底（顶层会在 parseViaSaver 按 d.type 修正图片帖）
+    }
+    ['medias', 'media', 'downloads', 'links', 'results', 'result', 'data', 'images', 'photos', 'carousel', 'items', 'urls', 'children', 'resources', 'list', 'post', 'detail', 'info', 'content'].forEach(k => { if (node[k]) collectMedia(node[k], out); });
   }
 }
 
@@ -72,9 +124,24 @@ async function parseViaSaver(url, farmat) {
     const out = [];
     if (typeof d.url === 'string' && /^https?:\/\//i.test(d.url)) out.push({ url: d.url, type: f === 'mp3' ? 'audio' : 'video' });
     if (typeof d.download_url === 'string' && /^https?:\/\//i.test(d.download_url) && d.download_url !== d.url) out.push({ url: d.download_url, type: f === 'mp3' ? 'audio' : 'video' });
-    // 视频模式附带封面图（thumb 字段不在 collectMedia 的收集范围内，单独取）
+    // 视频模式附带封面图：优先用 YouTube 官方最高清封面（maxresdefault 1280×720），
+    // 没有高清封面时回退 hqdefault，再不行才用通道返回的缩略图（thumb 通常只有几百像素，太糊）
     if (f !== 'mp3') {
-      const th = d.thumb || d.thumbnail || (Array.isArray(d.thumbnails) ? (d.thumbnails[0] && (d.thumbnails[0].url || d.thumbnails[0])) : null);
+      let cover = null;
+      const vid = (String(url).match(/(?:v=|youtu\.be\/|shorts\/|embed\/|live\/)([\w-]{6,})/) || [])[1];
+      if (vid) {
+        for (const q of ['maxresdefault', 'hqdefault']) {
+          try {
+            const cu = `https://i.ytimg.com/vi/${vid}/${q}.jpg`;
+            const cr = await fetch(cu, { headers: { 'User-Agent': 'Mozilla/5.0' } });
+            if (!cr.ok) continue;
+            const buf = Buffer.from(await cr.arrayBuffer());
+            // 无高清封面时官方会返回 120×90 的占位小图（约 1-2KB），用大小排除
+            if (buf.length > 8000) { cover = cu; break; }
+          } catch {}
+        }
+      }
+      const th = cover || d.thumb || d.thumbnail || (Array.isArray(d.thumbnails) ? (d.thumbnails[0] && (d.thumbnails[0].url || d.thumbnails[0])) : null);
       if (typeof th === 'string' && /^https?:\/\//i.test(th) && !out.find(m => m.url === th)) out.push({ url: th, type: 'image' });
     }
     if (!out.length) throw new Error('付费解析通道没有返回媒体');
@@ -86,16 +153,210 @@ async function parseViaSaver(url, farmat) {
   });
   const d = await r.json().catch(() => null);
   if (!r.ok || !d || d.error) throw new Error('HTTP ' + r.status + (d && d.message ? '：' + d.message : ''));
+  console.log('[parse] saver keys', Object.keys(d).join(','), 'type=' + (d.type || ''));
   const out = [];
   collectMedia(d, out);
-  // 主下载链接优先（文档标准字段 download_url）
+  // 主下载链接优先（文档标准字段 download_url），并按顶层 type 修正类型（图片帖别误标成视频）
   if (typeof d.download_url === 'string' && /^https?:\/\//i.test(d.download_url)) {
-    const t = String(d.type || '').toLowerCase().includes('image') ? 'image' : 'video';
-    if (!out.find(m => m.url === d.download_url)) out.unshift({ url: d.download_url, type: t });
+    const dt = String(d.type || '').toLowerCase();
+    const t = (dt.includes('image') || dt.includes('photo') || dt.includes('carousel')) ? 'image'
+      : isVideoUrl(d.download_url) ? 'video' : isImageUrl(d.download_url) ? 'image' : 'video';
+    const ex = out.find(m => m.url === d.download_url);
+    if (ex) { ex.type = t; out.splice(out.indexOf(ex), 1); out.unshift(ex); }
+    else out.unshift({ url: d.download_url, type: t });
   }
   const seen = new Set(); const media = out.filter(m => !seen.has(m.url) && seen.add(m.url));
   if (!media.length) throw new Error('付费解析通道没有返回媒体');
   return media;
+}
+
+// ===== 国内解析通道（TikHub）：抖音/小红书/快手/B站/微博，失败自动回落到免费解析 =====
+const TIKHUB_KEY = process.env.TIKHUB_KEY || '';
+const TIKHUB_BASE = process.env.TIKHUB_BASE || 'https://api.tikhub.io';
+const DOMESTIC_HOSTS = /(douyin\.com|iesdouyin\.com|xiaohongshu\.com|xhslink\.com|kuaishou\.com|gifshow\.com|bilibili\.com|b23\.tv|weibo\.com|weibo\.cn)/i;
+
+async function tikhub(p) {
+  const r = await fetch(TIKHUB_BASE + p, { headers: { 'Authorization': 'Bearer ' + TIKHUB_KEY, 'Accept': 'application/json' } });
+  const d = await r.json().catch(() => null);
+  if (!r.ok || !d || (d.code !== undefined && d.code !== 200)) throw new Error('HTTP ' + r.status + (d && d.message ? '：' + d.message : ''));
+  return d.data;
+}
+
+function deepFind(node, key, depth) {
+  if (!node || (depth || 0) > 6) return null;
+  if (Array.isArray(node)) { for (const n of node) { const r = deepFind(n, key, (depth || 0) + 1); if (r != null) return r; } return null; }
+  if (typeof node === 'object') {
+    if (node[key] !== undefined) return node[key];
+    for (const v of Object.values(node)) { const r = deepFind(v, key, (depth || 0) + 1); if (r != null) return r; }
+  }
+  return null;
+}
+
+function extractDouyin(data) {
+  const aw = data && (data.aweme_detail || (data.data && data.data.aweme_detail));
+  if (!aw) return [];
+  const out = [];
+  if (aw.video) {
+    let best = null;
+    if (Array.isArray(aw.video.bit_rate)) {
+      for (const br of aw.video.bit_rate) {
+        const urls = br && br.play_addr && br.play_addr.url_list;
+        if (urls && urls.length) {
+          const score = (Number(br.play_addr.width) || 0) * (Number(br.play_addr.height) || 0) || Number(br.bit_rate) || 0;
+          if (!best || score > best.score) best = { url: urls[0], score };
+        }
+      }
+    }
+    const u = best ? best.url : (aw.video.play_addr && aw.video.play_addr.url_list && aw.video.play_addr.url_list[0]);
+    if (u) out.push({ url: u, type: 'video' });
+  }
+  if (Array.isArray(aw.images)) {
+    for (const img of aw.images) {
+      const list = (img && img.url_list) || [];
+      // 同一张图有多个档位：优先 jpeg（url_list[0] 常是最压缩的 webp）；不要用 download_url_list，那是带官方水印的版本
+      const u = list.find(x => /\.jpe?g(\?|&|$)/i.test(x)) || list[0];
+      if (u) out.push({ url: u, type: 'image' });
+    }
+  }
+  return out;
+}
+
+function xhsNote(data) {
+  const arr = data && data.data;
+  return (Array.isArray(arr) && arr[0] && Array.isArray(arr[0].note_list)) ? arr[0].note_list[0] : null;
+}
+
+async function parseXiaohongshu(url) {
+  const q = 'share_text=' + encodeURIComponent(url);
+  const d1 = await tikhub('/api/v1/xiaohongshu/app_v2/get_image_note_detail?' + q);
+  const note = xhsNote(d1);
+  if (!note) throw new Error('小红书没有返回笔记内容');
+  const out = [];
+  if (Array.isArray(note.images_list)) {
+    for (const im of note.images_list) {
+      const u = im && (im.url_size_large || im.url);
+      if (u) out.push({ url: u, type: 'image' });
+    }
+  }
+  if (String(note.type || '').toLowerCase() === 'video') {
+    // 图文接口对视频笔记只给封面，再调视频接口取播放地址（多花一次调用费）
+    const d2 = await tikhub('/api/v1/xiaohongshu/app_v2/get_video_note_detail?' + q);
+    const vn = xhsNote(d2) || note;
+    const streams = vn && vn.video_info_v2 && vn.video_info_v2.media && vn.video_info_v2.media.stream;
+    if (streams) {
+      const all = [...(streams.h264 || []), ...(streams.h265 || []), ...(streams.h266 || []), ...(streams.av1 || [])]
+        .filter(s => s && s.master_url)
+        .sort((a, b) => (Number(b.size) || (Number(b.width) || 0) * (Number(b.height) || 0)) - (Number(a.size) || (Number(a.width) || 0) * (Number(a.height) || 0)));
+      if (all.length) out.unshift({ url: all[0].master_url, type: 'video' });
+    }
+  }
+  if (!out.length) collectMedia(d1, out);
+  return out;
+}
+
+function extractKuaishou(data) {
+  const out = [];
+  const mv = deepFind(data, 'mainMvUrls');
+  if (Array.isArray(mv)) {
+    for (const m of mv) { const u = m && (typeof m === 'string' ? m : m.url); if (typeof u === 'string') { out.push({ url: u, type: 'video' }); break; } }
+  }
+  return out;
+}
+
+async function parseBilibili(url) {
+  let target = url;
+  if (/b23\.tv/i.test(url)) { try { const r = await fetch(url, { redirect: 'follow', headers: { 'User-Agent': 'Mozilla/5.0' } }); target = r.url || url; } catch {} }
+  const detail = await tikhub('/api/v1/bilibili/web/fetch_one_video_v3?url=' + encodeURIComponent(target));
+  const dd = (detail && (detail.data || detail)) || {};
+  const bvid = dd.bvid || (target.match(/BV[0-9A-Za-z]+/) || [])[0];
+  const cid = (Array.isArray(dd.pages) && dd.pages.length && dd.pages[0].cid) || dd.cid;
+  const out = [];
+  if (bvid && cid) {
+    const play = await tikhub('/api/v1/bilibili/web/fetch_video_playurl?bv_id=' + encodeURIComponent(bvid) + '&cid=' + encodeURIComponent(cid));
+    const pd = (play && (play.data || play)) || {};
+    // 只取 durl 直链 MP4（可直接下载）；高清是 dash 音画分离流，快捷指令无法合并，故不取
+    if (Array.isArray(pd.durl) && pd.durl.length && pd.durl[0].url) out.push({ url: pd.durl[0].url, type: 'video' });
+  }
+  if (out.length && (dd.pic || dd.cover)) out.push({ url: dd.pic || dd.cover, type: 'image' });
+  return out;
+}
+
+async function parseWeibo(url) {
+  let target = url;
+  if (/t\.cn/i.test(url)) { try { const r = await fetch(url, { redirect: 'follow', headers: { 'User-Agent': 'Mozilla/5.0' } }); target = r.url || url; } catch {} }
+  const m = target.match(/status(?:es)?\/([0-9A-Za-z]+)/) || target.match(/weibo\.(?:com|cn)\/\d+\/([0-9A-Za-z]+)/);
+  if (!m) throw new Error('微博链接里没找到帖子ID');
+  const data = await tikhub('/api/v1/weibo/app/fetch_status_detail?status_id=' + encodeURIComponent(m[1]));
+  const out = [];
+  const picInfos = deepFind(data, 'pic_infos');
+  const picIds = deepFind(data, 'pic_ids');
+  if (picInfos) {
+    const ids = (Array.isArray(picIds) && picIds.length) ? picIds : Object.keys(picInfos);
+    for (const id of ids) {
+      const info = picInfos[id];
+      const u = info && ((info.original && info.original.url) || (info.large && info.large.url) || (info.bmiddle && info.bmiddle.url));
+      if (u) out.push({ url: u, type: 'image' });
+    }
+  }
+  const mediaInfo = deepFind(data, 'media_info');
+  if (mediaInfo) {
+    const v = mediaInfo.stream_url_hd || mediaInfo.mp4_720p_mp4 || mediaInfo.stream_url || mediaInfo.mp4_hd_url;
+    if (v) out.unshift({ url: v, type: 'video' });
+  }
+  if (!out.length) collectMedia(data, out);
+  return out;
+}
+
+async function parseViaTikHub(url) {
+  let out = [];
+  if (/(douyin\.com|iesdouyin\.com)/i.test(url)) {
+    const data = await tikhub('/api/v1/douyin/web/fetch_one_video_by_share_url?share_url=' + encodeURIComponent(url));
+    out = extractDouyin(data);
+    if (!out.length) collectMedia(data, out);
+  } else if (/(xiaohongshu\.com|xhslink\.com)/i.test(url)) {
+    out = await parseXiaohongshu(url);
+  } else if (/(kuaishou\.com|gifshow\.com)/i.test(url)) {
+    const data = await tikhub('/api/v1/kuaishou/app/fetch_one_video_by_url?url=' + encodeURIComponent(url));
+    out = extractKuaishou(data);
+    if (!out.length) collectMedia(data, out);
+  } else if (/(bilibili\.com|b23\.tv)/i.test(url)) {
+    out = await parseBilibili(url);
+  } else if (/(weibo\.com|weibo\.cn)/i.test(url)) {
+    out = await parseWeibo(url);
+  }
+  const seen = new Set();
+  out = out.filter(x => x && x.url && !seen.has(x.url) && seen.add(x.url));
+  if (!out.length) throw new Error('国内解析通道没有返回媒体');
+  return out;
+}
+
+// ===== 链接质检：上游偶尔返回签名失效的坏链接，手机下载到的是 "Bad URL hash" 之类的错误文本。
+// 服务器先逐个验：凡是返回文本（text/*）而不是媒体的，确定是坏链接，直接剔除；
+// 网络超时等不确定的情况一律保留，避免误杀好链接。
+async function verifyMedia(media) {
+  const check = async (m) => {
+    try {
+      const ctl = new AbortController();
+      const to = setTimeout(() => ctl.abort(), 8000);
+      let r;
+      try {
+        r = await fetch(m.url, {
+          redirect: 'follow',
+          signal: ctl.signal,
+          headers: { 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15', 'Range': 'bytes=0-0' },
+        });
+      } finally { clearTimeout(to); }
+      const ct = (r.headers.get('content-type') || '').toLowerCase();
+      try { if (r.body) await r.body.cancel(); } catch {}
+      if (/^(image|video|audio)\//.test(ct)) return true;
+      if (/^text\//.test(ct) || ct.includes('json')) return false;
+      return true;
+    } catch { return true; }
+  };
+  const flags = await Promise.all(media.map(check));
+  const kept = media.filter((_, i) => flags[i]);
+  if (kept.length !== media.length) console.log('[parse] verify dropped ' + (media.length - kept.length) + '/' + media.length);
+  return kept;
 }
 
 async function parseMedia(url, farmat) {
@@ -109,8 +370,24 @@ async function parseMedia(url, farmat) {
   // 海外平台：先走付费解析通道，失败回落
   let saverMsg = '';
   if (SAVER_KEY && SAVER_HOSTS.test(url)) {
-    try { const m = await parseViaSaver(url, farmat); console.log('[parse] via=saver ok n=' + m.length, m.map(x => x.type + ':' + x.url.slice(0, 60)).join(' | ')); return m; }
+    try {
+      let m = await parseViaSaver(url, farmat);
+      if (!/youtube\.com|youtu\.be/i.test(url)) { m = await verifyMedia(m); if (!m.length) throw new Error('付费通道返回的链接已失效'); }
+      console.log('[parse] via=saver ok n=' + m.length, m.map(x => x.type + ':' + x.url.slice(0, 60)).join(' | '));
+      return m;
+    }
     catch (e) { saverMsg = e.message || ''; console.log('[parse] via=saver FAIL', saverMsg); /* 回落到免费解析 */ }
+  }
+  // 国内平台：先走 TikHub 通道，失败回落
+  let tikMsg = '';
+  if (TIKHUB_KEY && DOMESTIC_HOSTS.test(url)) {
+    try {
+      const m = await verifyMedia(await parseViaTikHub(url));
+      if (!m.length) throw new Error('国内通道返回的链接已失效');
+      console.log('[parse] via=tikhub ok n=' + m.length, m.map(x => x.type + ':' + x.url.slice(0, 60)).join(' | '));
+      return m;
+    }
+    catch (e) { tikMsg = e.message || ''; console.log('[parse] via=tikhub FAIL', tikMsg); /* 回落到免费解析 */ }
   }
   const res = await fetch(url, {
     redirect: 'follow',
@@ -131,11 +408,17 @@ async function parseMedia(url, farmat) {
     const mp4s = [...new Set([...html.matchAll(/https?:\/\/[^"'\\\s]+\.mp4[^"'\\\s]*/gi)].map(m => m[0]))].slice(0, 5);
     mp4s.forEach(u => out.push({ url: u, type: 'video' }));
   }
-  const image = pick(/property="og:image"[^>]*content="([^"]+)"/i) || pick(/content="([^"]+)"[^>]*property="og:image/i);
-  if (image && !out.length) out.push({ url: image, type: 'image' });
-  if (!out.length) { console.log('[parse] via=og FAIL', url.slice(0, 100)); throw new Error('这个链接没解析到可保存的媒体（平台可能拦截或需要登录），请换分享链接重试' + (saverMsg ? '｜付费通道返回：' + saverMsg : '')); }
-  console.log('[parse] via=og ok n=' + out.length, out.map(x => x.type + ':' + x.url.slice(0, 60)).join(' | '));
-  return out;
+  // 图片：收齐所有 og:image（图文页可能有多张）；有视频时第一张作封面一并返回
+  const ogImages = [...new Set([
+    ...[...html.matchAll(/property="og:image(?::url|:secure_url)?"[^>]*content="([^"]+)"/gi)].map(m => m[1].replace(/&amp;/g, '&')),
+    ...[...html.matchAll(/content="([^"]+)"[^>]*property="og:image/gi)].map(m => m[1].replace(/&amp;/g, '&')),
+  ])].slice(0, 10);
+  if (out.length && ogImages.length) out.push({ url: ogImages[0], type: 'image' });
+  else ogImages.forEach(u => out.push({ url: u, type: 'image' }));
+  const vout = out.length ? await verifyMedia(out) : out;
+  if (!vout.length) { console.log('[parse] via=og FAIL', url.slice(0, 100)); throw new Error('这个链接没解析到可保存的媒体（平台可能拦截或需要登录），请换分享链接重试' + (saverMsg ? '｜付费通道返回：' + saverMsg : '') + (tikMsg ? '｜国内通道返回：' + tikMsg : '')); }
+  console.log('[parse] via=og ok n=' + vout.length, vout.map(x => x.type + ':' + x.url.slice(0, 60)).join(' | '));
+  return vout;
 }
 
 function readBody(req) {
@@ -168,7 +451,7 @@ const server = http.createServer(async (req, res) => {
   const u = new URL(req.url, 'http://x');
   try {
     if (req.method === 'GET' && u.pathname === '/admin') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(ADMIN_HTML); }
-    if (req.method === 'GET' && u.pathname === '/') return json(res, 200, { ok: true, service: 'media-saver-card-server', saverApi: !!SAVER_KEY });
+    if (req.method === 'GET' && u.pathname === '/') return json(res, 200, { ok: true, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
 
     if (req.method === 'POST' && u.pathname === '/api/activate') {
       const b = await readBody(req); const card = findCard(b.card);
@@ -228,4 +511,4 @@ const server = http.createServer(async (req, res) => {
     return json(res, 404, { ok: false, error: 'not found' });
   } catch (e) { return json(res, 500, { ok: false, error: String(e.message || e) }); }
 });
-server.listen(PORT, () => console.log('listening on ' + PORT));
+initData().finally(() => server.listen(PORT, () => console.log('listening on ' + PORT + ', store=' + (USE_REDIS && redisReady ? 'redis' : 'file'))));
