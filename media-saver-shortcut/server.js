@@ -31,12 +31,14 @@ async function initData() {
     try {
       const raw = await redisCmd(['GET', 'mediasaver:data']);
       if (raw) { const p = JSON.parse(raw); if (p && Array.isArray(p.cards)) data = p; }
+      normalizeData();
       redisReady = true;
       console.log('[data] redis loaded, cards=' + data.cards.length);
       return;
     } catch (e) { console.log('[data] redis load FAIL, fallback to file:', e.message); }
   }
   data = loadData();
+  normalizeData();
   console.log('[data] file loaded, cards=' + (data.cards || []).length);
 }
 function saveData(d) {
@@ -53,6 +55,31 @@ const genKey = () => {
   return `MS-${seg()}-${seg()}-${seg()}`;
 };
 const daysLeftOf = c => c.expiresAt ? Math.max(0, Math.ceil((new Date(c.expiresAt) - Date.now()) / 86400000)) : null;
+
+// 兼容旧备份：导入的 JSON 可能没有 platformStatus / feedback 字段，统一补齐
+function normalizeData() {
+  if (!data || typeof data !== 'object') data = { adminPassHash: null, cards: [] };
+  if (!Array.isArray(data.cards)) data.cards = [];
+  if (!data.platformStatus || typeof data.platformStatus !== 'object') data.platformStatus = {};
+  if (!Array.isArray(data.feedback)) data.feedback = [];
+}
+
+// 平台状态页：每个平台一行，可在后台贴链接实测；通道与 parseMedia 的分流保持一致
+const PLATFORMS = [
+  { id: 'youtube', name: 'YouTube', channel: '海外通道', hosts: /youtube\.com|youtu\.be/i },
+  { id: 'instagram', name: 'Instagram', channel: '海外通道', hosts: /instagram\.com/i },
+  { id: 'tiktok', name: 'TikTok', channel: '海外通道', hosts: /tiktok\.com/i },
+  { id: 'facebook', name: 'Facebook', channel: '海外通道', hosts: /facebook\.com|fb\.watch/i },
+  { id: 'x', name: 'X（推特）', channel: '海外通道', hosts: /twitter\.com|(^|\.)x\.com/i },
+  { id: 'threads', name: 'Threads', channel: '海外通道', hosts: /threads\.net|threads\.com/i },
+  { id: 'douyin', name: '抖音', channel: '国内通道', hosts: /douyin\.com|iesdouyin\.com/i },
+  { id: 'xiaohongshu', name: '小红书', channel: '国内通道', hosts: /xiaohongshu\.com|xhslink\.com/i },
+  { id: 'kuaishou', name: '快手', channel: '国内通道', hosts: /kuaishou\.com|gifshow\.com/i },
+  { id: 'bilibili', name: 'Bilibili（仅标清）', channel: '国内通道', hosts: /bilibili\.com|b23\.tv/i },
+  { id: 'weibo', name: '微博', channel: '国内通道', hosts: /weibo\.com|weibo\.cn/i },
+  { id: 'other', name: '其他网页/直链', channel: '免费解析', hosts: /./ },
+];
+const platformOf = url => PLATFORMS.find(p => p.hosts.test(String(url || ''))) || PLATFORMS[PLATFORMS.length - 1];
 
 function findCard(key) { return data.cards.find(c => c.key === String(key || '').trim().toUpperCase()); }
 
@@ -436,15 +463,21 @@ const ADMIN_HTML = `<!doctype html><html lang="zh"><head><meta charset="utf-8"><
 <div class="card"><b>批量生成年卡</b>（未激活不过期，首次激活起365天）<br><br>数量 <input id="n" type="number" value="10" style="width:70px"> 备注 <input id="note" placeholder="如：小红书店铺批次1"> <button onclick="gen()">生成</button>
 <p><button onclick="exp()">导出数据JSON备份</button> <label style="border:1px solid #ccc;padding:8px;border-radius:8px;cursor:pointer">导入数据JSON<input type="file" id="imp" style="display:none" onchange="impF(this)"></label></p>
 <pre id="newKeys" style="white-space:pre-wrap"></pre></div>
-<div class="card"><b>卡密列表</b><div id="list"></div></div></div>
+<div class="card"><b>卡密列表</b><div id="list"></div></div>
+<div class="card"><b>平台状态</b> <span style="color:#888;font-size:12px">每个平台贴一条分享链接点「测试」，服务器会真跑一次解析（会消耗少量解析额度）；结果和备注都存在云端，重启不丢。状态不对时先看详情，再去对应通道处理。</span><div id="plats" style="margin-top:10px"></div></div>
+<div class="card"><b>买家问题反馈</b> <button onclick="fbClear()" style="float:right">清空</button><div id="fbs" style="margin-top:10px"></div></div></div>
 <script>
 async function api(u,o={}){const r=await fetch(u,{headers:{'Content-Type':'application/json'},...o});return r.json()}
-async function login(){const d=await api('/api/admin/login',{method:'POST',body:JSON.stringify({password:pw.value})});if(d.ok){loginBox.style.display='none';main.style.display='block';refresh()}else alert(d.error||'口令错误')}
+async function login(){const d=await api('/api/admin/login',{method:'POST',body:JSON.stringify({password:pw.value})});if(d.ok){loginBox.style.display='none';main.style.display='block';refresh();loadPlats()}else alert(d.error||'口令错误')}
 async function refresh(){const d=await api('/api/admin/cards');list.innerHTML='<table><tr><th>卡密</th><th>备注</th><th>状态</th><th>激活</th><th>到期</th><th>剩余</th><th>次数</th><th>操作</th></tr>'+d.cards.map(c=>'<tr><td>'+c.key+'</td><td>'+(c.note||'')+'</td><td>'+(c.status==='revoked'?'已作废':!c.activatedAt?'未激活':(c.daysLeft===0?'已过期':'使用中'))+'</td><td>'+(c.activatedAt||'-')+'</td><td>'+(c.expiresAt||'-')+'</td><td>'+(c.daysLeft==null?'-':c.daysLeft+'天')+'</td><td>'+c.useCount+'</td><td><button onclick="rev(\\''+c.key+'\\')">'+(c.status==='revoked'?'恢复':'作废')+'</button></td></tr>').join('')+'</table>'}
 async function gen(){const d=await api('/api/admin/generate',{method:'POST',body:JSON.stringify({count:+n.value,note:note.value})});newKeys.textContent=d.keys.join('\\n');refresh()}
 async function rev(k){await api('/api/admin/revoke',{method:'POST',body:JSON.stringify({key:k})});refresh()}
 async function exp(){const d=await api('/api/admin/export');const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(d,null,2)],{type:'application/json'}));a.download='media-saver-backup.json';a.click()}
 function impF(i){const f=i.files[0];f.text().then(async t=>{await api('/api/admin/import',{method:'POST',body:t});alert('导入完成，请用原口令重新登录');location.reload()})}
+async function loadPlats(){const d=await api('/api/admin/platforms');plats.innerHTML='<table><tr><th>平台</th><th>通道</th><th>状态</th><th>上次测试</th><th>测试（粘贴链接）</th><th>问题备注</th></tr>'+d.platforms.map(p=>{const s=p.status;const st=!s||!s.at?'⚪ 未测试':(s.ok?'✅ 正常':'❌ 异常');const det=s&&s.detail?'<br><span style="color:#888">'+s.detail+'</span>':'';const note=s&&s.note?s.note.replace(/"/g,'&quot;'):'';return '<tr><td>'+p.name+'</td><td>'+p.channel+'</td><td>'+st+det+'</td><td>'+(s&&s.at?s.at.replace('T',' ').slice(0,16):'-')+'</td><td><input id="tu-'+p.id+'" placeholder="粘贴该平台分享链接" style="width:160px"> <button id="tb-'+p.id+'" onclick="testP(\\''+p.id+'\\')">测试</button></td><td><input id="pn-'+p.id+'" value="'+note+'" placeholder="记录问题" style="width:140px"> <button onclick="saveNote(\\''+p.id+'\\')">存</button></td></tr>'}).join('')+'</table>';fbs.innerHTML=d.feedback.length?d.feedback.map(f=>'<div style="border-bottom:1px solid #eee;padding:6px 0;font-size:13px;color:#333">'+(f.at||'').replace('T',' ').slice(0,16)+' ｜ 卡 '+(f.card||'')+'<br><span style="color:#06c">'+(f.url||'')+'</span>'+(f.note?'<br>买家备注：'+f.note:'')+'</div>').join(''):'<span style="color:#888;font-size:13px">暂无反馈。快捷指令后续加「反馈问题」入口后，买家报的坏链接会出现在这里；你也可以自己在上面逐个平台测试。</span>'}
+async function testP(id){const inp=document.getElementById('tu-'+id);const url=(inp.value||'').trim();if(!url)return alert('先粘贴一条该平台的分享链接');const btn=document.getElementById('tb-'+id);btn.textContent='测试中…';btn.disabled=true;const d=await api('/api/admin/test-parse',{method:'POST',body:JSON.stringify({url})});btn.disabled=false;if(!d.ok)alert(d.error||'测试失败');loadPlats()}
+async function saveNote(id){const v=document.getElementById('pn-'+id).value;await api('/api/admin/platform-note',{method:'POST',body:JSON.stringify({platform:id,note:v})});loadPlats()}
+async function fbClear(){if(!confirm('清空全部买家反馈？'))return;await api('/api/admin/feedback-clear',{method:'POST',body:'{}'});loadPlats()}
 </script></body></html>`;
 
 const server = http.createServer(async (req, res) => {
@@ -485,6 +518,17 @@ const server = http.createServer(async (req, res) => {
         return json(res, 200, { ok: true, media, daysLeft: daysLeftOf(v.card), expiresAt: v.card.expiresAt });
       } catch (e) { return json(res, 422, { ok: false, error: e.message }); }
     }
+    if (req.method === 'POST' && u.pathname === '/api/feedback') {
+      // 买家在快捷指令里反馈存不下来的链接；需有效卡，防灌水。卖家在后台「买家问题反馈」里看
+      const b = await readBody(req); const v = validateCard(b);
+      if (v.error) return json(res, v.code, { ok: false, error: v.error });
+      if (!v.card.activatedAt) return json(res, 403, { ok: false, error: '卡密尚未激活，请先激活' });
+      normalizeData();
+      data.feedback.push({ at: new Date().toISOString(), card: v.card.key, url: String(b.url || '').slice(0, 500), note: String(b.note || '').slice(0, 200) });
+      if (data.feedback.length > 200) data.feedback = data.feedback.slice(-200);
+      saveData(data);
+      return json(res, 200, { ok: true, message: '已收到反馈，卖家会尽快处理' });
+    }
     // admin
     if (req.method === 'POST' && u.pathname === '/api/admin/login') {
       const b = await readBody(req);
@@ -499,6 +543,13 @@ const server = http.createServer(async (req, res) => {
       if (req.method === 'GET' && u.pathname === '/api/admin/cards')
         return json(res, 200, { cards: data.cards.map(c => ({ ...c, daysLeft: daysLeftOf(c) })) });
       if (req.method === 'GET' && u.pathname === '/api/admin/export') return json(res, 200, data);
+      if (req.method === 'GET' && u.pathname === '/api/admin/platforms') {
+        normalizeData();
+        return json(res, 200, {
+          platforms: PLATFORMS.map(p => ({ id: p.id, name: p.name, channel: p.channel, status: data.platformStatus[p.id] || null })),
+          feedback: data.feedback.slice(-50).reverse(),
+        });
+      }
       const b = await readBody(req);
       if (u.pathname === '/api/admin/generate') {
         const keys = []; const n = Math.min(200, Math.max(1, +b.count || 1));
@@ -506,7 +557,31 @@ const server = http.createServer(async (req, res) => {
         saveData(data); return json(res, 200, { ok: true, keys });
       }
       if (u.pathname === '/api/admin/revoke') { const c = findCard(b.key); if (c) { c.status = c.status === 'revoked' ? 'active' : 'revoked'; saveData(data); } return json(res, 200, { ok: true }); }
-      if (u.pathname === '/api/admin/import') { data = b; saveData(data); sessions.clear(); return json(res, 200, { ok: true }); }
+      if (u.pathname === '/api/admin/test-parse') {
+        // 平台状态页的实测：不查卡，直接跑一遍真实解析，结果记进 platformStatus 存云端
+        normalizeData();
+        const url = String(b.url || '').trim();
+        const p = platformOf(url);
+        const prev = data.platformStatus[p.id] || {};
+        let rec;
+        try {
+          const media = await parseMedia(url, '');
+          const cnt = {}; media.forEach(m => { cnt[m.type] = (cnt[m.type] || 0) + 1; });
+          const label = { video: '视频', image: '图片', audio: '音频' };
+          rec = { at: new Date().toISOString(), ok: true, url, detail: '返回 ' + media.length + ' 个：' + Object.keys(cnt).map(k => (label[k] || k) + '×' + cnt[k]).join(' ') };
+        } catch (e) { rec = { at: new Date().toISOString(), ok: false, url, detail: String(e.message || e).slice(0, 300) }; }
+        data.platformStatus[p.id] = { ...prev, ...rec };
+        saveData(data);
+        return json(res, 200, { ok: true, platform: p.id, record: rec });
+      }
+      if (u.pathname === '/api/admin/platform-note') {
+        normalizeData();
+        const p = PLATFORMS.find(x => x.id === b.platform);
+        if (p) { data.platformStatus[p.id] = { ...(data.platformStatus[p.id] || {}), note: String(b.note || '').slice(0, 300) }; saveData(data); }
+        return json(res, 200, { ok: true });
+      }
+      if (u.pathname === '/api/admin/feedback-clear') { normalizeData(); data.feedback = []; saveData(data); return json(res, 200, { ok: true }); }
+      if (u.pathname === '/api/admin/import') { data = b; normalizeData(); saveData(data); sessions.clear(); return json(res, 200, { ok: true }); }
     }
     return json(res, 404, { ok: false, error: 'not found' });
   } catch (e) { return json(res, 500, { ok: false, error: String(e.message || e) }); }
