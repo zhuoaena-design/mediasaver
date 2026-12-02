@@ -56,6 +56,27 @@ const genKey = () => {
 };
 const daysLeftOf = c => c.expiresAt ? Math.max(0, Math.ceil((new Date(c.expiresAt) - Date.now()) / 86400000)) : null;
 
+// ===== 自建购买（v8.7）：订单号 LU+日期+6 位无歧义随机字符（去掉 0/O/1/I/L），
+// 它是买家查看订单/卡密的唯一凭证，必须不可猜
+const ORDER_CHARS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+const genOrderNo = () => {
+  const d = new Date();
+  const ymd = '' + d.getFullYear() + String(d.getMonth() + 1).padStart(2, '0') + String(d.getDate()).padStart(2, '0');
+  let s = '';
+  for (let i = 0; i < 6; i++) s += ORDER_CHARS[crypto.randomInt(ORDER_CHARS.length)];
+  return 'LU' + ymd + '-' + s;
+};
+const findOrder = no => (data.orders || []).find(o => o.orderNo === String(no || '').trim().toUpperCase());
+// 下单防灌水：同一 IP 每小时最多 20 单（内存计数，重启清零即可）
+const buyHits = new Map();
+function buyRateOk(ip) {
+  const now = Date.now();
+  const arr = (buyHits.get(ip) || []).filter(t => now - t < 3600000);
+  if (arr.length >= 20) { buyHits.set(ip, arr); return false; }
+  arr.push(now); buyHits.set(ip, arr);
+  return true;
+}
+
 // 兼容旧备份：导入的 JSON 可能没有 platformStatus / feedback 字段，统一补齐
 function normalizeData() {
   if (!data || typeof data !== 'object') data = { adminPassHash: null, cards: [] };
@@ -63,6 +84,13 @@ function normalizeData() {
   if (!data.platformStatus || typeof data.platformStatus !== 'object') data.platformStatus = {};
   if (!Array.isArray(data.feedback)) data.feedback = [];
   if (!data.appConfig || typeof data.appConfig !== 'object') data.appConfig = { latestVer: 0, updateNote: '', updateUrl: '' };
+  if (!Array.isArray(data.orders)) data.orders = [];
+  if (!data.buyConfig || typeof data.buyConfig !== 'object') data.buyConfig = { price: 23, qrImg: '', aliQrImg: '', paypal: '', enabled: true };
+  if (typeof data.buyConfig.price !== 'number') data.buyConfig.price = 23;
+  if (typeof data.buyConfig.qrImg !== 'string') data.buyConfig.qrImg = '';
+  if (typeof data.buyConfig.aliQrImg !== 'string') data.buyConfig.aliQrImg = '';
+  if (typeof data.buyConfig.paypal !== 'string') data.buyConfig.paypal = '';
+  if (typeof data.buyConfig.enabled !== 'boolean') data.buyConfig.enabled = true;
 }
 
 // 平台状态页：每个平台一行，可在后台贴链接实测；通道与 parseMedia 的分流保持一致
@@ -470,10 +498,11 @@ const ADMIN_HTML = `<!doctype html><html lang="zh"><head><meta charset="utf-8"><
 <div class="card"><b>卡密列表</b><div id="list"></div></div>
 <div class="card"><b>平台状态</b> <span style="color:#888;font-size:12px">每个平台贴一条分享链接点「测试」，服务器会真跑一次解析（会消耗少量解析额度）；结果和备注都存在云端，重启不丢。状态不对时先看详情，再去对应通道处理。</span><div id="plats" style="margin-top:10px"></div></div>
 <div class="card"><b>版本更新弹窗</b> <span style="color:#888;font-size:12px">发布新版指令后：把版本号改大、填更新说明和新版 iCloud 链接保存。旧版买家每次运行时会收到更新提示，直到换上新版为止（新版指令里写死的版本号要和这里一致）。</span><br><br>最新版本号 <input id="cfgVer" type="number" style="width:80px"> 更新链接 <input id="cfgUrl" placeholder="新版指令的 iCloud 链接" style="width:320px"><br><br><textarea id="cfgNote" rows="4" style="width:100%;box-sizing:border-box" placeholder="更新说明，如：本次更新：1. 新增 XX；2. 修复 XX"></textarea><br><button onclick="saveCfg()">保存更新设置</button> <span id="cfgTip" style="color:#888;font-size:12px"></span></div>
+<div class="card"><b>🛒 购买订单</b> <span style="color:#888;font-size:12px">买家在购买页 /buy 下单、用微信/支付宝扫码或 PayPal 付款并点「我已付款」后（订单上会标出付款方式，去对应渠道核对到账），这个页面开着就会响铃并闪标题提醒；点「发卡」服务器自动生成一张新卡发给买家，你不用复制、不用手打卡密。</span><br><br>售价 ¥ <input id="buyPrice" type="number" style="width:80px"> <label><input type="checkbox" id="buyEnabled"> 启用购买</label> <label><input type="checkbox" id="muteChk"> 静音</label><br><br>微信收款码 <input type="file" id="buyQrFile" accept="image/*" onchange="qrPick(this)"> <button onclick="qrClear()">清除收款码</button><br><img id="buyQrPrev" style="display:none;width:140px;height:140px;object-fit:contain;border:1px solid #eee;border-radius:8px;margin-top:8px"><br>支付宝收款码 <input type="file" id="buyAliQrFile" accept="image/*" onchange="aliQrPick(this)"> <button onclick="aliQrClear()">清除收款码</button><br><img id="buyAliQrPrev" style="display:none;width:140px;height:140px;object-fit:contain;border:1px solid #eee;border-radius:8px;margin-top:8px"><br>PayPal 收款链接 <input id="buyPaypal" placeholder="如 https://www.paypal.com/paypalme/你的名" style="width:320px"><br><br><button onclick="saveBuyCfg()">保存购买设置</button> <span id="buyCfgTip" style="color:#888;font-size:12px"></span><div id="ordersBox" style="margin-top:12px"></div></div>
 <div class="card"><b>买家问题反馈</b> <button onclick="fbClear()" style="float:right">清空</button><div id="fbs" style="margin-top:10px"></div></div></div>
 <script>
 async function api(u,o={}){const r=await fetch(u,{headers:{'Content-Type':'application/json'},...o});return r.json()}
-async function login(){const d=await api('/api/admin/login',{method:'POST',body:JSON.stringify({password:pw.value})});if(d.ok){loginBox.style.display='none';main.style.display='block';refresh();loadPlats();loadCfg()}else alert(d.error||'口令错误')}
+async function login(){const d=await api('/api/admin/login',{method:'POST',body:JSON.stringify({password:pw.value})});if(d.ok){loginBox.style.display='none';main.style.display='block';refresh();loadPlats();loadCfg();loadOrders(true);startOrdPoll()}else alert(d.error||'口令错误')}
 async function loadCfg(){const d=await api('/api/admin/app-config');if(d.ok&&d.config){cfgVer.value=d.config.latestVer||0;cfgUrl.value=d.config.updateUrl||'';cfgNote.value=d.config.updateNote||''}}
 async function saveCfg(){const d=await api('/api/admin/app-config',{method:'POST',body:JSON.stringify({latestVer:+cfgVer.value||0,updateUrl:cfgUrl.value.trim(),updateNote:cfgNote.value})});cfgTip.textContent=d.ok?'已保存 ✅ 买家下次运行旧版就会看到更新提示':'保存失败';if(d.ok)setTimeout(()=>cfgTip.textContent='',4000)}
 async function refresh(){const d=await api('/api/admin/cards');list.innerHTML='<table><tr><th>卡密</th><th>备注</th><th>状态</th><th>激活</th><th>到期</th><th>剩余</th><th>次数</th><th>操作</th></tr>'+d.cards.map(c=>'<tr><td>'+c.key+'</td><td>'+(c.note||'')+'</td><td>'+(c.status==='revoked'?'已作废':!c.activatedAt?'未激活':(c.daysLeft===0?'已过期':'使用中'))+'</td><td>'+(c.activatedAt||'-')+'</td><td>'+(c.expiresAt||'-')+'</td><td>'+(c.daysLeft==null?'-':c.daysLeft+'天')+'</td><td>'+c.useCount+'</td><td><button onclick="rev(\\''+c.key+'\\')">'+(c.status==='revoked'?'恢复':'作废')+'</button>'+(c.activatedAt&&c.deviceId?' <button onclick="unb(\\''+c.key+'\\')">解绑</button>':'')+'</td></tr>').join('')+'</table>'}
@@ -486,7 +515,88 @@ async function loadPlats(){const d=await api('/api/admin/platforms');plats.inner
 async function testP(id){const inp=document.getElementById('tu-'+id);const url=(inp.value||'').trim();if(!url)return alert('先粘贴一条该平台的分享链接');const btn=document.getElementById('tb-'+id);btn.textContent='测试中…';btn.disabled=true;const d=await api('/api/admin/test-parse',{method:'POST',body:JSON.stringify({url})});btn.disabled=false;if(!d.ok)alert(d.error||'测试失败');loadPlats()}
 async function saveNote(id){const v=document.getElementById('pn-'+id).value;await api('/api/admin/platform-note',{method:'POST',body:JSON.stringify({platform:id,note:v})});loadPlats()}
 async function fbClear(){if(!confirm('清空全部买家反馈？'))return;await api('/api/admin/feedback-clear',{method:'POST',body:'{}'});loadPlats()}
+var buyQrData='',buyAliQrData='',ordPrev=null,ordTimer=null,titleFlash=null,actx=null;
+function escH(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}
+document.addEventListener('click',function(){try{if(!actx)actx=new (window.AudioContext||window.webkitAudioContext)();if(actx.state==='suspended')actx.resume()}catch(e){} stopFlash()});
+function beep(){if(muteChk.checked)return;try{if(!actx||actx.state!=='running')return;var t=actx.currentTime;[880,1174].forEach(function(f,i){var o=actx.createOscillator(),g=actx.createGain();o.type='sine';o.frequency.value=f;g.gain.setValueAtTime(0.0001,t+i*0.18);g.gain.exponentialRampToValueAtTime(0.25,t+i*0.18+0.02);g.gain.exponentialRampToValueAtTime(0.0001,t+i*0.18+0.16);o.connect(g);g.connect(actx.destination);o.start(t+i*0.18);o.stop(t+i*0.18+0.2)})}catch(e){}}
+function startFlash(){if(titleFlash)return;var on=false,orig=document.title;titleFlash=setInterval(function(){on=!on;document.title=on?'(新订单) '+orig:orig},800);titleFlash._orig=orig}
+function stopFlash(){if(titleFlash){clearInterval(titleFlash);document.title=titleFlash._orig;titleFlash=null}}
+function startOrdPoll(){if(ordTimer)return;ordTimer=setInterval(function(){loadOrders(false)},15000)}
+function qrPick(inp){var f=inp.files[0];if(!f)return;var rd=new FileReader();rd.onload=function(){var img=new Image();img.onload=function(){var sc=Math.min(1,600/Math.max(img.width,img.height));var cv=document.createElement('canvas');cv.width=Math.round(img.width*sc);cv.height=Math.round(img.height*sc);cv.getContext('2d').drawImage(img,0,0,cv.width,cv.height);buyQrData=cv.toDataURL('image/jpeg',0.85);buyQrPrev.src=buyQrData;buyQrPrev.style.display='block'};img.src=rd.result};rd.readAsDataURL(f)}
+function qrClear(){buyQrData='';buyQrPrev.src='';buyQrPrev.style.display='none';buyQrFile.value=''}
+function aliQrPick(inp){var f=inp.files[0];if(!f)return;var rd=new FileReader();rd.onload=function(){var img=new Image();img.onload=function(){var sc=Math.min(1,600/Math.max(img.width,img.height));var cv=document.createElement('canvas');cv.width=Math.round(img.width*sc);cv.height=Math.round(img.height*sc);cv.getContext('2d').drawImage(img,0,0,cv.width,cv.height);buyAliQrData=cv.toDataURL('image/jpeg',0.85);buyAliQrPrev.src=buyAliQrData;buyAliQrPrev.style.display='block'};img.src=rd.result};rd.readAsDataURL(f)}
+function aliQrClear(){buyAliQrData='';buyAliQrPrev.src='';buyAliQrPrev.style.display='none';buyAliQrFile.value=''}
+async function saveBuyCfg(){const d=await api('/api/admin/buy-config',{method:'POST',body:JSON.stringify({price:+buyPrice.value||0,qrImg:buyQrData,aliQrImg:buyAliQrData,paypal:buyPaypal.value.trim(),enabled:buyEnabled.checked})});buyCfgTip.textContent=d.ok?'已保存 ✅':'保存失败：'+(d.error||'');if(d.ok)setTimeout(()=>buyCfgTip.textContent='',4000)}
+async function loadOrders(first){const d=await api('/api/admin/orders');if(!d.ok)return;if(first){buyPrice.value=d.buyConfig.price;buyEnabled.checked=!!d.buyConfig.enabled;buyQrData=d.buyConfig.qrImg||'';if(buyQrData){buyQrPrev.src=buyQrData;buyQrPrev.style.display='block'}buyAliQrData=d.buyConfig.aliQrImg||'';if(buyAliQrData){buyAliQrPrev.src=buyAliQrData;buyAliQrPrev.style.display='block'}buyPaypal.value=d.buyConfig.paypal||''}
+const stMap={pending:'🟡 待付款',paid:'🔵 待发卡',issued:'🟢 已发卡',cancelled:'⚫ 已作废'};
+const cur={};d.orders.forEach(o=>{cur[o.orderNo]=o.status});
+if(ordPrev){let hasNew=false;d.orders.forEach(o=>{if(!(o.orderNo in ordPrev))hasNew=true;else if(ordPrev[o.orderNo]!=='paid'&&o.status==='paid')hasNew=true});if(hasNew){beep();startFlash()}}
+ordPrev=cur;
+ordersBox.innerHTML=d.orders.length?'<table><tr><th>订单号</th><th>金额</th><th>买家备注</th><th>状态</th><th>下单时间</th><th>卡密</th><th>操作</th></tr>'+d.orders.map(o=>'<tr><td>'+o.orderNo+'</td><td>¥'+o.amount+'</td><td>'+escH(o.contact||'')+'</td><td>'+(stMap[o.status]||o.status)+(o.payMethod?'<br><span style="color:#06c;font-size:12px">'+({wechat:'微信',alipay:'支付宝',paypal:'PayPal'}[o.payMethod]||o.payMethod)+'</span>':'')+'</td><td>'+(o.createdAt||'').replace('T',' ').slice(0,16)+'</td><td>'+(o.card||'-')+'</td><td>'+((o.status==='pending'||o.status==='paid')?'<button onclick="issueOrd(\\''+o.orderNo+'\\')">发卡</button> ':'')+(o.status!=='issued'&&o.status!=='cancelled'?'<button onclick="cancelOrd(\\''+o.orderNo+'\\')">作废</button>':'')+'</td></tr>').join('')+'</table>':'<span style="color:#888;font-size:13px">暂无订单。买家购买页地址是 /buy ，之后会放进快捷指令的购买入口。</span>'}
+async function issueOrd(no){if(!confirm('确定发卡？将自动生成一张新卡'))return;const d=await api('/api/admin/orders/issue',{method:'POST',body:JSON.stringify({orderNo:no})});if(!d.ok)alert(d.error||'发卡失败');loadOrders(false);refresh()}
+async function cancelOrd(no){if(!confirm('确定作废这个订单？'))return;const d=await api('/api/admin/orders/cancel',{method:'POST',body:JSON.stringify({orderNo:no})});if(!d.ok)alert(d.error||'作废失败');loadOrders(false)}
 </script></body></html>`;
+
+// ===== 购买页（v8.7 上线，v8.8 起三种付款）：买家在 /buy 下单 → 订单页选微信/支付宝扫码或 PayPal 付款 → 点「我已付款」（带 payMethod）
+// → 卖家后台一键「发卡」（服务器自动生成新卡）→ 买家订单页轮询自动显示卡密。卖家全程不复制不手打卡密。
+const BUY_STYLE = 'body{font-family:-apple-system,sans-serif;margin:0;background:#f7f7f8;color:#222}.wrap{max-width:560px;margin:0 auto;padding:36px 20px}.card{background:#fff;border-radius:16px;padding:24px;box-shadow:0 2px 12px rgba(0,0,0,.05)}h1{font-size:21px;margin:0 0 6px}.price{font-size:30px;font-weight:700;margin:10px 0}.price small{font-size:14px;color:#888;font-weight:400}.steps{font-size:14px;line-height:1.9;color:#444;background:#f7f7f8;border-radius:12px;padding:12px 16px;margin:16px 0}.btn{display:block;width:100%;box-sizing:border-box;text-align:center;background:#111;color:#fff;border:0;font-size:17px;padding:14px;border-radius:12px;margin:18px 0 10px;cursor:pointer}.btn:disabled{background:#bbb}.tip{color:#888;font-size:13px;line-height:1.7}input{width:100%;box-sizing:border-box;font-size:16px;padding:12px;border:1px solid #ddd;border-radius:10px}.qr{display:block;width:240px;height:240px;object-fit:contain;margin:14px auto;border:1px solid #eee;border-radius:12px}.ono{font-size:13px;color:#888}.amt{font-size:17px;font-weight:700;margin-top:4px}.keybox{font-size:20px;font-weight:700;letter-spacing:1px;background:#f0f7ff;border:1.5px dashed #7db3f0;border-radius:12px;padding:16px;text-align:center;word-break:break-all;margin:14px 0}.st{font-size:16px;font-weight:700;margin:10px 0}.pmrow{display:flex;gap:8px;margin:12px 0}.pm{flex:1;padding:11px 0;font-size:15px;border-radius:10px;border:1.5px solid #ddd;background:#fff;color:#333;cursor:pointer}.pm.on{border-color:#111;background:#111;color:#fff;font-weight:700}a.btn{text-decoration:none}';
+function buyPageHtml() {
+  normalizeData();
+  const cfg = data.buyConfig;
+  const offNote = !cfg.enabled
+    ? '<div class="tip" style="color:#c60">卖家正在设置收款方式：可以先下单，订单页会引导你联系卖家付款。</div>'
+    : (!cfg.qrImg && !cfg.aliQrImg && !cfg.paypal ? '<div class="tip" style="color:#c60">收款方式待卖家设置：下单后请按订单页提示联系卖家付款。</div>' : '');
+  return '<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>购买 · LU 保存助手年卡</title><style>' + BUY_STYLE + '</style></head><body><div class="wrap"><div class="card">'
+    + '<h1>📲 LU 保存助手 · 年卡版</h1><div class="tip">保存自己作品的快捷指令年卡，首次激活起 365 天</div>'
+    + '<div class="price">¥' + cfg.price + ' <small>/ 年卡</small></div>'
+    + '<div class="steps">购买流程：<br>1️⃣ 点「立即下单」，生成你的专属订单<br>2️⃣ 在订单页选付款方式（微信 / 支付宝扫码，或 PayPal 付款），付完点「我已付款」<br>3️⃣ 卖家发卡后，卡密自动显示在订单页，粘贴到快捷指令顶部输入框、运行一次即可激活</div>'
+    + '<div class="tip">🌍 海外买家注意：微信、支付宝的个人收款码都不支持境外银行卡付款，请在订单页选 PayPal 付款，付不了再 <a href="https://vlink.cc/yelan" target="_blank">联系卖家</a>。</div>'
+    + offNote
+    + '<input id="contact" placeholder="微信号/备注，方便联系（选填）" maxlength="100">'
+    + '<button class="btn" id="go" onclick="createOrder()">立即下单</button>'
+    + '<div class="tip">下单后请保存好订单号——它是你查看卡密的唯一凭证。卖家确认收款后会在后台给你发卡，一般几分钟内完成。</div>'
+    + '</div></div><script>'
+    + 'async function createOrder(){var btn=document.getElementById("go");btn.disabled=true;btn.textContent="下单中…";try{var r=await fetch("/api/buy/create",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({contact:document.getElementById("contact").value})});var d=await r.json();if(d.ok&&d.orderNo){location.href="/buy/"+d.orderNo}else{alert(d.error||"下单失败，请重试");btn.disabled=false;btn.textContent="立即下单"}}catch(e){alert("网络异常，请重试");btn.disabled=false;btn.textContent="立即下单"}}'
+    + '</' + 'script></body></html>';
+}
+function orderPageHtml(o) {
+  normalizeData();
+  const cfg = data.buyConfig;
+  const state = { orderNo: o.orderNo, amount: o.amount, status: o.status, card: o.status === 'issued' ? (o.card || '') : '', qrImg: cfg.qrImg || '', aliQrImg: cfg.aliQrImg || '', paypal: cfg.paypal || '', enabled: !!cfg.enabled, payMethod: o.payMethod || '', sel: o.payMethod || 'wechat' };
+  const stateJson = JSON.stringify(state).replace(/</g, '\\u003c');
+  return '<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>我的订单 · LU 保存助手年卡</title><style>' + BUY_STYLE + '</style></head><body><div class="wrap"><div class="card">'
+    + '<h1>📲 LU 保存助手 · 年卡版</h1><div id="box"></div>'
+    + '</div></div><script>'
+    + 'var S=' + stateJson + ';'
+    + 'function esc(s){return String(s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;")}'
+    + 'function render(){var el=document.getElementById("box");var h="";'
+    + 'h+=\'<div class="ono">订单号：\'+S.orderNo+\'</div><div class="amt">应付：¥\'+S.amount+\'</div>\';'
+    + 'if(S.status==="pending"){h+=\'<div class="st">待付款 · 先选付款方式</div>\';'
+    + 'h+=\'<div class="pmrow"><button class="pm\'+(S.sel==="wechat"?" on":"")+\'" data-m="wechat" onclick="setM(this)">微信支付</button><button class="pm\'+(S.sel==="alipay"?" on":"")+\'" data-m="alipay" onclick="setM(this)">支付宝</button><button class="pm\'+(S.sel==="paypal"?" on":"")+\'" data-m="paypal" onclick="setM(this)">PayPal</button></div>\';'
+    + 'if(S.sel==="wechat"){'
+    + 'if(S.enabled&&S.qrImg){h+=\'<img class="qr" src="\'+S.qrImg+\'"><div class="tip" style="text-align:center">请用微信扫码支付 ¥\'+S.amount+\'，付完点下方按钮</div><div class="tip" style="text-align:center">🌍 海外银行卡绑定的微信付不了个人收款码？可切换到 PayPal，或<a href="https://vlink.cc/yelan" target="_blank">联系卖家</a></div>\'}'
+    + 'else{h+=\'<div class="tip">微信收款码待卖家设置，请先 <a href="https://vlink.cc/yelan" target="_blank">联系卖家</a> 付款，或换一种付款方式。</div>\'}}'
+    + 'else if(S.sel==="alipay"){'
+    + 'if(S.aliQrImg){h+=\'<img class="qr" src="\'+S.aliQrImg+\'"><div class="tip" style="text-align:center">请用支付宝扫码支付 ¥\'+S.amount+\'，付完点下方按钮</div>\'}'
+    + 'else{h+=\'<div class="tip">支付宝收款码待卖家设置，请 <a href="https://vlink.cc/yelan" target="_blank">联系卖家</a> 付款，或换一种付款方式。</div>\'}}'
+    + 'else{'
+    + 'if(S.paypal){h+=\'<a class="btn" href="\'+esc(S.paypal)+\'" target="_blank" rel="noopener">打开 PayPal 付款</a><div class="tip" style="text-align:center">付款金额 ¥\'+S.amount+\'（PayPal 里按等值外币支付即可），付完回到本页点下方按钮</div>\'}'
+    + 'else{h+=\'<div class="tip">PayPal 付款待卖家设置，请 <a href="https://vlink.cc/yelan" target="_blank">联系卖家</a> 付款，或换一种付款方式。</div>\'}}'
+    + 'h+=\'<button class="btn" onclick="markPaid()">我已付款</button><div class="tip">点完请留在此页等卖家发卡，卡密会自动显示，不用刷新。</div>\'}'
+    + 'else if(S.status==="paid"){h+=\'<div class="st">⏳ 已确认付款，等待卖家发卡</div>\';if(S.payMethod)h+=\'<div class="tip">付款方式：\'+({wechat:"微信",alipay:"支付宝",paypal:"PayPal"}[S.payMethod]||S.payMethod)+\'，卖家会到对应渠道核对到账。</div>\';h+=\'<div class="tip">卖家确认收款后就会发卡。本页每 5 秒自动刷新，卡密出现后粘贴到快捷指令即可。请保存好订单号，凭订单号随时打开本页查看卡密。</div>\'}'
+    + 'else if(S.status==="issued"){h+=\'<div class="st">✅ 你的年卡卡密</div><div class="keybox">\'+esc(S.card)+\'</div><button class="btn" onclick="copyCard()">点此复制卡密</button><div class="tip">使用方法：打开快捷指令，把卡密粘贴到顶部输入框，运行一次即可激活（激活起 365 天，未激活不过期）。</div>\'}'
+    + 'else{h+=\'<div class="st">订单已作废</div><div class="tip">如需购买请回购买页重新下单，或联系卖家。</div>\'}'
+    + 'el.innerHTML=h}'
+    + 'function setM(el){S.sel=el.getAttribute("data-m")||"wechat";render()}'
+    + 'async function markPaid(){try{await fetch("/api/buy/paid",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({orderNo:S.orderNo,payMethod:S.sel})})}catch(e){}S.payMethod=S.sel;S.status="paid";render()}'
+    + 'function copyCard(){var t=S.card;function done(){alert("卡密已复制")}function fb(){var ta=document.createElement("textarea");ta.value=t;document.body.appendChild(ta);ta.select();try{document.execCommand("copy");done()}catch(e){alert("复制失败，请长按卡密手动复制")}document.body.removeChild(ta)}if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t).then(done).catch(fb)}else fb()}'
+    + 'async function poll(){try{var r=await fetch("/api/buy/status?orderNo="+encodeURIComponent(S.orderNo));var d=await r.json();if(d.ok){var ch=d.status!==S.status||(d.card||"")!==S.card;S.status=d.status;if(d.card)S.card=d.card;if(d.payMethod!==undefined)S.payMethod=d.payMethod;if(ch)render()}}catch(e){}if(S.status!=="issued"&&S.status!=="cancelled")setTimeout(poll,5000)}'
+    + 'render();setTimeout(poll,5000);'
+    + '</' + 'script></body></html>';
+}
+function orderNotFoundHtml() {
+  return '<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>订单不存在</title><style>' + BUY_STYLE + '</style></head><body><div class="wrap"><div class="card"><h1>找不到这个订单</h1><div class="tip">请核对订单号是否完整（下单后订单页地址里的那串编号），或回 <a href="/buy">购买页</a> 重新下单。</div></div></div></body></html>';
+}
 
 const server = http.createServer(async (req, res) => {
   const u = new URL(req.url, 'http://x');
@@ -502,6 +612,49 @@ const server = http.createServer(async (req, res) => {
       const btn = cfg.updateUrl ? '<a class="btn" href="' + esc(cfg.updateUrl) + '">⬇️ 获取新版本</a>' : '';
       const html = '<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>保存助手 · 版本更新</title><style>body{font-family:-apple-system,sans-serif;margin:0;background:#f7f7f8;color:#222}.wrap{max-width:560px;margin:0 auto;padding:36px 20px}.card{background:#fff;border-radius:16px;padding:24px;box-shadow:0 2px 12px rgba(0,0,0,.05)}h1{font-size:21px;margin:0 0 6px}.ver{color:#888;font-size:13px;margin-bottom:16px}.note{font-size:15px;line-height:1.7;white-space:normal}.btn{display:block;text-align:center;background:#111;color:#fff;text-decoration:none;font-size:17px;padding:14px;border-radius:12px;margin:22px 0 14px}.tip{color:#888;font-size:13px;line-height:1.7}</style></head><body><div class="wrap"><div class="card"><h1>📲 保存助手有新版本啦</h1><div class="ver">最新版本 v' + (cfg.latestVer || 0) + '</div><div class="note">' + (noteHtml || '本次更新优化了使用体验。') + '</div>' + btn + '<div class="tip">更新方法：点按钮添加新版，添加后把旧版删掉即可。<br>放心：你的卡密和激活都在云端，更新后<b>不用重新激活、不用重新填卡</b>，直接用。</div></div></div></body></html>';
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(html);
+    }
+
+    // ===== 自建购买（v8.7）公开路由 =====
+    if (req.method === 'GET' && u.pathname === '/buy') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(buyPageHtml()); }
+    const buyM = u.pathname.match(/^\/buy\/([A-Za-z0-9-]+)$/);
+    if (req.method === 'GET' && buyM) {
+      normalizeData();
+      const o = findOrder(decodeURIComponent(buyM[1]));
+      if (!o) { res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(orderNotFoundHtml()); }
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(orderPageHtml(o));
+    }
+    if (req.method === 'POST' && u.pathname === '/api/buy/create') {
+      const ip = (req.socket && req.socket.remoteAddress) || '';
+      if (!buyRateOk(ip)) return json(res, 429, { ok: false, error: '下单太频繁，请稍后再试' });
+      const b = await readBody(req);
+      normalizeData();
+      let orderNo = genOrderNo();
+      while (findOrder(orderNo)) orderNo = genOrderNo();
+      const order = { orderNo, amount: data.buyConfig.price, contact: String(b.contact || '').slice(0, 100), status: 'pending', payMethod: '', card: null, createdAt: new Date().toISOString(), paidAt: null, issuedAt: null };
+      data.orders.push(order);
+      saveData(data);
+      return json(res, 200, { ok: true, orderNo: order.orderNo, amount: order.amount });
+    }
+    if (req.method === 'POST' && u.pathname === '/api/buy/paid') {
+      const b = await readBody(req);
+      normalizeData();
+      const o = findOrder(b.orderNo);
+      if (!o) return json(res, 404, { ok: false, error: '订单不存在' });
+      // 记录买家选的付款方式，卖家据此去对应渠道核对到账再发卡
+      if (['wechat', 'alipay', 'paypal'].includes(b.payMethod)) o.payMethod = b.payMethod;
+      // 幂等：已 paid/issued 时重复点不改状态（但付款方式可补记）
+      if (o.status === 'pending') { o.status = 'paid'; o.paidAt = new Date().toISOString(); }
+      if (o.status === 'paid' || o.status === 'issued') saveData(data);
+      return json(res, 200, { ok: true, status: o.status, payMethod: o.payMethod || '' });
+    }
+    if (req.method === 'GET' && u.pathname === '/api/buy/status') {
+      normalizeData();
+      const o = findOrder(u.searchParams.get('orderNo'));
+      if (!o) return json(res, 404, { ok: false, error: '订单不存在' });
+      const out = { ok: true, status: o.status, amount: o.amount, payMethod: o.payMethod || '' };
+      // 卡密只在已发卡后才下发，之前任何人都拿不到
+      if (o.status === 'issued' && o.card) out.card = o.card;
+      return json(res, 200, out);
     }
 
     if (req.method === 'POST' && u.pathname === '/api/activate') {
@@ -530,7 +683,16 @@ const server = http.createServer(async (req, res) => {
       const b = await readBody(req); const v = validateCard(b);
       if (v.error) return json(res, v.code, { ok: false, error: v.error, daysLeft: v.daysLeft ?? null, expiresAt: v.expiresAt ?? null });
       if (!v.card.activatedAt) return json(res, 403, { ok: false, error: '卡密尚未激活，请先激活' });
-      return json(res, 200, { ok: true, expiresAt: v.card.expiresAt, daysLeft: daysLeftOf(v.card), latestVer: (data.appConfig && data.appConfig.latestVer) || 0, updateNote: (data.appConfig && data.appConfig.updateNote) || '', updateUrl: (data.appConfig && data.appConfig.updateUrl) || '' });
+      const out = { ok: true, expiresAt: v.card.expiresAt, daysLeft: daysLeftOf(v.card), latestVer: (data.appConfig && data.appConfig.latestVer) || 0, updateNote: (data.appConfig && data.appConfig.updateNote) || '', updateUrl: (data.appConfig && data.appConfig.updateUrl) || '' };
+      // 附带「更新口令」：更新中心把 LU 的自动口令（30 分钟轮换）发布在共享 Redis 的 uc:update-code:lu-saver，
+      // 每次 check 都现读一次，指令把它显示在更新弹窗里给买家。读不到就不带这个字段，绝不影响验卡本身。
+      if (USE_REDIS) {
+        try {
+          const raw = await redisCmd(['GET', 'uc:update-code:lu-saver']);
+          if (raw) { const p = JSON.parse(raw); if (p && p.code) out.updateCode = String(p.code); }
+        } catch (e) { /* 口令只是附加信息，读失败就省略 */ }
+      }
+      return json(res, 200, out);
     }
     if (req.method === 'POST' && u.pathname === '/api/parse') {
       const b = await readBody(req); const v = validateCard(b);
@@ -574,6 +736,10 @@ const server = http.createServer(async (req, res) => {
           feedback: data.feedback.slice(-50).reverse(),
         });
       }
+      if (req.method === 'GET' && u.pathname === '/api/admin/orders') {
+        normalizeData();
+        return json(res, 200, { ok: true, orders: data.orders.slice(-100).reverse(), buyConfig: data.buyConfig });
+      }
       const b = await readBody(req);
       if (u.pathname === '/api/admin/generate') {
         const keys = []; const n = Math.min(200, Math.max(1, +b.count || 1));
@@ -614,6 +780,41 @@ const server = http.createServer(async (req, res) => {
           saveData(data);
           return json(res, 200, { ok: true, config: data.appConfig });
         }
+      }
+      if (u.pathname === '/api/admin/buy-config') {
+        normalizeData();
+        const qr = String(b.qrImg || '');
+        if (qr && (!qr.startsWith('data:image/') || qr.length > 700 * 1024)) return json(res, 400, { ok: false, error: '微信收款码图片不合规或过大（需小于约 700KB）' });
+        const aliQr = String(b.aliQrImg || '');
+        if (aliQr && (!aliQr.startsWith('data:image/') || aliQr.length > 700 * 1024)) return json(res, 400, { ok: false, error: '支付宝收款码图片不合规或过大（需小于约 700KB）' });
+        const pp = String(b.paypal || '').trim();
+        if (pp.length > 300) return json(res, 400, { ok: false, error: 'PayPal 链接过长（最多 300 字符）' });
+        if (pp && !/^https?:\/\//i.test(pp)) return json(res, 400, { ok: false, error: 'PayPal 链接必须以 http:// 或 https:// 开头' });
+        data.buyConfig = { price: Math.max(0, Math.round((+b.price || 0) * 100) / 100), qrImg: qr, aliQrImg: aliQr, paypal: pp, enabled: !!b.enabled };
+        saveData(data);
+        return json(res, 200, { ok: true, buyConfig: data.buyConfig });
+      }
+      if (u.pathname === '/api/admin/orders/issue') {
+        normalizeData();
+        const o = findOrder(b.orderNo);
+        if (!o) return json(res, 404, { ok: false, error: '订单不存在' });
+        if (o.status === 'issued') return json(res, 400, { ok: false, error: '该订单已发卡，不能重复发卡' });
+        if (o.status === 'cancelled') return json(res, 400, { ok: false, error: '订单已作废，不能发卡' });
+        // 一键发卡：服务器当场生成一张全新年卡（未激活、不过期），卖家不接触卡密本身
+        let key = genKey(); while (findCard(key)) key = genKey();
+        data.cards.push({ key, note: '购买订单 ' + o.orderNo, createdAt: new Date().toISOString(), activatedAt: null, expiresAt: null, deviceId: null, status: 'active', useCount: 0, lastUsedAt: null });
+        o.card = key; o.status = 'issued'; o.issuedAt = new Date().toISOString();
+        saveData(data);
+        return json(res, 200, { ok: true, order: o });
+      }
+      if (u.pathname === '/api/admin/orders/cancel') {
+        normalizeData();
+        const o = findOrder(b.orderNo);
+        if (!o) return json(res, 404, { ok: false, error: '订单不存在' });
+        if (o.status === 'issued') return json(res, 400, { ok: false, error: '已发卡的订单不能作废' });
+        o.status = 'cancelled';
+        saveData(data);
+        return json(res, 200, { ok: true, order: o });
       }
       if (u.pathname === '/api/admin/import') { data = b; normalizeData(); saveData(data); sessions.clear(); return json(res, 200, { ok: true }); }
     }
