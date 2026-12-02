@@ -85,11 +85,12 @@ function normalizeData() {
   if (!Array.isArray(data.feedback)) data.feedback = [];
   if (!data.appConfig || typeof data.appConfig !== 'object') data.appConfig = { latestVer: 0, updateNote: '', updateUrl: '' };
   if (!Array.isArray(data.orders)) data.orders = [];
-  if (!data.buyConfig || typeof data.buyConfig !== 'object') data.buyConfig = { price: 23, qrImg: '', aliQrImg: '', paypal: '', enabled: true };
+  if (!data.buyConfig || typeof data.buyConfig !== 'object') data.buyConfig = { price: 23, qrImg: '', aliQrImg: '', paypal: '', shortcutUrl: '', enabled: true };
   if (typeof data.buyConfig.price !== 'number') data.buyConfig.price = 23;
   if (typeof data.buyConfig.qrImg !== 'string') data.buyConfig.qrImg = '';
   if (typeof data.buyConfig.aliQrImg !== 'string') data.buyConfig.aliQrImg = '';
   if (typeof data.buyConfig.paypal !== 'string') data.buyConfig.paypal = '';
+  if (typeof data.buyConfig.shortcutUrl !== 'string') data.buyConfig.shortcutUrl = '';
   if (typeof data.buyConfig.enabled !== 'boolean') data.buyConfig.enabled = true;
 }
 
@@ -498,7 +499,7 @@ const ADMIN_HTML = `<!doctype html><html lang="zh"><head><meta charset="utf-8"><
 <div class="card"><b>卡密列表</b><div id="list"></div></div>
 <div class="card"><b>平台状态</b> <span style="color:#888;font-size:12px">每个平台贴一条分享链接点「测试」，服务器会真跑一次解析（会消耗少量解析额度）；结果和备注都存在云端，重启不丢。状态不对时先看详情，再去对应通道处理。</span><div id="plats" style="margin-top:10px"></div></div>
 <div class="card"><b>版本更新弹窗</b> <span style="color:#888;font-size:12px">发布新版指令后：把版本号改大、填更新说明和新版 iCloud 链接保存。旧版买家每次运行时会收到更新提示，直到换上新版为止（新版指令里写死的版本号要和这里一致）。</span><br><br>最新版本号 <input id="cfgVer" type="number" style="width:80px"> 更新链接 <input id="cfgUrl" placeholder="新版指令的 iCloud 链接" style="width:320px"><br><br><textarea id="cfgNote" rows="4" style="width:100%;box-sizing:border-box" placeholder="更新说明，如：本次更新：1. 新增 XX；2. 修复 XX"></textarea><br><button onclick="saveCfg()">保存更新设置</button> <span id="cfgTip" style="color:#888;font-size:12px"></span></div>
-<div class="card"><b>🛒 购买订单</b> <span style="color:#888;font-size:12px">买家在购买页 /buy 下单、用微信/支付宝扫码或 PayPal 付款并点「我已付款」后（订单上会标出付款方式，去对应渠道核对到账），这个页面开着就会响铃并闪标题提醒；点「发卡」服务器自动生成一张新卡发给买家，你不用复制、不用手打卡密。</span><br><br>售价 ¥ <input id="buyPrice" type="number" style="width:80px"> <label><input type="checkbox" id="buyEnabled"> 启用购买</label> <label><input type="checkbox" id="muteChk"> 静音</label><br><br>微信收款码 <input type="file" id="buyQrFile" accept="image/*" onchange="qrPick(this)"> <button onclick="qrClear()">清除收款码</button><br><img id="buyQrPrev" style="display:none;width:140px;height:140px;object-fit:contain;border:1px solid #eee;border-radius:8px;margin-top:8px"><br>支付宝收款码 <input type="file" id="buyAliQrFile" accept="image/*" onchange="aliQrPick(this)"> <button onclick="aliQrClear()">清除收款码</button><br><img id="buyAliQrPrev" style="display:none;width:140px;height:140px;object-fit:contain;border:1px solid #eee;border-radius:8px;margin-top:8px"><br>PayPal 收款链接 <input id="buyPaypal" placeholder="如 https://www.paypal.com/paypalme/你的名" style="width:320px"><br><br><button onclick="saveBuyCfg()">保存购买设置</button> <span id="buyCfgTip" style="color:#888;font-size:12px"></span><div id="ordersBox" style="margin-top:12px"></div></div>
+<div class="card"><b>🛒 购买订单</b> <span style="color:#888;font-size:12px">买家在购买页 /buy 下单、用微信/支付宝扫码或 PayPal 付款并点「我已付款」后（订单上会标出付款方式，去对应渠道核对到账），这个页面开着就会响铃并闪标题提醒；点「发卡」服务器自动生成一张新卡发给买家，你不用复制、不用手打卡密。</span><br><br>售价 ¥ <input id="buyPrice" type="number" style="width:80px"> <label><input type="checkbox" id="buyEnabled"> 启用购买</label> <label><input type="checkbox" id="muteChk"> 静音</label><br><br>微信收款码 <input type="file" id="buyQrFile" accept="image/*" onchange="qrPick(this)"> <button onclick="qrClear()">清除收款码</button><br><img id="buyQrPrev" style="display:none;width:140px;height:140px;object-fit:contain;border:1px solid #eee;border-radius:8px;margin-top:8px"><br>支付宝收款码 <input type="file" id="buyAliQrFile" accept="image/*" onchange="aliQrPick(this)"> <button onclick="aliQrClear()">清除收款码</button><br><img id="buyAliQrPrev" style="display:none;width:140px;height:140px;object-fit:contain;border:1px solid #eee;border-radius:8px;margin-top:8px"><br>PayPal 收款链接 <input id="buyPaypal" placeholder="如 https://www.paypal.com/paypalme/你的名" style="width:320px"><br><br>指令下载链接（iCloud） <input id="buyShortcut" placeholder="如 https://www.icloud.com/shortcuts/…" style="width:320px"> <span style="color:#888;font-size:12px">买家付款、你发卡后，订单页会出现「添加快捷指令」按钮，买家点它就能装指令</span><br><br><button onclick="saveBuyCfg()">保存购买设置</button> <span id="buyCfgTip" style="color:#888;font-size:12px"></span><div id="ordersBox" style="margin-top:12px"></div></div>
 <div class="card"><b>买家问题反馈</b> <button onclick="fbClear()" style="float:right">清空</button><div id="fbs" style="margin-top:10px"></div></div></div>
 <script>
 async function api(u,o={}){const r=await fetch(u,{headers:{'Content-Type':'application/json'},...o});return r.json()}
@@ -526,8 +527,8 @@ function qrPick(inp){var f=inp.files[0];if(!f)return;var rd=new FileReader();rd.
 function qrClear(){buyQrData='';buyQrPrev.src='';buyQrPrev.style.display='none';buyQrFile.value=''}
 function aliQrPick(inp){var f=inp.files[0];if(!f)return;var rd=new FileReader();rd.onload=function(){var img=new Image();img.onload=function(){var sc=Math.min(1,600/Math.max(img.width,img.height));var cv=document.createElement('canvas');cv.width=Math.round(img.width*sc);cv.height=Math.round(img.height*sc);cv.getContext('2d').drawImage(img,0,0,cv.width,cv.height);buyAliQrData=cv.toDataURL('image/jpeg',0.85);buyAliQrPrev.src=buyAliQrData;buyAliQrPrev.style.display='block'};img.src=rd.result};rd.readAsDataURL(f)}
 function aliQrClear(){buyAliQrData='';buyAliQrPrev.src='';buyAliQrPrev.style.display='none';buyAliQrFile.value=''}
-async function saveBuyCfg(){const d=await api('/api/admin/buy-config',{method:'POST',body:JSON.stringify({price:+buyPrice.value||0,qrImg:buyQrData,aliQrImg:buyAliQrData,paypal:buyPaypal.value.trim(),enabled:buyEnabled.checked})});buyCfgTip.textContent=d.ok?'已保存 ✅':'保存失败：'+(d.error||'');if(d.ok)setTimeout(()=>buyCfgTip.textContent='',4000)}
-async function loadOrders(first){const d=await api('/api/admin/orders');if(!d.ok)return;if(first){buyPrice.value=d.buyConfig.price;buyEnabled.checked=!!d.buyConfig.enabled;buyQrData=d.buyConfig.qrImg||'';if(buyQrData){buyQrPrev.src=buyQrData;buyQrPrev.style.display='block'}buyAliQrData=d.buyConfig.aliQrImg||'';if(buyAliQrData){buyAliQrPrev.src=buyAliQrData;buyAliQrPrev.style.display='block'}buyPaypal.value=d.buyConfig.paypal||''}
+async function saveBuyCfg(){const d=await api('/api/admin/buy-config',{method:'POST',body:JSON.stringify({price:+buyPrice.value||0,qrImg:buyQrData,aliQrImg:buyAliQrData,paypal:buyPaypal.value.trim(),shortcutUrl:buyShortcut.value.trim(),enabled:buyEnabled.checked})});buyCfgTip.textContent=d.ok?'已保存 ✅':'保存失败：'+(d.error||'');if(d.ok)setTimeout(()=>buyCfgTip.textContent='',4000)}
+async function loadOrders(first){const d=await api('/api/admin/orders');if(!d.ok)return;if(first){buyPrice.value=d.buyConfig.price;buyEnabled.checked=!!d.buyConfig.enabled;buyQrData=d.buyConfig.qrImg||'';if(buyQrData){buyQrPrev.src=buyQrData;buyQrPrev.style.display='block'}buyAliQrData=d.buyConfig.aliQrImg||'';if(buyAliQrData){buyAliQrPrev.src=buyAliQrData;buyAliQrPrev.style.display='block'}buyPaypal.value=d.buyConfig.paypal||'';buyShortcut.value=d.buyConfig.shortcutUrl||''}
 const stMap={pending:'🟡 待付款',paid:'🔵 待发卡',issued:'🟢 已发卡',cancelled:'⚫ 已作废'};
 const cur={};d.orders.forEach(o=>{cur[o.orderNo]=o.status});
 if(ordPrev){let hasNew=false;d.orders.forEach(o=>{if(!(o.orderNo in ordPrev))hasNew=true;else if(ordPrev[o.orderNo]!=='paid'&&o.status==='paid')hasNew=true});if(hasNew){beep();startFlash()}}
@@ -582,7 +583,7 @@ function buyPageHtml() {
 function orderPageHtml(o) {
   normalizeData();
   const cfg = data.buyConfig;
-  const state = { orderNo: o.orderNo, amount: o.amount, status: o.status, card: o.status === 'issued' ? (o.card || '') : '', qrImg: cfg.qrImg || '', aliQrImg: cfg.aliQrImg || '', paypal: cfg.paypal || '', enabled: !!cfg.enabled, payMethod: o.payMethod || '', sel: o.payMethod || 'wechat' };
+  const state = { orderNo: o.orderNo, amount: o.amount, status: o.status, card: o.status === 'issued' ? (o.card || '') : '', qrImg: cfg.qrImg || '', aliQrImg: cfg.aliQrImg || '', paypal: cfg.paypal || '', shortcutUrl: cfg.shortcutUrl || '', enabled: !!cfg.enabled, payMethod: o.payMethod || '', sel: o.payMethod || 'wechat' };
   const stateJson = JSON.stringify(state).replace(/</g, '\\u003c');
   const blobs = '<div class="blob b1"></div><div class="blob b2"></div><div class="blob b3"></div><div class="blob b4"></div>';
   return '<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>我的订单 · LU 保存助手年卡</title><style>' + BUY_STYLE + '</style></head><body>' + blobs + '<div class="wrap"><div class="card">'
@@ -608,7 +609,9 @@ function orderPageHtml(o) {
     + 'else{h+=\'<div class="tip">PayPal 付款待卖家设置，请 <a href="https://vlink.cc/yelan" target="_blank">联系卖家</a> 付款，或换一种付款方式。</div>\'}}'
     + 'h+=\'<button class="btn" onclick="markPaid()">我已付款</button><div class="hint">💡 付款后请回到本页等卡密出现，<b>不要关闭本页</b>：卖家确认收款发卡后，卡密会自动显示在这里，不用刷新。</div>\'}'
     + 'else if(S.status==="paid"){h+=\'<div class="st">⏳ 已确认付款，等待卖家发卡</div>\';if(S.payMethod)h+=\'<div class="tip">付款方式：\'+({wechat:"微信",alipay:"支付宝",paypal:"PayPal"}[S.payMethod]||S.payMethod)+\'，卖家会到对应渠道核对到账。</div>\';h+=\'<div class="hint">💡 请留在此页等卡密出现，<b>不要关闭本页</b>：本页每 5 秒自动刷新，卡密出现后粘贴到快捷指令即可。请保存好订单号，凭订单号随时打开本页查看卡密。</div>\'}'
-    + 'else if(S.status==="issued"){h+=\'<div class="st">✅ 你的年卡卡密</div><div class="keybox">\'+esc(S.card)+\'</div><button class="btn" onclick="copyCard()">点此复制卡密</button><div class="tip">使用方法：打开快捷指令，把卡密粘贴到顶部输入框，运行一次即可激活（激活起 365 天，未激活不过期）。</div>\'}'
+    + 'else if(S.status==="issued"){h+=\'<div class="st">✅ 你的年卡卡密</div><div class="keybox">\'+esc(S.card)+\'</div><button class="btn" onclick="copyCard()">点此复制卡密</button>\';'
+    + 'if(S.shortcutUrl){h+=\'<div class="sect" style="margin-top:22px">📥 下一步：添加快捷指令</div><a class="btn" style="margin-top:4px" href="\'+esc(S.shortcutUrl)+\'" target="_blank" rel="noopener">📥 点此添加快捷指令</a><div class="step"><div class="sno">1</div><div class="stx">点上方按钮，把指令添加到「快捷指令」App。</div></div><div class="step"><div class="sno">2</div><div class="stx">回到本页，复制上面的卡密。</div></div><div class="step"><div class="sno">3</div><div class="stx">打开指令，把卡密粘贴到顶部输入框，运行一次即可激活（激活起 365 天，未激活不过期）。</div></div>\'}'
+    + 'else{h+=\'<div class="tip">指令下载链接请点下方「联系卖家」向卖家索取。</div><div class="tip">使用方法：打开快捷指令，把卡密粘贴到顶部输入框，运行一次即可激活（激活起 365 天，未激活不过期）。</div>\'}}'
     + 'else{h+=\'<div class="st">订单已作废</div><div class="tip">如需购买请回购买页重新下单，或联系卖家。</div>\'}'
     + 'h+=\'<div class="foot" style="margin-top:16px">有问题？<a href="https://vlink.cc/yelan" target="_blank">💁 联系卖家</a><br><a class="wa waGate" style="display:none" href="https://wa.me/qr/EFJ3YOGDCS3YI1" target="_blank" rel="noopener">💬 WhatsApp 联系卖家</a></div>\';'
     + 'el.innerHTML=h;waGate()}'
@@ -815,7 +818,10 @@ const server = http.createServer(async (req, res) => {
         const pp = String(b.paypal || '').trim();
         if (pp.length > 300) return json(res, 400, { ok: false, error: 'PayPal 链接过长（最多 300 字符）' });
         if (pp && !/^https?:\/\//i.test(pp)) return json(res, 400, { ok: false, error: 'PayPal 链接必须以 http:// 或 https:// 开头' });
-        data.buyConfig = { price: Math.max(0, Math.round((+b.price || 0) * 100) / 100), qrImg: qr, aliQrImg: aliQr, paypal: pp, enabled: !!b.enabled };
+        const sc = String(b.shortcutUrl || '').trim();
+        if (sc.length > 500) return json(res, 400, { ok: false, error: '指令下载链接过长（最多 500 字符）' });
+        if (sc && !/^https?:\/\//i.test(sc)) return json(res, 400, { ok: false, error: '指令下载链接必须以 http:// 或 https:// 开头' });
+        data.buyConfig = { price: Math.max(0, Math.round((+b.price || 0) * 100) / 100), qrImg: qr, aliQrImg: aliQr, paypal: pp, shortcutUrl: sc, enabled: !!b.enabled };
         saveData(data);
         return json(res, 200, { ok: true, buyConfig: data.buyConfig });
       }
