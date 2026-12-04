@@ -4,6 +4,16 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+// ===== 随机配色主题（纯展示：每次打开页面随机一套配色，不存 storage，不影响任何逻辑）=====
+// sky=默认工作台配色（:root 默认值）；其余 5 套靠 [data-theme] 覆盖 CSS 变量。
+const THEME_JS = '<script>document.documentElement.dataset.theme=["dream","candy","mint","rainbow","confetti","sky"][Math.floor(Math.random()*6)]</scr' + 'ipt>';
+const THEME_CSS = ':root{--wash:#eef3fb;--awash:linear-gradient(180deg,#e9f1fd 0%,#f2f4fb 42%,#f7f3ec 100%);--blob1:#ffc987;--blob2:#a5d6ff;--blob3:#c9bdff;--blob4:#d7f095;--chip1:#ffe7c4;--chip2:#d8ecff;--chip3:#e6e1ff;--chip4:#eef7cf;--acc1:linear-gradient(135deg,#ffb37b,#ff8f6b);--acc2:linear-gradient(135deg,#8fc9ff,#5ea9f5);--acc3:linear-gradient(135deg,#b8a9ff,#957ff0);--acc4:linear-gradient(135deg,#c9e889,#9ccf4e);--acc5:linear-gradient(135deg,#ffaebd,#ff8fa8);--tile1:linear-gradient(135deg,#ffc987,#ffab63);--tile2:linear-gradient(135deg,#a5d6ff,#7cc0ff);--tile3:linear-gradient(135deg,#c9bdff,#a78fff);--tile4:linear-gradient(135deg,#d7f095,#b5dd63);--tile5:linear-gradient(135deg,#ffc2cf,#ff9db4);--tierall:linear-gradient(150deg,#ffe3ae,#ffd3e0);--recgrad:linear-gradient(92deg,#ff9d5c,#ff6b9d);--keygrad:linear-gradient(135deg,#e9e4ff,#d9ecff);--keygrad2:linear-gradient(135deg,#f2efff,#e8f2ff);--keyline:#b8a9ff;--hintbg:#eef5ff;--hintline:#cfe4ff;--linegrad:linear-gradient(90deg,#ffb37b,#8fc9ff)}html[data-theme="dream"]{--wash:#fff3e0;--awash:linear-gradient(180deg,#ffe9c9 0%,#fff3e2 45%,#fff8ec 100%);--blob1:#ffb35c;--blob2:#ffd166;--blob3:#ff9e7b;--blob4:#ffe29a;--chip1:#ffe0ae;--chip2:#ffd9a8;--chip3:#ffedbe;--chip4:#ffe7cc;--acc1:linear-gradient(135deg,#ffb35c,#ff8f57);--acc2:linear-gradient(135deg,#ffd166,#ffab3c);--acc3:linear-gradient(135deg,#ff9e7b,#ff7a59);--acc4:linear-gradient(135deg,#ffe29a,#ffc94d);--acc5:linear-gradient(135deg,#ffc2a3,#ff9671);--tile1:linear-gradient(135deg,#ffc987,#ff9e57);--tile2:linear-gradient(135deg,#ffd166,#ffb03a);--tile3:linear-gradient(135deg,#ffb59e,#ff8f6b);--tile4:linear-gradient(135deg,#ffe29a,#ffc94d);--tile5:linear-gradient(135deg,#ffc2a3,#ff9671);--tierall:linear-gradient(150deg,#ffd166,#ff9e7b);--recgrad:linear-gradient(92deg,#ff8a3c,#ff5e62);--keygrad:linear-gradient(135deg,#ffe9c9,#ffd9a8);--keygrad2:linear-gradient(135deg,#fff3e0,#ffe3ba);--keyline:#eda959;--hintbg:#fff4e0;--hintline:#ffd9a0;--linegrad:linear-gradient(90deg,#ffb35c,#ffd166)}html[data-theme="candy"]{--wash:#fdf0f7;--awash:linear-gradient(180deg,#ffe3f1 0%,#f3e8ff 45%,#e6fbfb 100%);--blob1:#ff9ecf;--blob2:#c9a7ff;--blob3:#8fe8f2;--blob4:#ffb3d9;--chip1:#ffd7ea;--chip2:#e6dcff;--chip3:#d3f6fa;--chip4:#ffe0ef;--acc1:linear-gradient(135deg,#ff8fc7,#ff5fa8);--acc2:linear-gradient(135deg,#c9a7ff,#a678ff);--acc3:linear-gradient(135deg,#7fe3f0,#4cc9dd);--acc4:linear-gradient(135deg,#ffb3d9,#ff85c2);--acc5:linear-gradient(135deg,#d8bfff,#b18cff);--tile1:linear-gradient(135deg,#ffb3d9,#ff7eb6);--tile2:linear-gradient(135deg,#d0b3ff,#a678ff);--tile3:linear-gradient(135deg,#a5ecf5,#5fd4e6);--tile4:linear-gradient(135deg,#ffc7e3,#ff9ecf);--tile5:linear-gradient(135deg,#c9b8ff,#9d8cff);--tierall:linear-gradient(150deg,#ffc7e3,#c9b8ff);--recgrad:linear-gradient(92deg,#ff6bb5,#a678ff);--keygrad:linear-gradient(135deg,#ffe0f0,#e3dcff);--keygrad2:linear-gradient(135deg,#fff0f7,#eee8ff);--keyline:#d3a6e8;--hintbg:#fdf0fa;--hintline:#f3c6e8;--linegrad:linear-gradient(90deg,#ff8fc7,#8fe8f2)}html[data-theme="mint"]{--wash:#eafaf1;--awash:linear-gradient(180deg,#d9f6e6 0%,#ecfbf2 45%,#f6fbf4 100%);--blob1:#7fe0b2;--blob2:#a8ecc9;--blob3:#5ecf9a;--blob4:#c9f2d8;--chip1:#d3f5e3;--chip2:#c2eedb;--chip3:#e2f8ec;--chip4:#cdf3e2;--acc1:linear-gradient(135deg,#3ecf8e,#1da866);--acc2:linear-gradient(135deg,#57d99d,#25b373);--acc3:linear-gradient(135deg,#7fe0b2,#3cc184);--acc4:linear-gradient(135deg,#a8ecc9,#57c785);--acc5:linear-gradient(135deg,#4cc98a,#159a5c);--tile1:linear-gradient(135deg,#a8ecc9,#4cc98a);--tile2:linear-gradient(135deg,#8fe3c0,#2faf74);--tile3:linear-gradient(135deg,#c9f2d8,#63cf96);--tile4:linear-gradient(135deg,#9fe8bb,#35b978);--tile5:linear-gradient(135deg,#b5efd2,#57c785);--tierall:linear-gradient(150deg,#b5efd2,#7fe0b2);--recgrad:linear-gradient(92deg,#12a150,#0e8a5f);--keygrad:linear-gradient(135deg,#d9f6e6,#c2eedb);--keygrad2:linear-gradient(135deg,#eafaf1,#d3f5e3);--keyline:#57b985;--hintbg:#eafaf1;--hintline:#b5e8cd;--linegrad:linear-gradient(90deg,#3ecf8e,#7fe0b2)}html[data-theme="rainbow"]{--wash:linear-gradient(160deg,#ffe3ec 0%,#fff3d6 30%,#e2f9e5 55%,#ddeffb 80%,#eee7ff 100%);--awash:linear-gradient(180deg,#ffe3ec 0%,#fff3d6 30%,#e2f9e5 55%,#ddeffb 80%,#eee7ff 100%);--blob1:#ffaebd;--blob2:#ffd166;--blob3:#8fe3c0;--blob4:#8fc9ff;--chip1:#ffd7e0;--chip2:#ffedbe;--chip3:#d3f5e3;--chip4:#d6ecff;--acc1:linear-gradient(135deg,#ff9db4,#ff7a9c);--acc2:linear-gradient(135deg,#ffb03a,#ff9435);--acc3:linear-gradient(135deg,#57d99d,#25b373);--acc4:linear-gradient(135deg,#7cc0ff,#4a9fe8);--acc5:linear-gradient(135deg,#b8a9ff,#957ff0);--tile1:linear-gradient(135deg,#ffc2cf,#ff8fab);--tile2:linear-gradient(135deg,#ffd9a0,#ffb03a);--tile3:linear-gradient(135deg,#b8f0cd,#4cc98a);--tile4:linear-gradient(135deg,#a5d6ff,#5ea9f5);--tile5:linear-gradient(135deg,#ddd0ff,#a78fff);--tierall:linear-gradient(150deg,#ffd7e0,#c9e7ff);--recgrad:linear-gradient(92deg,#ff7eb6,#ffa94d);--keygrad:linear-gradient(135deg,#ffe3f1,#ddeffb);--keygrad2:linear-gradient(135deg,#fff0f6,#e8f4ff);--keyline:#c3a6e8;--hintbg:#eef6ff;--hintline:#cfe0f7;--linegrad:linear-gradient(90deg,#ff9db4,#8fc9ff)}html[data-theme="confetti"]{--wash:radial-gradient(circle at 12% 20%,rgba(255,110,150,.20) 0 5px,transparent 6.5px),radial-gradient(circle at 85% 12%,rgba(255,180,60,.25) 0 4px,transparent 5.5px),radial-gradient(circle at 68% 80%,rgba(140,120,255,.20) 0 5px,transparent 6.5px),radial-gradient(circle at 25% 88%,rgba(80,200,160,.20) 0 4px,transparent 5.5px),radial-gradient(circle at 48% 42%,rgba(255,140,90,.16) 0 3.5px,transparent 5px),linear-gradient(180deg,#ffe9d6,#fdeef3 50%,#efe9ff);--awash:radial-gradient(circle at 12% 20%,rgba(255,110,150,.20) 0 5px,transparent 6.5px),radial-gradient(circle at 85% 12%,rgba(255,180,60,.25) 0 4px,transparent 5.5px),radial-gradient(circle at 68% 80%,rgba(140,120,255,.20) 0 5px,transparent 6.5px),radial-gradient(circle at 25% 88%,rgba(80,200,160,.20) 0 4px,transparent 5.5px),radial-gradient(circle at 48% 42%,rgba(255,140,90,.16) 0 3.5px,transparent 5px),linear-gradient(180deg,#ffe9d6,#fdeef3 50%,#efe9ff);--blob1:#ffb37b;--blob2:#ff9ecf;--blob3:#c9a7ff;--blob4:#ffc94d;--chip1:#ffe0c2;--chip2:#ffd7e6;--chip3:#e3dcff;--chip4:#fff0c9;--acc1:linear-gradient(135deg,#ff9d5c,#ff7847);--acc2:linear-gradient(135deg,#ff8fc7,#ff5fa8);--acc3:linear-gradient(135deg,#b8a9ff,#8f7bf0);--acc4:linear-gradient(135deg,#ffc94d,#ffab3c);--acc5:linear-gradient(135deg,#ffab9e,#ff7a66);--tile1:linear-gradient(135deg,#ffc987,#ff8f6b);--tile2:linear-gradient(135deg,#ffb3d1,#ff7eb6);--tile3:linear-gradient(135deg,#cdbcf7,#a78fff);--tile4:linear-gradient(135deg,#ffe29a,#ffb03a);--tile5:linear-gradient(135deg,#ffc2b8,#ff9671);--tierall:linear-gradient(150deg,#ffd9a8,#ffc2d4);--recgrad:linear-gradient(92deg,#ff7847,#ff4d8d);--keygrad:linear-gradient(135deg,#ffe9d6,#ffe0ec);--keygrad2:linear-gradient(135deg,#fff3e4,#ffe9f2);--keyline:#f2a65e;--hintbg:#fff6ea;--hintline:#ffdcae;--linegrad:linear-gradient(90deg,#ff7847,#ff8fc7)}.mascot{float:right;width:96px;height:96px;object-fit:cover;border-radius:20px;box-shadow:0 10px 24px rgba(90,60,20,.18);margin:2px 0 10px 14px}.mascot.sm{width:64px;height:64px;border-radius:16px}.amascot{float:right;width:88px;height:88px;object-fit:cover;border-radius:20px;box-shadow:0 12px 26px rgba(90,110,160,.18);margin:2px 0 10px 16px}';
+// ===== 吉祥物图片：启动时读入内存缓存；文件缺失时对应 /assets 路由 404，页面里图片自动隐藏 =====
+const ASSET_FILES = {};
+for (const f of ['lu-sleep.jpg', 'pikachu-sleep.jpg']) {
+  try { ASSET_FILES[f] = fs.readFileSync(path.join(__dirname, f)); } catch (e) { /* 文件缺失不影响服务 */ }
+}
+
 
 const PORT = process.env.PORT || 10000;
 const DATA_FILE = path.join(__dirname, 'data.json');
@@ -213,6 +223,26 @@ const platformOf = url => PLATFORMS.find(p => p.hosts.test(String(url || ''))) |
 function findCard(key) { return data.cards.find(c => c.key === String(key || '').trim().toUpperCase()); }
 
 // ===== 使用统计 + 失败分析（2026-12-04）：后台能实时看到谁在用、用多少次、谁在哪一步失败、什么原因。
+// 买家请求 IP：反代（Render）后看 x-forwarded-for 第一跳，没有就用 socket 地址。只用于后台统计展示。
+function clientIpOf(req) {
+  try {
+    const xff = req && req.headers ? req.headers['x-forwarded-for'] : '';
+    let ip = xff ? String(xff).split(',')[0].trim() : '';
+    if (!ip && req && req.socket) ip = req.socket.remoteAddress || '';
+    return String(ip || '').replace(/^::ffff:/, '').slice(0, 64);
+  } catch { return ''; }
+}
+// 把这次请求的 IP / 设备型号顺手记到卡上（lastIp/lastIpAt/lastModel/lastOs），后台明细的「最近 IP / 型号」从这里取。
+// 型号是新版指令才会上报的字段（请求体里的 model/os），老版指令不带也完全无感。全程静默，绝不影响任何响应。
+function touchCardMeta(card, meta) {
+  try {
+    if (!card || !meta) return;
+    if (meta.ip) { card.lastIp = meta.ip; card.lastIpAt = new Date().toISOString(); }
+    if (meta.model) card.lastModel = String(meta.model).slice(0, 60);
+    if (meta.os) card.lastOs = String(meta.os).slice(0, 40);
+  } catch {}
+}
+
 // usageEvents 只做流水记录（上限 2000 条 FIFO），记录动作全程 try/catch，绝不影响任何接口的响应——
 // 老版快捷指令的响应格式一个字节都不变。
 function recordUsage(ev) {
@@ -222,6 +252,9 @@ function recordUsage(ev) {
     if (ev.platform) e.platform = String(ev.platform).slice(0, 40);
     if (typeof ev.ms === 'number' && Number.isFinite(ev.ms)) e.ms = Math.max(0, Math.round(ev.ms));
     if (ev.error) e.error = String(ev.error).slice(0, 200);
+    if (ev.ip) e.ip = String(ev.ip).slice(0, 64);
+    if (ev.model) e.model = String(ev.model).slice(0, 60);
+    if (ev.os) e.os = String(ev.os).slice(0, 40);
     if (ev.logged) e.logged = true; // 这条失败已经进了 parseFailures，统计合并时不要重复算
     data.usageEvents.push(e);
     if (data.usageEvents.length > 2000) data.usageEvents = data.usageEvents.slice(-2000);
@@ -269,12 +302,13 @@ function computeStats() {
   for (const f of data.parseFailures) {
     const card = resolveCard(f);
     const a = analyzeFailure(f.error);
-    fails.push({ at: f.at || '', card, note: noteOf[card] || '', deviceId: f.deviceId || '', platform: f.platform || '', platformName: platName[f.platform] || f.platform || '', step: f.step || (f.source === 'client' ? '买家上报' : '服务器解析'), error: f.error || '', cause: a.cause, reply: a.reply, source: f.source || 'server' });
+    const cardFull = f.cardFull || (card && String(card).length > String(f.card || '').length ? card : '');
+    fails.push({ at: f.at || '', card, cardFull, note: noteOf[card] || '', deviceId: f.deviceId || '', platform: f.platform || '', platformName: platName[f.platform] || f.platform || '', step: f.step || (f.source === 'client' ? '买家上报' : '服务器解析'), error: f.error || '', cause: a.cause, reply: a.reply, source: f.source || 'server' });
   }
   for (const e of evs) {
     if (e.kind !== 'parse' || e.ok || e.logged) continue;
     const a = analyzeFailure(e.error);
-    fails.push({ at: e.at, card: e.card || '', note: noteOf[e.card] || '', deviceId: e.deviceId || '', platform: e.platform || '', platformName: platName[e.platform] || e.platform || '', step: '解析', error: e.error || '', cause: a.cause, reply: a.reply, source: 'server' });
+    fails.push({ at: e.at, card: e.card || '', cardFull: e.card || '', note: noteOf[e.card] || '', deviceId: e.deviceId || '', platform: e.platform || '', platformName: platName[e.platform] || e.platform || '', step: '解析', error: e.error || '', cause: a.cause, reply: a.reply, source: 'server' });
   }
   fails.sort((x, y) => String(y.at).localeCompare(String(x.at)));
   // 事件口径的量（今日/成功率/平均耗时只按事件算——历史基线没有这些维度，见统计区注脚）
@@ -299,12 +333,14 @@ function computeStats() {
   const per = {};
   for (const e of evs) {
     if (!e.card) continue;
-    const p = per[e.card] || (per[e.card] = { card: e.card, note: noteOf[e.card] || '', deviceId: '', runs: 0, saves: 0, failures: 0, lastAt: '', _pc: {} });
+    const p = per[e.card] || (per[e.card] = { card: e.card, note: noteOf[e.card] || '', deviceId: '', ip: '', model: '', runs: 0, saves: 0, failures: 0, lastAt: '', _pc: {} });
     if (e.kind === 'parse') { p.runs++; if (e.ok) { p.saves++; if (e.platform) p._pc[e.platform] = (p._pc[e.platform] || 0) + 1; } }
     if (e.deviceId) p.deviceId = e.deviceId;
+    if (e.ip) p.ip = e.ip;
+    if (e.model) p.model = e.model;
     if (String(e.at) > String(p.lastAt)) p.lastAt = e.at;
   }
-  for (const f of fails) { if (f.card && per[f.card]) per[f.card].failures++; else if (f.card) { per[f.card] = { card: f.card, note: f.note || '', deviceId: f.deviceId || '', runs: 0, failures: 1, lastAt: f.at }; } }
+  for (const f of fails) { if (f.card && per[f.card]) per[f.card].failures++; else if (f.card) { per[f.card] = { card: f.card, note: f.note || '', deviceId: f.deviceId || '', ip: '', model: '', runs: 0, failures: 1, lastAt: f.at }; } }
   // 基线合并（数据校准）：卡密库的 useCount 是统计功能上线前就累计的历史次数（解析成功时 +1），
   // 并入每位买家，让后台「总解析人次」和卡密列表的「次数」对得上：runs = max(历史计数, 事件解析数)。
   // 保存成功/失败/保存平台没有历史数据，仍只按事件算；已激活但还没有事件的卡也要进明细表。
@@ -314,9 +350,11 @@ function computeStats() {
     const base = c.useCount || 0;
     if (!c.activatedAt && !base) continue;
     let p = per[c.key];
-    if (!p) { p = per[c.key] = { card: c.key, note: c.note || '', deviceId: c.deviceId || '', runs: 0, saves: 0, failures: 0, lastAt: c.lastUsedAt || c.activatedAt || '', _pc: {} }; }
+    if (!p) { p = per[c.key] = { card: c.key, note: c.note || '', deviceId: c.deviceId || '', ip: c.lastIp || '', model: c.lastModel || '', runs: 0, saves: 0, failures: 0, lastAt: c.lastUsedAt || c.activatedAt || '', _pc: {} }; }
     if (!p.note && c.note) p.note = c.note;
     if (!p.deviceId && c.deviceId) p.deviceId = c.deviceId;
+    if (!p.ip && c.lastIp) p.ip = c.lastIp;
+    if (!p.model && c.lastModel) p.model = c.lastModel;
     if (base > p.runs) p.runs = base;
     if (c.lastUsedAt && String(c.lastUsedAt) > String(p.lastAt || '')) p.lastAt = c.lastUsedAt;
     if (p.deviceId) devices.add(p.deviceId);
@@ -1488,11 +1526,11 @@ const sessions = new Set();
 function isAdmin(req) { const t = (req.headers.cookie || '').match(/ms_admin=([a-f0-9]+)/); return t && sessions.has(t[1]); }
 
 const ADMIN_HTML = `<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>快捷指令卡密后台</title><style>:root{--ink:#1b1e24;--body:#33373f;--mut:#5f666e;--line:#e4eaf2;--line2:#eef1f6;--red:#b42318;--redbg:#fef3f2;--sky:#3b82c4}
+${THEME_JS}<title>快捷指令卡密后台</title><style>:root{--ink:#1b1e24;--body:#33373f;--mut:#5f666e;--line:#e4eaf2;--line2:#eef1f6;--red:#b42318;--redbg:#fef3f2;--sky:#3b82c4}
 *{box-sizing:border-box}
 html{scroll-behavior:smooth}
 body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;max-width:1150px;margin:0 auto;padding:26px 20px 60px;background:#f2f5fa;color:var(--body);font-size:15px;line-height:1.55;-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
-body::before{content:'';position:fixed;inset:0;background:linear-gradient(180deg,#e9f1fd 0%,#f2f4fb 42%,#f7f3ec 100%);z-index:-1}
+body::before{content:'';position:fixed;inset:0;background:var(--awash,linear-gradient(180deg,#e9f1fd 0%,#f2f4fb 42%,#f7f3ec 100%));z-index:-1}
 input,select,textarea{font-size:14.5px;padding:9px 13px;border-radius:12px;border:1px solid #dde4ee;background:#fff;color:var(--body);outline:none;transition:border-color .15s,box-shadow .15s;font-family:inherit}
 input:focus,select:focus,textarea:focus{border-color:#a9c3f2;box-shadow:0 0 0 3px rgba(120,160,240,.18)}
 input[type=checkbox]{padding:0;box-shadow:none;accent-color:#17181c;width:15px;height:15px;vertical-align:-2px}
@@ -1509,11 +1547,11 @@ tr:last-child td{border-bottom:0}
 table tr:hover td{background:#f7f9fd}
 .card{background:#fff;padding:24px 26px;border-radius:20px;border:1px solid rgba(228,234,242,.9);box-shadow:0 2px 6px rgba(90,110,160,.05),0 18px 40px rgba(90,110,160,.07);margin-bottom:22px;overflow-x:auto;scroll-margin-top:142px}
 .card>b:first-child{font-size:15.5px;font-weight:700;letter-spacing:-.01em;color:var(--ink)}
-.card>b:first-child::before{content:'';display:inline-block;width:9px;height:9px;border-radius:3.5px;margin-right:9px;vertical-align:1px;background:linear-gradient(135deg,#ffb37b,#ff8f6b)}
-#main>.card:nth-of-type(5n+2)>b:first-child::before{background:linear-gradient(135deg,#8fc9ff,#5ea9f5)}
-#main>.card:nth-of-type(5n+3)>b:first-child::before{background:linear-gradient(135deg,#b8a9ff,#957ff0)}
-#main>.card:nth-of-type(5n+4)>b:first-child::before{background:linear-gradient(135deg,#c9e889,#9ccf4e)}
-#main>.card:nth-of-type(5n+5)>b:first-child::before{background:linear-gradient(135deg,#ffaebd,#ff8fa8)}
+.card>b:first-child::before{content:'';display:inline-block;width:9px;height:9px;border-radius:3.5px;margin-right:9px;vertical-align:1px;background:var(--acc1,linear-gradient(135deg,#ffb37b,#ff8f6b))}
+#main>.card:nth-of-type(5n+2)>b:first-child::before{background:var(--acc2,linear-gradient(135deg,#8fc9ff,#5ea9f5))}
+#main>.card:nth-of-type(5n+3)>b:first-child::before{background:var(--acc3,linear-gradient(135deg,#b8a9ff,#957ff0))}
+#main>.card:nth-of-type(5n+4)>b:first-child::before{background:var(--acc4,linear-gradient(135deg,#c9e889,#9ccf4e))}
+#main>.card:nth-of-type(5n+5)>b:first-child::before{background:var(--acc5,linear-gradient(135deg,#ffaebd,#ff8fa8))}
 .sec-note{color:var(--mut);font-size:12.5px;line-height:1.6}
 .xnav{position:sticky;top:12px;z-index:60;display:flex;gap:4px;background:rgba(255,255,255,.88);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);border:1px solid var(--line);border-radius:999px;padding:5px;box-shadow:0 10px 26px rgba(90,110,160,.10);margin-bottom:20px}
 .xnav a{flex:1;text-align:center;text-decoration:none;font-size:14.5px;font-weight:600;padding:9px 6px;border-radius:999px;color:#5b6472;transition:background .15s,color .15s}
@@ -1535,16 +1573,16 @@ table tr:hover td{background:#f7f9fd}
 .cause-chip{display:inline-block;background:#17181c;color:#fff;border-radius:999px;padding:2px 11px;font-size:12px;font-weight:600}
 .reply-box{background:#f4f7fb;border:1px solid var(--line2);border-radius:12px;padding:9px 12px;color:#4b5563;margin-top:7px;line-height:1.65}
 .stat-tile{flex:1 1 122px;border-radius:20px;padding:18px 10px 16px;text-align:center;position:relative;overflow:hidden;border:1px solid rgba(255,255,255,.65);box-shadow:inset 0 1px 0 rgba(255,255,255,.6),0 12px 24px rgba(90,110,160,.10);color:#22242a}
-.stat-tile:nth-child(5n+1){background:linear-gradient(135deg,#ffc987,#ffab63)}
-.stat-tile:nth-child(5n+2){background:linear-gradient(135deg,#a5d6ff,#7cc0ff)}
-.stat-tile:nth-child(5n+3){background:linear-gradient(135deg,#c9bdff,#a78fff)}
-.stat-tile:nth-child(5n+4){background:linear-gradient(135deg,#d7f095,#b5dd63)}
-.stat-tile:nth-child(5n+5){background:linear-gradient(135deg,#ffc2cf,#ff9db4)}
+.stat-tile:nth-child(5n+1){background:var(--tile1,linear-gradient(135deg,#ffc987,#ffab63))}
+.stat-tile:nth-child(5n+2){background:var(--tile2,linear-gradient(135deg,#a5d6ff,#7cc0ff))}
+.stat-tile:nth-child(5n+3){background:var(--tile3,linear-gradient(135deg,#c9bdff,#a78fff))}
+.stat-tile:nth-child(5n+4){background:var(--tile4,linear-gradient(135deg,#d7f095,#b5dd63))}
+.stat-tile:nth-child(5n+5){background:var(--tile5,linear-gradient(135deg,#ffc2cf,#ff9db4))}
 .stat-tile::after{content:'';position:absolute;right:12px;bottom:9px;width:46px;height:15px;background-image:radial-gradient(rgba(255,255,255,.85) 1.6px,transparent 1.9px);background-size:10px 8px;opacity:.55;pointer-events:none}
 .stat-num{font-size:30px;font-weight:700;color:#1d1f24;letter-spacing:-.02em;line-height:1.1}
 .stat-lab{color:rgba(0,0,0,.62);font-size:12px;margin-top:5px;letter-spacing:.06em;font-weight:600}
-@media (max-width:640px){body{padding:18px 12px 44px}.hero-t{font-size:22px}.card{padding:18px 16px;border-radius:18px}.xnav a{font-size:13px;padding:8px 4px}.tabbar{top:64px}.tabbar a{padding:8px 13px;font-size:13px}th,td{padding:8px 9px;font-size:12.5px}.stat-tile{flex-basis:calc(50% - 10px)}.login-card{margin:30px auto}}</style></head>
-<body><nav class="xnav"><a class="on" href="https://mediasaver-fafo.onrender.com/admin">🎫 卡密后台</a><a href="https://shortcut-update-center.onrender.com/admin">🔄 指令更新中心</a></nav><header class="hero"><div class="hero-t">你好，这里是 LU 卖家工作台</div><div class="hero-s" id="heroSub">媒体保存快捷指令 · 卡密后台</div></header>
+@media (max-width:640px){body{padding:18px 12px 44px}.hero-t{font-size:22px}.card{padding:18px 16px;border-radius:18px}.xnav a{font-size:13px;padding:8px 4px}.tabbar{top:64px}.tabbar a{padding:8px 13px;font-size:13px}th,td{padding:8px 9px;font-size:12.5px}.stat-tile{flex-basis:calc(50% - 10px)}.login-card{margin:30px auto}}${THEME_CSS}</style></head>
+<body><nav class="xnav"><a class="on" href="https://mediasaver-fafo.onrender.com/admin">🎫 卡密后台</a><a href="https://shortcut-update-center.onrender.com/admin">🔄 指令更新中心</a></nav><header class="hero"><img class="amascot" src="/assets/pikachu-sleep.jpg" alt="" onerror="this.remove()"><div class="hero-t">你好，这里是 LU 卖家工作台</div><div class="hero-s" id="heroSub">媒体保存快捷指令 · 卡密后台</div></header>
 <div class="card login-card" id="loginBox"><p id="loginTip">输入管理员口令（首次使用时输入即设为口令）</p><input type="password" id="pw" placeholder="管理员口令"> <button onclick="login()">登录</button></div>
 <div id="main" style="display:none"><nav class="tabbar" id="tabbar"><a href="#sec-stats" class="on">使用统计</a><a href="#sec-cards">卡密管理</a><a href="#sec-orders">购买订单</a><a href="#sec-platforms">平台状态</a><a href="#sec-failures">失败记录</a><a href="#sec-settings">其他设置</a></nav>
 <div class="card" id="sec-stats"><b>📊 使用统计</b> <span class="sec-note">每 30 秒自动刷新。谁在用、用多少次、谁在哪一步失败、什么原因，都在这里；失败条目带自动分析原因和一段可直接发给买家的话术，点「复制回复」就能用。</span><div id="statsBox" style="margin-top:10px"></div><div id="buyerBox" style="margin-top:12px"></div><div id="failBox" style="margin-top:12px"></div><div class="sec-note" style="margin-top:14px">历史数据已合并卡密累计次数；分平台/成功率自统计上线后累计</div></div>
@@ -1575,14 +1613,21 @@ async function fbClear(){if(!confirm('清空全部买家反馈？'))return;await
 var pfData=[];
 function cpPf(i){var u=(pfData[i]||{}).url||'';if(!u)return;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(u)}else{var ta=document.createElement('textarea');ta.value=u;ta.style.position='fixed';ta.style.opacity='0';document.body.appendChild(ta);ta.select();try{document.execCommand('copy')}catch(e){}document.body.removeChild(ta)}}
 async function pfClear(){if(!confirm('清空全部解析失败记录？'))return;await api('/api/admin/clear-parse-failures',{method:'POST',body:'{}'});loadPlats()}
-var statFailData=[];var statsTimer=null;
+var statFailData=[];var statsTimer=null;var statBuyerData=[];var buyerQuery='';
 function startStatsPoll(){if(statsTimer)return;statsTimer=setInterval(loadStats,30000)}
 function cpReply(i){var t=(statFailData[i]||{}).reply||'';if(!t)return;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t)}else{var ta=document.createElement('textarea');ta.value=t;ta.style.position='fixed';ta.style.opacity='0';document.body.appendChild(ta);ta.select();try{document.execCommand('copy')}catch(e){}document.body.removeChild(ta)}}
+function cpTxt(t){if(!t)return;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t)}else{var ta=document.createElement('textarea');ta.value=t;ta.style.position='fixed';ta.style.opacity='0';document.body.appendChild(ta);ta.select();try{document.execCommand('copy')}catch(e){}document.body.removeChild(ta)}}
+function cpCard(btn){cpTxt(btn.getAttribute('data-card')||'');var old=btn.textContent;btn.textContent='已复制';setTimeout(function(){btn.textContent=old},1500)}
+function renderBuyerRows(){var wrap=document.getElementById('buyerRows');if(!wrap)return;var q=(buyerQuery||'').trim().toLowerCase();var list=statBuyerData.filter(function(p){if(!q)return true;return [p.note||'',p.card||'',p.deviceId||'',p.model||'',p.ip||''].join(' ').toLowerCase().indexOf(q)>=0});
+wrap.innerHTML=list.length?'<div class=\"tscroll\"><table style=\"min-width:1020px\"><tr><th>买家</th><th>卡</th><th>设备</th><th>最近 IP</th><th>解析次数</th><th>保存成功</th><th>失败</th><th>保存平台</th><th>最近使用</th></tr>'+list.map(function(p){var lt='';try{lt=new Date(p.lastAt).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false})}catch(e){lt=p.lastAt||''}var dev=String(p.deviceId||'');return '<tr><td>'+escH(p.note||'—')+'</td><td><span style=\"font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px\">'+escH(p.card||'')+'</span> <button onclick=\"cpCard(this)\" data-card=\"'+escH(p.card||'')+'\">复制</button></td><td>'+escH(p.model||'型号待上报')+'<br><span style=\"color:#5f666e;font-size:12px\">'+escH(dev.slice(0,13))+(dev.length>13?'…':'')+'</span></td><td><span style=\"font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px\">'+escH(p.ip||'—')+'</span></td><td>'+p.runs+'</td><td>'+p.saves+'</td><td>'+p.failures+'</td><td>'+(p.platforms&&p.platforms.length?p.platforms.map(function(x){return escH(x.name)+'×'+x.count}).join(' · '):'—')+'</td><td>'+lt+'</td></tr>'}).join('')+'</table></div>':'<span style=\"color:#5f666e;font-size:13px\">没有匹配的买家，换个关键词试试。</span>'}
 async function loadStats(){try{const d=await api('/api/admin/stats');if(!d.ok)return;const t=d.totals;const cell=function(v,l){return '<div class="stat-tile"><div class="stat-num">'+v+'</div><div class="stat-lab">'+l+'</div></div>'};
 statsBox.innerHTML='<div style="display:flex;flex-wrap:wrap;gap:10px">'+cell(t.users,'累计用户')+cell(t.devices,'设备数')+cell(t.runs,'总解析人次')+cell(t.todayUsers,'今日使用人数')+cell(t.todayRuns,'今日人次')+cell(t.active24hUsers,'24h 活跃')+cell((t.avgParseMs/1000).toFixed(2)+' 秒','平均解析耗时')+cell(t.parseSuccessRate+'%','解析成功率')+'</div>';
-buyerBox.innerHTML=d.perBuyer.length?'<b style="font-size:15px;color:#111">买家使用明细</b><div class="tscroll"><table style="min-width:860px"><tr><th>买家</th><th>卡</th><th>设备</th><th>解析次数</th><th>保存成功</th><th>失败</th><th>保存平台</th><th>最近使用</th></tr>'+d.perBuyer.map(function(p){var lt='';try{lt=new Date(p.lastAt).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false})}catch(e){lt=p.lastAt||''}return '<tr><td>'+escH(p.note||('卡 …'+String(p.card||'').slice(-4)))+'</td><td>…'+escH(String(p.card||'').slice(-4))+'</td><td>'+escH(String(p.deviceId||'').slice(0,18))+'</td><td>'+p.runs+'</td><td>'+p.saves+'</td><td>'+p.failures+'</td><td>'+(p.platforms&&p.platforms.length?p.platforms.map(function(x){return escH(x.name)+'×'+x.count}).join(' · '):'—')+'</td><td>'+lt+'</td></tr>'}).join('')+'</table></div>':'<span style="color:#5f666e;font-size:13px">暂无使用记录。买家运行指令后，这里会实时出现。</span>';
+statBuyerData=d.perBuyer||[];
+if(!statBuyerData.length)buyerBox.innerHTML='<span style=\"color:#5f666e;font-size:13px\">暂无使用记录。买家运行指令后，这里会实时出现。</span>';
+else if(!document.getElementById('buyerSearch')){buyerBox.innerHTML='<b style=\"font-size:15px;color:#111\">买家使用明细</b> <input id=\"buyerSearch\" placeholder=\"🔍 查询：备注 / 卡号 / 设备 / 型号 / IP\" style=\"width:300px;margin-left:8px\" oninput=\"buyerQuery=this.value;renderBuyerRows()\"><div id=\"buyerRows\" style=\"margin-top:10px\"></div>';var bs0=document.getElementById('buyerSearch');if(bs0)bs0.value=buyerQuery;renderBuyerRows()}
+else renderBuyerRows();
 statFailData=d.failures||[];
-failBox.innerHTML=statFailData.length?'<b style="font-size:15px;color:#111">🧯 失败记录（含原因分析）</b>'+statFailData.map(function(f,i){var lt='';try{lt=new Date(f.at).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false})}catch(e){lt=f.at||''}return '<div style="border-bottom:1px solid #f0f0ec;padding:13px 0;font-size:13px;color:#3a3d42;line-height:1.65"><span style="color:#5f666e">'+lt+'</span> ｜ '+escH(f.note||'买家')+'（卡尾 '+escH(String(f.card||'').slice(-4))+'）｜ 设备 '+escH(String(f.deviceId||'').slice(0,18))+'<br>平台：'+escH(f.platformName||f.platform||'-')+' ｜ 步骤：'+escH(f.step||'-')+(f.source==='client'?' ｜ 来源：指令端上报':'')+'<br><span class="err-chip">'+escH(f.error||'')+'</span><br>原因分析：<span class="cause-chip">'+escH(f.cause||'')+'</span><div class="reply-box">建议回复：'+escH(f.reply||'')+'</div><button style="margin-top:8px" onclick="cpReply('+i+')">复制回复</button></div>'}).join(''):'<span style="color:#5f666e;font-size:13px">暂无失败记录。</span>'}catch(e){}}
+failBox.innerHTML=statFailData.length?'<b style="font-size:15px;color:#111">🧯 失败记录（含原因分析）</b>'+statFailData.map(function(f,i){var lt='';try{lt=new Date(f.at).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false})}catch(e){lt=f.at||''}return '<div style="border-bottom:1px solid #f0f0ec;padding:13px 0;font-size:13px;color:#3a3d42;line-height:1.65"><span style="color:#5f666e">'+lt+'</span> ｜ '+escH(f.note||'买家')+'（'+(f.cardFull?'卡 '+escH(f.cardFull):'卡尾 '+escH(String(f.card||'').slice(-4)))+'）｜ 设备 '+escH(String(f.deviceId||'').slice(0,18))+'<br>平台：'+escH(f.platformName||f.platform||'-')+' ｜ 步骤：'+escH(f.step||'-')+(f.source==='client'?' ｜ 来源：指令端上报':'')+'<br><span class="err-chip">'+escH(f.error||'')+'</span><br>原因分析：<span class="cause-chip">'+escH(f.cause||'')+'</span><div class="reply-box">建议回复：'+escH(f.reply||'')+'</div><button style="margin-top:8px" onclick="cpReply('+i+')">复制回复</button></div>'}).join(''):'<span style="color:#5f666e;font-size:13px">暂无失败记录。</span>'}catch(e){}}
 var buyQrData='',buyAliQrData='',ordPrev=null,ordTimer=null,titleFlash=null,actx=null;
 function escH(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}
 document.addEventListener('click',function(){try{if(!actx)actx=new (window.AudioContext||window.webkitAudioContext)();if(actx.state==='suspended')actx.resume()}catch(e){} stopFlash()});
@@ -1609,7 +1654,7 @@ async function cancelOrd(no){if(!confirm('确定作废这个订单？'))return;c
 
 // ===== 购买页（v8.7 上线，v8.8 起三种付款）：买家在 /buy 下单 → 订单页选微信/支付宝扫码或 PayPal 付款 → 点「我已付款」（带 payMethod）
 // → 卖家后台一键「发卡」（服务器自动生成新卡）→ 买家订单页轮询自动显示卡密。卖家全程不复制不手打卡密。
-const BUY_STYLE = '*{box-sizing:border-box}body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;margin:0;background:#eef3fb;color:#2b2f36;min-height:100vh}.blob{position:fixed;border-radius:50%;filter:blur(55px);opacity:.62;z-index:0;pointer-events:none}.b1{width:260px;height:260px;background:#ffc987;top:-90px;left:-80px}.b2{width:230px;height:230px;background:#a5d6ff;top:16%;right:-90px}.b3{width:210px;height:210px;background:#c9bdff;bottom:-70px;left:-60px}.b4{width:170px;height:170px;background:#d7f095;bottom:22%;right:-70px}.wrap{max-width:560px;margin:0 auto;padding:26px 16px 44px;position:relative;z-index:1}.card{background:#fff;border-radius:20px;padding:24px 22px;border:1px solid rgba(228,234,242,.9);box-shadow:0 2px 6px rgba(90,110,160,.05),0 18px 40px rgba(90,110,160,.07);margin-bottom:18px}h1{font-size:23px;margin:0 0 6px;line-height:1.35;color:#1b1e24;letter-spacing:-.01em}.grad{color:#1b1e24}.tagline{color:#5b6472;font-size:14px;line-height:1.7}.price{font-size:34px;font-weight:800;margin:8px 0 2px;color:#1b1e24}.price small{font-size:14px;color:#5f666e;font-weight:400}.chips{margin:14px 0 0}.chip{display:inline-block;border-radius:999px;padding:6px 13px;font-size:13px;margin:0 7px 9px 0;font-weight:600;color:#3c4350}.chip:nth-child(4n+1){background:#ffe7c4}.chip:nth-child(4n+2){background:#d8ecff}.chip:nth-child(4n+3){background:#e6e1ff}.chip:nth-child(4n+4){background:#eef7cf}.sect{font-size:16px;font-weight:800;margin:0 0 12px;color:#1b1e24}.sect::before{content:"";display:inline-block;width:9px;height:9px;border-radius:3.5px;margin-right:9px;vertical-align:1px;background:linear-gradient(135deg,#ffb37b,#ff8f6b)}.pchips{margin:2px 0 0}.pchip svg{width:17px;height:17px;flex:0 0 auto;display:block}.ptile{display:inline-flex;align-items:center;justify-content:center;width:17px;height:17px;border-radius:5px;color:#fff;font-size:11px;font-weight:700;line-height:1;flex:0 0 auto}.pchip{display:inline-flex;align-items:center;gap:7px;border-radius:999px;padding:6px 13px;font-size:13px;margin:0 7px 9px 0;font-weight:600;color:#3c4350}.pchip:nth-child(4n+1){background:#ffe7c4}.pchip:nth-child(4n+2){background:#d8ecff}.pchip:nth-child(4n+3){background:#e6e1ff}.pchip:nth-child(4n+4){background:#eef7cf}.steps4{display:flex;flex-wrap:wrap;align-items:center;gap:7px;margin:2px 0 14px}.stp{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;font-weight:600;color:#3c4350;background:#f4f7fb;border-radius:999px;padding:5px 12px 5px 6px}.stp i{font-style:normal;background:#17181c;color:#fff;width:19px;height:19px;border-radius:50%;text-align:center;line-height:19px;font-size:11.5px}.sarr{color:#5f666e;font-weight:700;font-size:13px}.step{display:flex;gap:12px;margin-bottom:14px}.step:last-child{margin-bottom:0}.sno{flex:0 0 26px;width:26px;height:26px;border-radius:50%;background:#17181c;color:#fff;font-size:14px;font-weight:700;text-align:center;line-height:26px}.stx{font-size:14px;line-height:1.65;color:#4b5563;padding-top:2px}.stx b{color:#1b1e24}.btn{display:block;width:100%;text-align:center;background:#17181c;color:#fff;border:0;font-size:17px;font-weight:700;padding:15px;border-radius:999px;margin:18px 0 10px;cursor:pointer;box-shadow:0 8px 20px rgba(23,24,28,.18);text-decoration:none;font-family:inherit}.btn:disabled{background:#cfd4dc;box-shadow:none}.tip{color:#5f666e;font-size:13px;line-height:1.75}.tip a{color:#3b82c4;font-weight:600}.oversea{background:#fff6e8;border:1px solid #ffe1ae;border-radius:16px;padding:12px 15px;font-size:13px;line-height:1.75;color:#7a5b12;margin:14px 0}.oversea a{color:#b97e0a;font-weight:700}input{width:100%;font-size:16px;padding:13px 15px;border:1.5px solid #dde4ee;border-radius:14px;background:#fbfcfe;outline:none;font-family:inherit}input:focus{border-color:#a9c3f2;background:#fff;box-shadow:0 0 0 3px rgba(120,160,240,.18)}.qr{display:block;width:240px;height:240px;object-fit:contain;margin:14px auto;border:1px solid #e4eaf2;border-radius:16px;background:#fff}.ono{font-size:13px;color:#5f666e}.amt{font-size:20px;font-weight:800;margin-top:4px;color:#1b1e24}.keybox{font-size:21px;font-weight:800;letter-spacing:1px;background:linear-gradient(135deg,#e9e4ff,#d9ecff);border:2px dashed #b8a9ff;border-radius:16px;padding:18px;text-align:center;word-break:break-all;margin:14px 0;color:#1b1e24}.st{font-size:16px;font-weight:800;margin:12px 0 8px;color:#1b1e24}.pmrow{display:flex;gap:8px;margin:14px 0}.pm{flex:1;padding:12px 0;font-size:15px;border-radius:999px;border:1.5px solid #dde4ee;background:#fff;color:#4b5563;cursor:pointer;font-weight:600;font-family:inherit}.pm.on{border-color:#17181c;background:#17181c;color:#fff;font-weight:700;box-shadow:0 6px 16px rgba(23,24,28,.2)}.faq{border-top:1px solid #eef1f6;padding:13px 2px}.faq:last-child{border-bottom:1px solid #eef1f6}.faq summary{cursor:pointer;font-size:14.5px;font-weight:700;color:#1b1e24;list-style:none;display:flex;justify-content:space-between;align-items:center;gap:10px}.faq summary::-webkit-details-marker{display:none}.faq summary::after{content:"+";font-size:18px;font-weight:600;color:#5f666e;flex:0 0 auto}.faq[open] summary::after{content:"\2013"}.fa{font-size:13.5px;line-height:1.75;color:#5b6472;padding-top:8px}.fq{font-size:14px;font-weight:700;color:#1b1e24;margin:16px 0 4px}.fq:first-of-type{margin-top:0}.foot{text-align:center;color:#5f666e;font-size:13px;line-height:2.1}.foot a{color:#3b82c4;font-weight:600;text-decoration:none}.prog{display:flex;align-items:flex-start;margin:18px 0 4px}.pdot{flex:0 0 auto;text-align:center;width:64px}.pdot .c{display:block;width:28px;height:28px;margin:0 auto;border-radius:50%;background:#e8edf4;color:#5f666e;font-size:14px;font-weight:700;line-height:28px}.pdot .t{display:block;font-size:12px;color:#5f666e;margin-top:5px}.pdot.done .c{background:#17181c;color:#fff}.pdot.done .t{color:#1b1e24;font-weight:700}.pdot.now .c{background:#fff;border:2px solid #17181c;color:#17181c;line-height:24px}.pdot.now .t{color:#1b1e24;font-weight:700}.pline{flex:1;height:2px;background:#e8edf4;margin-top:13px}.pline.done{background:linear-gradient(90deg,#ffb37b,#8fc9ff)}.hint{background:#eef5ff;border:1px solid #cfe4ff;border-radius:14px;padding:11px 14px;font-size:13px;line-height:1.7;color:#33506e;margin:12px 0}.wa{display:inline-block;background:linear-gradient(92deg,#25d366,#1eb85c);color:#fff;font-weight:700;font-size:14px;padding:9px 20px;border-radius:999px;text-decoration:none;box-shadow:0 6px 16px rgba(37,211,102,.3)}.foot a.wa{color:#fff}.wxmask{position:fixed;inset:0;background:rgba(27,30,36,.5);z-index:60;display:none;align-items:center;justify-content:center;padding:22px}.wxmask.open{display:flex}.wxbox{background:#fff;border-radius:22px;padding:26px 22px 20px;max-width:360px;width:100%;text-align:center;box-shadow:0 18px 44px rgba(60,80,140,.28)}.wxtitle{font-size:18px;font-weight:800;color:#1b1e24}.wxid{font-size:21px;font-weight:800;letter-spacing:.5px;border:2px dashed #b8a9ff;background:linear-gradient(135deg,#f2efff,#e8f2ff);border-radius:14px;padding:13px 10px;margin:14px 0 12px;word-break:break-all;color:#1b1e24;cursor:pointer}.wxsteps{text-align:left;font-size:14px;line-height:1.95;color:#4b5563;background:#f5f8fc;border-radius:12px;padding:10px 14px}.tiers{display:flex;gap:12px;margin:16px 0 14px}.tier{flex:1;border:2px solid #e4eaf2;border-radius:18px;padding:15px 14px;cursor:pointer;display:flex;flex-direction:column;align-items:flex-start;gap:9px;background:#fff;transition:border-color .15s,box-shadow .15s}.tier[data-t="all"]{background:linear-gradient(150deg,#ffe3ae,#ffd3e0)}.tier.on{border-color:#17181c;box-shadow:0 10px 24px rgba(90,110,160,.13)}.tier .tn{font-weight:800;font-size:15.5px;color:#1b1e24;line-height:1.35}.tier .td{font-size:12.5px;color:#5b6472;line-height:1.65}.tier .tp{font-size:23px;font-weight:800;color:#1b1e24;white-space:nowrap}.tier .rec{display:inline-block;background:linear-gradient(92deg,#ff9d5c,#ff6b9d);color:#fff;font-size:11px;font-weight:700;border-radius:999px;padding:2px 8px;vertical-align:2px}@media (max-width:560px){.tiers{flex-direction:column}.tier{flex-direction:row;justify-content:space-between;align-items:center}.tier .tp{margin-left:10px}}';
+const BUY_STYLE = THEME_CSS + '*{box-sizing:border-box}body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;margin:0;background:var(--wash,#eef3fb);color:#2b2f36;min-height:100vh}.blob{position:fixed;border-radius:50%;filter:blur(55px);opacity:.62;z-index:0;pointer-events:none}.b1{width:260px;height:260px;background:var(--blob1,#ffc987);top:-90px;left:-80px}.b2{width:230px;height:230px;background:var(--blob2,#a5d6ff);top:16%;right:-90px}.b3{width:210px;height:210px;background:var(--blob3,#c9bdff);bottom:-70px;left:-60px}.b4{width:170px;height:170px;background:var(--blob4,#d7f095);bottom:22%;right:-70px}.wrap{max-width:560px;margin:0 auto;padding:26px 16px 44px;position:relative;z-index:1}.card{background:#fff;border-radius:20px;padding:24px 22px;border:1px solid rgba(228,234,242,.9);box-shadow:0 2px 6px rgba(90,110,160,.05),0 18px 40px rgba(90,110,160,.07);margin-bottom:18px}h1{font-size:23px;margin:0 0 6px;line-height:1.35;color:#1b1e24;letter-spacing:-.01em}.grad{color:#1b1e24}.tagline{color:#5b6472;font-size:14px;line-height:1.7}.price{font-size:34px;font-weight:800;margin:8px 0 2px;color:#1b1e24}.price small{font-size:14px;color:#5f666e;font-weight:400}.chips{margin:14px 0 0}.chip{display:inline-block;border-radius:999px;padding:6px 13px;font-size:13px;margin:0 7px 9px 0;font-weight:600;color:#3c4350}.chip:nth-child(4n+1){background:var(--chip1,#ffe7c4)}.chip:nth-child(4n+2){background:var(--chip2,#d8ecff)}.chip:nth-child(4n+3){background:var(--chip3,#e6e1ff)}.chip:nth-child(4n+4){background:var(--chip4,#eef7cf)}.sect{font-size:16px;font-weight:800;margin:0 0 12px;color:#1b1e24}.sect::before{content:"";display:inline-block;width:9px;height:9px;border-radius:3.5px;margin-right:9px;vertical-align:1px;background:var(--acc1,linear-gradient(135deg,#ffb37b,#ff8f6b))}.pchips{margin:2px 0 0}.pchip svg{width:17px;height:17px;flex:0 0 auto;display:block}.ptile{display:inline-flex;align-items:center;justify-content:center;width:17px;height:17px;border-radius:5px;color:#fff;font-size:11px;font-weight:700;line-height:1;flex:0 0 auto}.pchip{display:inline-flex;align-items:center;gap:7px;border-radius:999px;padding:6px 13px;font-size:13px;margin:0 7px 9px 0;font-weight:600;color:#3c4350}.pchip:nth-child(4n+1){background:var(--chip1,#ffe7c4)}.pchip:nth-child(4n+2){background:var(--chip2,#d8ecff)}.pchip:nth-child(4n+3){background:var(--chip3,#e6e1ff)}.pchip:nth-child(4n+4){background:var(--chip4,#eef7cf)}.steps4{display:flex;flex-wrap:wrap;align-items:center;gap:7px;margin:2px 0 14px}.stp{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;font-weight:600;color:#3c4350;background:#f4f7fb;border-radius:999px;padding:5px 12px 5px 6px}.stp i{font-style:normal;background:#17181c;color:#fff;width:19px;height:19px;border-radius:50%;text-align:center;line-height:19px;font-size:11.5px}.sarr{color:#5f666e;font-weight:700;font-size:13px}.step{display:flex;gap:12px;margin-bottom:14px}.step:last-child{margin-bottom:0}.sno{flex:0 0 26px;width:26px;height:26px;border-radius:50%;background:#17181c;color:#fff;font-size:14px;font-weight:700;text-align:center;line-height:26px}.stx{font-size:14px;line-height:1.65;color:#4b5563;padding-top:2px}.stx b{color:#1b1e24}.btn{display:block;width:100%;text-align:center;background:#17181c;color:#fff;border:0;font-size:17px;font-weight:700;padding:15px;border-radius:999px;margin:18px 0 10px;cursor:pointer;box-shadow:0 8px 20px rgba(23,24,28,.18);text-decoration:none;font-family:inherit}.btn:disabled{background:#cfd4dc;box-shadow:none}.tip{color:#5f666e;font-size:13px;line-height:1.75}.tip a{color:#3b82c4;font-weight:600}.oversea{background:#fff6e8;border:1px solid #ffe1ae;border-radius:16px;padding:12px 15px;font-size:13px;line-height:1.75;color:#7a5b12;margin:14px 0}.oversea a{color:#b97e0a;font-weight:700}input{width:100%;font-size:16px;padding:13px 15px;border:1.5px solid #dde4ee;border-radius:14px;background:#fbfcfe;outline:none;font-family:inherit}input:focus{border-color:#a9c3f2;background:#fff;box-shadow:0 0 0 3px rgba(120,160,240,.18)}.qr{display:block;width:240px;height:240px;object-fit:contain;margin:14px auto;border:1px solid #e4eaf2;border-radius:16px;background:#fff}.ono{font-size:13px;color:#5f666e}.amt{font-size:20px;font-weight:800;margin-top:4px;color:#1b1e24}.keybox{font-size:21px;font-weight:800;letter-spacing:1px;background:var(--keygrad,linear-gradient(135deg,#e9e4ff,#d9ecff));border:2px dashed var(--keyline,#b8a9ff);border-radius:16px;padding:18px;text-align:center;word-break:break-all;margin:14px 0;color:#1b1e24}.st{font-size:16px;font-weight:800;margin:12px 0 8px;color:#1b1e24}.pmrow{display:flex;gap:8px;margin:14px 0}.pm{flex:1;padding:12px 0;font-size:15px;border-radius:999px;border:1.5px solid #dde4ee;background:#fff;color:#4b5563;cursor:pointer;font-weight:600;font-family:inherit}.pm.on{border-color:#17181c;background:#17181c;color:#fff;font-weight:700;box-shadow:0 6px 16px rgba(23,24,28,.2)}.faq{border-top:1px solid #eef1f6;padding:13px 2px}.faq:last-child{border-bottom:1px solid #eef1f6}.faq summary{cursor:pointer;font-size:14.5px;font-weight:700;color:#1b1e24;list-style:none;display:flex;justify-content:space-between;align-items:center;gap:10px}.faq summary::-webkit-details-marker{display:none}.faq summary::after{content:"+";font-size:18px;font-weight:600;color:#5f666e;flex:0 0 auto}.faq[open] summary::after{content:"\2013"}.fa{font-size:13.5px;line-height:1.75;color:#5b6472;padding-top:8px}.fq{font-size:14px;font-weight:700;color:#1b1e24;margin:16px 0 4px}.fq:first-of-type{margin-top:0}.foot{text-align:center;color:#5f666e;font-size:13px;line-height:2.1}.foot a{color:#3b82c4;font-weight:600;text-decoration:none}.prog{display:flex;align-items:flex-start;margin:18px 0 4px}.pdot{flex:0 0 auto;text-align:center;width:64px}.pdot .c{display:block;width:28px;height:28px;margin:0 auto;border-radius:50%;background:#e8edf4;color:#5f666e;font-size:14px;font-weight:700;line-height:28px}.pdot .t{display:block;font-size:12px;color:#5f666e;margin-top:5px}.pdot.done .c{background:#17181c;color:#fff}.pdot.done .t{color:#1b1e24;font-weight:700}.pdot.now .c{background:#fff;border:2px solid #17181c;color:#17181c;line-height:24px}.pdot.now .t{color:#1b1e24;font-weight:700}.pline{flex:1;height:2px;background:#e8edf4;margin-top:13px}.pline.done{background:var(--linegrad,linear-gradient(90deg,#ffb37b,#8fc9ff))}.hint{background:var(--hintbg,#eef5ff);border:1px solid var(--hintline,#cfe4ff);border-radius:14px;padding:11px 14px;font-size:13px;line-height:1.7;color:#33506e;margin:12px 0}.wa{display:inline-block;background:linear-gradient(92deg,#25d366,#1eb85c);color:#fff;font-weight:700;font-size:14px;padding:9px 20px;border-radius:999px;text-decoration:none;box-shadow:0 6px 16px rgba(37,211,102,.3)}.foot a.wa{color:#fff}.wxmask{position:fixed;inset:0;background:rgba(27,30,36,.5);z-index:60;display:none;align-items:center;justify-content:center;padding:22px}.wxmask.open{display:flex}.wxbox{background:#fff;border-radius:22px;padding:26px 22px 20px;max-width:360px;width:100%;text-align:center;box-shadow:0 18px 44px rgba(60,80,140,.28)}.wxtitle{font-size:18px;font-weight:800;color:#1b1e24}.wxid{font-size:21px;font-weight:800;letter-spacing:.5px;border:2px dashed var(--keyline,#b8a9ff);background:var(--keygrad2,linear-gradient(135deg,#f2efff,#e8f2ff));border-radius:14px;padding:13px 10px;margin:14px 0 12px;word-break:break-all;color:#1b1e24;cursor:pointer}.wxsteps{text-align:left;font-size:14px;line-height:1.95;color:#4b5563;background:#f5f8fc;border-radius:12px;padding:10px 14px}.tiers{display:flex;gap:12px;margin:16px 0 14px}.tier{flex:1;border:2px solid #e4eaf2;border-radius:18px;padding:15px 14px;cursor:pointer;display:flex;flex-direction:column;align-items:flex-start;gap:9px;background:#fff;transition:border-color .15s,box-shadow .15s}.tier[data-t="all"]{background:var(--tierall,linear-gradient(150deg,#ffe3ae,#ffd3e0))}.tier.on{border-color:#17181c;box-shadow:0 10px 24px rgba(90,110,160,.13)}.tier .tn{font-weight:800;font-size:15.5px;color:#1b1e24;line-height:1.35}.tier .td{font-size:12.5px;color:#5b6472;line-height:1.65}.tier .tp{font-size:23px;font-weight:800;color:#1b1e24;white-space:nowrap}.tier .rec{display:inline-block;background:var(--recgrad,linear-gradient(92deg,#ff9d5c,#ff6b9d));color:#fff;font-size:11px;font-weight:700;border-radius:999px;padding:2px 8px;vertical-align:2px}@media (max-width:560px){.tiers{flex-direction:column}.tier{flex-direction:row;justify-content:space-between;align-items:center}.tier .tp{margin-left:10px}}';
 // ===== 联系卖家：点按复制微信号 + 弹窗（购买页/订单页共用；弹窗与函数都放在订单页每 5 秒重渲染的 #box 之外，不会被冲掉）=====
 // ===== 平台品牌图标（Simple Icons 的 SVG 路径，构建时从 CDN 取回内联，页面零外部请求）；
 // Simple Icons 没有的平台（抖音/Likee/Lemon8/西瓜/头条/皮皮虾）用品牌色字砖兜底，视觉与真图标统一。
@@ -1637,9 +1682,9 @@ function buyPageHtml() {
     ? '<div class="tip" style="color:#c60">卖家正在设置收款方式：可以先下单，订单页会引导你联系卖家付款。</div>'
     : (!cfg.qrImg && !cfg.aliQrImg && !cfg.paypal ? '<div class="tip" style="color:#c60">收款方式待卖家设置：下单后请按订单页提示联系卖家付款。</div>' : '');
   const blobs = '<div class="blob b1"></div><div class="blob b2"></div><div class="blob b3"></div><div class="blob b4"></div>';
-  return '<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>购买 · LU 保存助手年卡</title><style>' + BUY_STYLE + '</style></head><body>' + blobs + '<div class="wrap">'
+  return '<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>购买 · LU 保存助手年卡</title>' + THEME_JS + '<style>' + BUY_STYLE + '</style></head><body>' + blobs + '<div class="wrap">'
     + '<div class="card">'
-    + '<h1 class="grad">📲 LU 保存助手 · 年卡版</h1>'
+    + '<img class="mascot" src="/assets/lu-sleep.jpg" alt="" onerror="this.remove()"><h1 class="grad">📲 LU 保存助手 · 年卡版</h1>'
     + '<div class="tagline">一键保存海内外平台的图片、视频到相册，平台公开最高清画质。仅保存自己或已获授权的内容。</div>'
     + '<div class="chips"><span class="chip">📅 激活起 365 天</span><span class="chip">💤 未激活不过期</span><span class="chip">📱 一卡一设备</span><span class="chip">🔄 更新不用重新激活</span></div>'
     + '</div>'
@@ -1686,8 +1731,8 @@ function orderPageHtml(o) {
   const state = { orderNo: o.orderNo, amount: o.amount, tier: normTier(o.tier), tierLabel: tierLabel(o.tier), status: o.status, card: o.status === 'issued' ? (o.card || '') : '', qrImg: cfg.qrImg || '', aliQrImg: cfg.aliQrImg || '', paypal: cfg.paypal || '', shortcutUrl: cfg.shortcutUrl || '', enabled: !!cfg.enabled, payMethod: o.payMethod || '', sel: o.payMethod || 'wechat' };
   const stateJson = JSON.stringify(state).replace(/</g, '\\u003c');
   const blobs = '<div class="blob b1"></div><div class="blob b2"></div><div class="blob b3"></div><div class="blob b4"></div>';
-  return '<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>我的订单 · LU 保存助手年卡</title><style>' + BUY_STYLE + '</style></head><body>' + blobs + '<div class="wrap"><div class="card">'
-    + '<h1 class="grad">📲 LU 保存助手 · 年卡版</h1><div id="box"></div>'
+  return '<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>我的订单 · LU 保存助手年卡</title>' + THEME_JS + '<style>' + BUY_STYLE + '</style></head><body>' + blobs + '<div class="wrap"><div class="card">'
+    + '<img class="mascot sm" src="/assets/lu-sleep.jpg" alt="" onerror="this.remove()"><h1 class="grad">📲 LU 保存助手 · 年卡版</h1><div id="box"></div>'
     + '</div></div>' + WX_MODAL + '<script>'
     + 'var S=' + stateJson + ';'
     + 'function esc(s){return String(s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;")}'
@@ -1725,12 +1770,18 @@ function orderPageHtml(o) {
     + '</' + 'script></body></html>';
 }
 function orderNotFoundHtml() {
-  return '<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>订单不存在</title><style>' + BUY_STYLE + '</style></head><body><div class="wrap"><div class="card"><h1>找不到这个订单</h1><div class="tip">请核对订单号是否完整（下单后订单页地址里的那串编号），或回 <a href="/buy">购买页</a> 重新下单。</div></div></div></body></html>';
+  return '<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>订单不存在</title>' + THEME_JS + '<style>' + BUY_STYLE + '</style></head><body><div class="wrap"><div class="card"><h1>找不到这个订单</h1><div class="tip">请核对订单号是否完整（下单后订单页地址里的那串编号），或回 <a href="/buy">购买页</a> 重新下单。</div></div></div></body></html>';
 }
 
 const server = http.createServer(async (req, res) => {
   const u = new URL(req.url, 'http://x');
   try {
+    if (req.method === 'GET' && (u.pathname === '/assets/lu-sleep.jpg' || u.pathname === '/assets/pikachu-sleep.jpg')) {
+      const abuf = ASSET_FILES[u.pathname.slice('/assets/'.length)];
+      if (!abuf) { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('not found'); }
+      res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Cache-Control': 'public, max-age=86400', 'Content-Length': abuf.length });
+      return res.end(abuf);
+    }
     if (req.method === 'GET' && u.pathname === '/admin') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(ADMIN_HTML); }
     if (req.method === 'GET' && u.pathname === '/') return json(res, 200, { ok: true, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
     if (req.method === 'GET' && u.pathname === '/update') {
@@ -1740,7 +1791,7 @@ const server = http.createServer(async (req, res) => {
       const esc = s => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
       const noteHtml = esc(cfg.updateNote).replace(/\n/g, '<br>');
       const btn = cfg.updateUrl ? '<a class="btn" href="' + esc(cfg.updateUrl) + '">⬇️ 获取新版本</a>' : '';
-      const html = '<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>保存助手 · 版本更新</title><style>body{font-family:-apple-system,sans-serif;margin:0;background:#f7f7f8;color:#222}.wrap{max-width:560px;margin:0 auto;padding:36px 20px}.card{background:#fff;border-radius:16px;padding:24px;box-shadow:0 2px 12px rgba(0,0,0,.05)}h1{font-size:21px;margin:0 0 6px}.ver{color:#5f666e;font-size:13px;margin-bottom:16px}.note{font-size:15px;line-height:1.7;white-space:normal}.btn{display:block;text-align:center;background:#111;color:#fff;text-decoration:none;font-size:17px;padding:14px;border-radius:12px;margin:22px 0 14px}.tip{color:#5f666e;font-size:13px;line-height:1.7}</style></head><body><div class="wrap"><div class="card"><h1>📲 保存助手有新版本啦</h1><div class="ver">最新版本 v' + (cfg.latestVer || 0) + '</div><div class="note">' + (noteHtml || '本次更新优化了使用体验。') + '</div>' + btn + '<div class="tip">更新方法：点按钮添加新版，添加后把旧版删掉即可。<br>放心：你的卡密和激活都在云端，更新后<b>不用重新激活、不用重新填卡</b>，直接用。</div></div></div></body></html>';
+      const html = '<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>保存助手 · 版本更新</title>' + THEME_JS + '<style>body{font-family:-apple-system,sans-serif;margin:0;background:var(--wash,#f7f7f8);color:#222}.wrap{max-width:560px;margin:0 auto;padding:36px 20px}.card{background:#fff;border-radius:16px;padding:24px;box-shadow:0 2px 12px rgba(0,0,0,.05)}h1{font-size:21px;margin:0 0 6px}.ver{color:#5f666e;font-size:13px;margin-bottom:16px}.note{font-size:15px;line-height:1.7;white-space:normal}.btn{display:block;text-align:center;background:#111;color:#fff;text-decoration:none;font-size:17px;padding:14px;border-radius:12px;margin:22px 0 14px}.tip{color:#5f666e;font-size:13px;line-height:1.7}' + THEME_CSS + '</style></head><body><div class="wrap"><div class="card"><img src="/assets/lu-sleep.jpg" alt="" style="float:right;width:76px;height:76px;object-fit:cover;border-radius:16px;box-shadow:0 8px 20px rgba(0,0,0,.12);margin:0 0 8px 14px" onerror="this.remove()"><h1>📲 保存助手有新版本啦</h1><div class="ver">最新版本 v' + (cfg.latestVer || 0) + '</div><div class="note">' + (noteHtml || '本次更新优化了使用体验。') + '</div>' + btn + '<div class="tip">更新方法：点按钮添加新版，添加后把旧版删掉即可。<br>放心：你的卡密和激活都在云端，更新后<b>不用重新激活、不用重新填卡</b>，直接用。</div></div></div></body></html>';
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(html);
     }
 
@@ -1808,6 +1859,7 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'POST' && u.pathname === '/api/activate') {
       const b = await readBody(req); const card = findCard(b.card);
+      const cIp = clientIpOf(req), cModel = typeof b.model === 'string' ? b.model : '', cOs = typeof b.os === 'string' ? b.os : '';
       if (!card) return json(res, 404, { ok: false, error: '卡密不存在，请检查后重试' });
       if (card.status === 'revoked') return json(res, 403, { ok: false, error: '该卡密已被作废，请联系卖家' });
       if (!card.activatedAt) {
@@ -1824,13 +1876,15 @@ const server = http.createServer(async (req, res) => {
         // 防共享：已激活的卡只凭卡号不能再取回设备码，必须由卖家在后台解绑后才能重新激活
         return json(res, 403, { ok: false, error: '该卡密已激活并绑定其他设备，如是本人换机/重装，请联系卖家解绑后重试' });
       }
+      touchCardMeta(card, { ip: cIp, model: cModel, os: cOs });
       const v = validateCard(b); if (v.error) return json(res, v.code, { ok: false, error: v.error, expiresAt: v.expiresAt, daysLeft: v.daysLeft });
       saveData(data);
-      recordUsage({ kind: 'activate', card: card.key, deviceId: card.deviceId, ok: true });
+      recordUsage({ kind: 'activate', card: card.key, deviceId: card.deviceId, ok: true, ip: cIp, model: cModel, os: cOs });
       return json(res, 200, { ok: true, deviceId: card.deviceId, activatedAt: card.activatedAt, expiresAt: card.expiresAt, daysLeft: daysLeftOf(card), message: `激活成功，年卡剩余 ${daysLeftOf(card)} 天` });
     }
     if (req.method === 'POST' && u.pathname === '/api/check') {
       const b = await readBody(req); const v = validateCard(b);
+      const cIp = clientIpOf(req), cModel = typeof b.model === 'string' ? b.model : '', cOs = typeof b.os === 'string' ? b.os : '';
       if (v.error) return json(res, v.code, { ok: false, error: v.error, daysLeft: v.daysLeft ?? null, expiresAt: v.expiresAt ?? null });
       if (!v.card.activatedAt) return json(res, 403, { ok: false, error: '卡密尚未激活，请先激活' });
       const out = { ok: true, expiresAt: v.card.expiresAt, daysLeft: daysLeftOf(v.card), latestVer: (data.appConfig && data.appConfig.latestVer) || 0, updateNote: (data.appConfig && data.appConfig.updateNote) || '', updateUrl: (data.appConfig && data.appConfig.updateUrl) || '', tier: normTier(v.card.tier), tierLabel: tierLabel(v.card.tier) };
@@ -1842,28 +1896,31 @@ const server = http.createServer(async (req, res) => {
           if (raw) { const p = JSON.parse(raw); if (p && p.code) out.updateCode = String(p.code); }
         } catch (e) { /* 口令只是附加信息，读失败就省略 */ }
       }
-      recordUsage({ kind: 'check', card: v.card.key, deviceId: b.deviceId || v.card.deviceId, ok: true });
+      touchCardMeta(v.card, { ip: cIp, model: cModel, os: cOs });
+      recordUsage({ kind: 'check', card: v.card.key, deviceId: b.deviceId || v.card.deviceId, ok: true, ip: cIp, model: cModel, os: cOs });
       return json(res, 200, out);
     }
     if (req.method === 'POST' && u.pathname === '/api/parse') {
       const parseT0 = Date.now();
       const b = await readBody(req); const v = validateCard(b);
+      const cIp = clientIpOf(req), cModel = typeof b.model === 'string' ? b.model : '', cOs = typeof b.os === 'string' ? b.os : '';
       const purl0 = String(b.url || '');
       const pPlat = purl0 ? platformOf(purl0).id : '';
       const pCard = v.card ? v.card.key : String(b.card || '');
       const pDev = b.deviceId || (v.card && v.card.deviceId) || '';
-      if (v.error) { recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, platform: pPlat, ok: false, ms: Date.now() - parseT0, error: v.error }); return json(res, v.code, { ok: false, error: v.error, daysLeft: v.daysLeft ?? null }); }
-      if (!v.card.activatedAt) { recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, platform: pPlat, ok: false, ms: Date.now() - parseT0, error: '卡密尚未激活，请先激活' }); return json(res, 403, { ok: false, error: '卡密尚未激活，请先激活' }); }
+      if (v.card) touchCardMeta(v.card, { ip: cIp, model: cModel, os: cOs });
+      if (v.error) { recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: false, ms: Date.now() - parseT0, error: v.error }); return json(res, v.code, { ok: false, error: v.error, daysLeft: v.daysLeft ?? null }); }
+      if (!v.card.activatedAt) { recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: false, ms: Date.now() - parseT0, error: '卡密尚未激活，请先激活' }); return json(res, 403, { ok: false, error: '卡密尚未激活，请先激活' }); }
       // 档位拦截：小红书拒绝优先（与 parseMedia 内一致）；再按卡档位判平台归属，越界直接拒绝，不调用任何解析通道（不花钱）
       const purl = purl0;
-      if (/xiaohongshu\.com|xhslink\.com/i.test(purl)) { recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, platform: 'xiaohongshu', ok: false, ms: Date.now() - parseT0, error: '暂不支持小红书链接' }); return json(res, 422, { ok: false, error: '暂不支持小红书链接' }); }
+      if (/xiaohongshu\.com|xhslink\.com/i.test(purl)) { recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: 'xiaohongshu', ok: false, ms: Date.now() - parseT0, error: '暂不支持小红书链接' }); return json(res, 422, { ok: false, error: '暂不支持小红书链接' }); }
       const ctier = normTier(v.card.tier), cchan = channelOfUrl(purl);
-      if (ctier === 'cn' && cchan === 'global') { recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, platform: pPlat, ok: false, ms: Date.now() - parseT0, error: '该链接是海外平台，国内版不包含海外保存；升级通用版即可使用，可联系卖家补差价换卡' }); return json(res, 403, { ok: false, error: '该链接是海外平台，国内版不包含海外保存；升级通用版即可使用，可联系卖家补差价换卡' }); }
-      if (ctier === 'global' && cchan === 'cn') { recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, platform: pPlat, ok: false, ms: Date.now() - parseT0, error: '该链接是国内平台，海外版不包含国内保存；升级通用版即可使用，可联系卖家补差价换卡' }); return json(res, 403, { ok: false, error: '该链接是国内平台，海外版不包含国内保存；升级通用版即可使用，可联系卖家补差价换卡' }); }
+      if (ctier === 'cn' && cchan === 'global') { recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: false, ms: Date.now() - parseT0, error: '该链接是海外平台，国内版不包含海外保存；升级通用版即可使用，可联系卖家补差价换卡' }); return json(res, 403, { ok: false, error: '该链接是海外平台，国内版不包含海外保存；升级通用版即可使用，可联系卖家补差价换卡' }); }
+      if (ctier === 'global' && cchan === 'cn') { recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: false, ms: Date.now() - parseT0, error: '该链接是国内平台，海外版不包含国内保存；升级通用版即可使用，可联系卖家补差价换卡' }); return json(res, 403, { ok: false, error: '该链接是国内平台，海外版不包含国内保存；升级通用版即可使用，可联系卖家补差价换卡' }); }
       try {
         const r = await parseMedia(String(b.url || ''), String(b.farmat || ''));
         v.card.useCount++; v.card.lastUsedAt = new Date().toISOString(); saveData(data);
-        recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, platform: pPlat, ok: true, ms: Date.now() - parseT0 });
+        recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: true, ms: Date.now() - parseT0 });
         const resp = { ok: true, media: r.media, daysLeft: daysLeftOf(v.card), expiresAt: v.card.expiresAt };
         if (r.text) resp.text = r.text; // 帖子正文（备忘录备份用）：没正文就不带这个字段，老版指令无感
         return json(res, 200, resp);
@@ -1881,7 +1938,7 @@ const server = http.createServer(async (req, res) => {
             loggedPf = true;
           }
         } catch {}
-        recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, platform: pPlat, ok: false, ms: Date.now() - parseT0, error: String(e.message || e), logged: loggedPf });
+        recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: false, ms: Date.now() - parseT0, error: String(e.message || e), logged: loggedPf });
         return json(res, 422, { ok: false, error: e.message });
       }
     }
