@@ -1274,6 +1274,9 @@ async function verifyMedia(media) {
 }
 
 async function parseMedia(url, farmat) {
+  // 买家常常整段粘贴分享文案（链接不在开头）：先提取第一个 http(s) 链接，并去掉尾随的中英文标点
+  const m = String(url || '').match(/https?:\/\/[^\s]+/);
+  if (m) url = m[0].replace(/[。，！？、；：""''（）【】《》.,!?;:'")\]]+$/, '');
   if (!/^https?:\/\//i.test(url)) throw new Error('链接格式不对');
   // 不提供小红书解析（2026-11-30 用户决定）：其接口单价是其他国内平台的约 15 倍，
   // 在走任何付费通道之前直接拒绝，避免买家误贴被扣费；TikHub 的小红书解析代码保留但不会被走到
