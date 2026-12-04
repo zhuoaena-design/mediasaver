@@ -118,6 +118,7 @@ function pushNotify(title, desp) {
 function pushNewOrder(o) {
   const desp = [
     '💰 金额：¥' + o.amount,
+    '🏷️ 版本：' + tierLabel(o.tier),
     '👤 买家联系方式：' + (o.contact || '（未填）'),
     '🕐 下单时间：' + fmtShanghai(o.createdAt),
     '',
@@ -129,6 +130,7 @@ function pushNewOrder(o) {
 function pushPaidOrder(o) {
   const lines = [
     '💰 金额：¥' + o.amount,
+    '🏷️ 版本：' + tierLabel(o.tier),
     '👤 买家联系方式：' + (o.contact || '（未填）'),
     '💳 付款方式：' + (PAY_METHOD_LABEL[o.payMethod] || o.payMethod || '（买家未选）'),
     '🕐 下单时间：' + fmtShanghai(o.createdAt),
@@ -141,16 +143,35 @@ function pushPaidOrder(o) {
   pushNotify('💰 买家已付款待发卡 ' + o.orderNo, lines.join('\n'));
 }
 
+// ===== 三档版本（2026-12-02 Jn 定）：指令只有一个，卡分三档，服务器在解析时按档拦截越界平台。
+// 老卡/老订单没有 tier 字段的一律按通用版处理，绝不能因为加档位把已卖出的卡弄坏。
+const TIER_LABELS = { cn: '国内版', global: '海外版', all: '通用版' };
+const normTier = t => (t === 'cn' || t === 'global' || t === 'all') ? t : 'all';
+const tierLabel = t => TIER_LABELS[normTier(t)];
+// 档位拦截的平台归类：国内九家算 cn；其余（海外平台 + 任意其他网址/直链）一律算 global。
+// 小红书不在此列：它在档位判断之前就被拒绝（见 /api/parse 与 parseMedia）。
+// 皮皮虾的官方分享域名是 pipix.com（h5.pipix.com/s/ 短链），pipixia.com 是其新域名，两个都算
+const CN_TIER_HOSTS = /(douyin\.com|iesdouyin\.com|kuaishou\.com|gifshow\.com|bilibili\.com|b23\.tv|weibo\.com|weibo\.cn|ixigua\.com|toutiao\.com|pipixia\.com|pipix\.com|zhihu\.com|mp\.weixin\.qq\.com)/i;
+// 档位归类与解析分流（DOMESTIC_HOSTS）共用同一份国内主机清单：分流时只多带上已被提前拒绝的小红书，保证两处永不走偏
+const CN_HOST_SRC = CN_TIER_HOSTS.source;
+const channelOfUrl = url => CN_TIER_HOSTS.test(String(url || '')) ? 'cn' : 'global';
+
 // 兼容旧备份：导入的 JSON 可能没有 platformStatus / feedback 字段，统一补齐
 function normalizeData() {
   if (!data || typeof data !== 'object') data = { adminPassHash: null, cards: [] };
   if (!Array.isArray(data.cards)) data.cards = [];
   if (!data.platformStatus || typeof data.platformStatus !== 'object') data.platformStatus = {};
   if (!Array.isArray(data.feedback)) data.feedback = [];
+  if (!Array.isArray(data.parseFailures)) data.parseFailures = [];
   if (!data.appConfig || typeof data.appConfig !== 'object') data.appConfig = { latestVer: 0, updateNote: '', updateUrl: '' };
   if (!Array.isArray(data.orders)) data.orders = [];
-  if (!data.buyConfig || typeof data.buyConfig !== 'object') data.buyConfig = { price: 23, qrImg: '', aliQrImg: '', paypal: '', shortcutUrl: '', pushKey: '', enabled: true };
+  for (const c of data.cards) c.tier = normTier(c.tier);
+  for (const o of data.orders) o.tier = normTier(o.tier);
+  if (!data.buyConfig || typeof data.buyConfig !== 'object') data.buyConfig = { price: 23, priceCn: 15, priceGlobal: 19, priceAll: 29, qrImg: '', aliQrImg: '', paypal: '', shortcutUrl: '', pushKey: '', enabled: true };
   if (typeof data.buyConfig.price !== 'number') data.buyConfig.price = 23;
+  if (typeof data.buyConfig.priceCn !== 'number' || !Number.isFinite(data.buyConfig.priceCn) || data.buyConfig.priceCn < 0) data.buyConfig.priceCn = 15;
+  if (typeof data.buyConfig.priceGlobal !== 'number' || !Number.isFinite(data.buyConfig.priceGlobal) || data.buyConfig.priceGlobal < 0) data.buyConfig.priceGlobal = 19;
+  if (typeof data.buyConfig.priceAll !== 'number' || !Number.isFinite(data.buyConfig.priceAll) || data.buyConfig.priceAll < 0) data.buyConfig.priceAll = 29;
   if (typeof data.buyConfig.qrImg !== 'string') data.buyConfig.qrImg = '';
   if (typeof data.buyConfig.aliQrImg !== 'string') data.buyConfig.aliQrImg = '';
   if (typeof data.buyConfig.paypal !== 'string') data.buyConfig.paypal = '';
@@ -167,11 +188,23 @@ const PLATFORMS = [
   { id: 'facebook', name: 'Facebook', channel: '海外通道', hosts: /facebook\.com|fb\.watch/i },
   { id: 'x', name: 'X（推特）', channel: '海外通道', hosts: /twitter\.com|(^|\.)x\.com/i },
   { id: 'threads', name: 'Threads', channel: '海外通道', hosts: /threads\.net|threads\.com/i },
+  { id: 'pinterest', name: 'Pinterest', channel: '海外通道', hosts: /pinterest\.|pin\.it/i },
+  { id: 'vimeo', name: 'Vimeo', channel: '海外通道', hosts: /vimeo\.com/i },
+  { id: 'twitch', name: 'Twitch', channel: '海外通道', hosts: /twitch\.tv/i },
+  { id: 'snapchat', name: 'Snapchat', channel: '海外通道', hosts: /snapchat\.com/i },
+  { id: 'likee', name: 'Likee', channel: '海外通道', hosts: /likee\.video/i },
   { id: 'douyin', name: '抖音', channel: '国内通道', hosts: /douyin\.com|iesdouyin\.com/i },
   { id: 'xiaohongshu', name: '小红书', channel: '已关闭', hosts: /xiaohongshu\.com|xhslink\.com/i, off: true },
   { id: 'kuaishou', name: '快手', channel: '国内通道', hosts: /kuaishou\.com|gifshow\.com/i },
   { id: 'bilibili', name: 'Bilibili（仅标清）', channel: '国内通道', hosts: /bilibili\.com|b23\.tv/i },
   { id: 'weibo', name: '微博', channel: '国内通道', hosts: /weibo\.com|weibo\.cn/i },
+  { id: 'xigua', name: '西瓜视频', channel: '国内通道', hosts: /ixigua\.com/i },
+  { id: 'toutiao', name: '今日头条', channel: '国内通道', hosts: /toutiao\.com/i },
+  { id: 'pipixia', name: '皮皮虾', channel: '国内通道', hosts: /pipixia\.com|pipix\.com/i },
+  { id: 'zhihu', name: '知乎', channel: '国内通道', hosts: /zhihu\.com/i },
+  { id: 'wechatmp', name: '公众号图文', channel: '国内通道', hosts: /mp\.weixin\.qq\.com/i },
+  { id: 'reddit', name: 'Reddit', channel: '海外通道', hosts: /reddit\.com|redd\.it/i },
+  { id: 'lemon8', name: 'Lemon8', channel: '海外通道', hosts: /lemon8/i },
   { id: 'other', name: '其他网页/直链', channel: '免费解析', hosts: /./ },
 ];
 const platformOf = url => PLATFORMS.find(p => p.hosts.test(String(url || ''))) || PLATFORMS[PLATFORMS.length - 1];
@@ -192,7 +225,7 @@ function validateCard(body) {
 // ===== 付费解析通道（SaverAPI）：海外平台优先走它，失败自动回落到下面的免费解析 =====
 const SAVER_KEY = process.env.SAVERAPI_KEY || '';
 const SAVER_BASE = process.env.SAVERAPI_BASE || 'https://saverapi.net';
-const SAVER_HOSTS = /(youtube\.com|youtu\.be|instagram\.com|tiktok\.com|facebook\.com|fb\.watch|twitter\.com|x\.com|threads\.net|threads\.com)/i;
+const SAVER_HOSTS = /(youtube\.com|youtu\.be|instagram\.com|tiktok\.com|facebook\.com|fb\.watch|twitter\.com|x\.com|threads\.net|threads\.com|pinterest\.|pin\.it|vimeo\.com|twitch\.tv|snapchat\.com|likee\.video)/i;
 
 const isVideoUrl = u => /\.(mp4|mov|m4v|webm|mkv)(\?|&|$)/i.test(u);
 const isImageUrl = u => /\.(jpe?g|png|webp|gif|heic|avif)(\?|&|$)/i.test(u);
@@ -264,11 +297,11 @@ async function parseViaSaver(url, farmat) {
         }
       }
       const th = cover || d.thumb || d.thumbnail || (Array.isArray(d.thumbnails) ? (d.thumbnails[0] && (d.thumbnails[0].url || d.thumbnails[0])) : null);
-      if (typeof th === 'string' && /^https?:\/\//i.test(th) && !out.find(m => m.url === th)) out.push({ url: th, type: 'image' });
+      if (typeof th === 'string' && /^https?:\/\//i.test(th) && !out.find(m => m.url === th)) out.push({ url: th, type: 'image', role: 'cover' });
     }
     if (!out.length) throw new Error('付费解析通道没有返回媒体');
     console.log('[parse] youtube farmat=' + f + ' n=' + out.length, out.map(x => x.type).join(','));
-    return out;
+    return { media: out, text: makeText({ title: typeof d.title === 'string' ? d.title : '', body: typeof d.description === 'string' ? d.description : '', author: (typeof d.author === 'string' && d.author) || (typeof d.channel === 'string' ? d.channel : '') }, url) };
   }
   const r = await fetch(`${SAVER_BASE}/api/all-in-one-downloader-api?url=${encodeURIComponent(url)}`, {
     headers: { 'x-api-key': SAVER_KEY, 'Accept': 'application/json' },
@@ -289,16 +322,42 @@ async function parseViaSaver(url, farmat) {
   }
   const seen = new Set(); const media = out.filter(m => !seen.has(m.url) && seen.add(m.url));
   if (!media.length) throw new Error('付费解析通道没有返回媒体');
-  return media;
+  // 正文（尽力而为）：all-in-one 顶层或 data/result 里的标题/描述/文案/作者字段，带了就一并返回
+  // 覆盖 Instagram/TikTok/Facebook/X/Threads 与新增的 Pinterest（title+description）/Vimeo（title+description）/Twitch（title）/Likee（desc）/Snapchat（title）
+  let st = null;
+  for (const src of [d, d.data, d.result]) {
+    if (!src || typeof src !== 'object') continue;
+    const parts = {
+      title: typeof src.title === 'string' ? src.title : '',
+      body: (typeof src.caption === 'string' && src.caption) || (typeof src.description === 'string' && src.description) || (typeof src.desc === 'string' && src.desc) || (typeof src.text === 'string' && src.text) || '',
+      author: (typeof src.author === 'string' && src.author) || (typeof src.username === 'string' && src.username) || (typeof src.nickname === 'string' && src.nickname) || '',
+    };
+    if (parts.title || parts.body) { st = parts; break; }
+  }
+  return { media, text: makeText(st || {}, url) };
 }
 
-// ===== 国内解析通道（TikHub）：抖音/小红书/快手/B站/微博，失败自动回落到免费解析 =====
+// ===== 国内解析通道（TikHub）：抖音/小红书/快手/B站/微博/西瓜/头条/皮皮虾/知乎/公众号，失败自动回落到免费解析 =====
 const TIKHUB_KEY = process.env.TIKHUB_KEY || '';
 const TIKHUB_BASE = process.env.TIKHUB_BASE || 'https://api.tikhub.io';
-const DOMESTIC_HOSTS = /(douyin\.com|iesdouyin\.com|xiaohongshu\.com|xhslink\.com|kuaishou\.com|gifshow\.com|bilibili\.com|b23\.tv|weibo\.com|weibo\.cn)/i;
+const DOMESTIC_HOSTS = new RegExp(CN_HOST_SRC + '|xiaohongshu\\.com|xhslink\\.com', 'i');
+// TikHub 的海外平台（Reddit/Lemon8）：档位归属是海外（global），只是解析通道借 TikHub
+const TIKHUB_GLOBAL_HOSTS = /(reddit\.com|redd\.it|lemon8)/i;
 
 async function tikhub(p) {
   const r = await fetch(TIKHUB_BASE + p, { headers: { 'Authorization': 'Bearer ' + TIKHUB_KEY, 'Accept': 'application/json' } });
+  const d = await r.json().catch(() => null);
+  if (!r.ok || !d || (d.code !== undefined && d.code !== 200)) throw new Error('HTTP ' + r.status + (d && d.message ? '：' + d.message : ''));
+  return d.data;
+}
+
+// 公众号 wechat_mp/v2 系列是 POST + JSON 体（{url, raw}），与上面的 GET 助手同款错误处理
+async function tikhubPost(p, bodyObj) {
+  const r = await fetch(TIKHUB_BASE + p, {
+    method: 'POST',
+    headers: { 'Authorization': 'Bearer ' + TIKHUB_KEY, 'Accept': 'application/json', 'Content-Type': 'application/json' },
+    body: JSON.stringify(bodyObj || {}),
+  });
   const d = await r.json().catch(() => null);
   if (!r.ok || !d || (d.code !== undefined && d.code !== 200)) throw new Error('HTTP ' + r.status + (d && d.message ? '：' + d.message : ''));
   return d.data;
@@ -314,23 +373,138 @@ function deepFind(node, key, depth) {
   return null;
 }
 
+// ===== 正文提取（买家把帖子文案/正文备份到备忘录用）：只用各平台详情接口已经拿回的数据，不额外调接口。
+// /api/parse 成功时附加 text {title, body, author, url, platform}；帖子没正文就不带这个字段，老版指令完全无感。
+// 封面约定：只有封面 item 带 role:'cover'，其余 item 不带 role 字段（纯附加，不改条目/顺序/地址）。
+function decodeEntities(s) {
+  return String(s == null ? '' : s).replace(/&(#x?[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]+);/g, (m, e) => {
+    if (e[0] === '#') {
+      const code = (e[1] === 'x' || e[1] === 'X') ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
+      if (Number.isFinite(code) && code > 0 && code <= 0x10FFFF) { try { return String.fromCodePoint(code); } catch { return m; } }
+      return m;
+    }
+    const named = { nbsp: ' ', amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", copy: '©', hellip: '…', mdash: '—', ndash: '–', lsquo: '‘', rsquo: '’', ldquo: '“', rdquo: '”', middot: '·', laquo: '«', raquo: '»' };
+    return Object.prototype.hasOwnProperty.call(named, e) ? named[e] : m;
+  });
+}
+
+// 纯文本规整：统一换行、压掉多余空白、3+ 连续空行压成 2 行、首尾 trim（实体解码由调用方先做）
+function normalizeText(s) {
+  return String(s == null ? '' : s)
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\u200b\ufeff]/g, '')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n[ \t]+/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+// 纯文本字段（标题/文案/简介等）：解码实体 + 规整
+const toPlain = s => normalizeText(decodeEntities(typeof s === 'string' ? s : ''));
+
+// HTML 正文转纯文本：先剥标签（已编码的 &lt; 不会被误剥），再解码实体、规整
+function htmlToText(html) {
+  if (typeof html !== 'string') return '';
+  const stripped = html
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|li|ul|ol|h[1-6]|tr|table|section|article|blockquote|figure|figcaption)>/gi, '\n')
+    .replace(/<[^>]+>/g, '');
+  return normalizeText(decodeEntities(stripped));
+}
+
+// 按 Unicode 码点截断（不把 emoji 的代理对切一半）
+function capStr(s, n) {
+  if (!s) return '';
+  const arr = Array.from(s);
+  return arr.length > n ? arr.slice(0, n).join('').trimEnd() : s;
+}
+
+// 组装 text 字段：title/body 都为空（纯媒体帖）时返回 null，调用方就不带 text。
+// parts.bodyIsHtml 为真时 body 按 HTML 转纯文本处理（微博/知乎/公众号/头条文章的正文）。
+function makeText(parts, url) {
+  if (!parts) return null;
+  const title = capStr(toPlain(parts.title), 500);
+  const body = capStr(parts.bodyIsHtml ? htmlToText(parts.body) : toPlain(parts.body), 50000);
+  if (!title && !body) return null;
+  return { title, body, author: capStr(toPlain(parts.author), 200), url: String(url || ''), platform: platformOf(url).id };
+}
+
+// 在详情数据里按候选字段名找第一个非空字符串（复用 deepFind 的递归查找）
+function strField(node, keys) {
+  for (const k of keys) { const v = deepFind(node, k); if (typeof v === 'string' && v.trim()) return v; }
+  return '';
+}
+
+// 字节系作者：user_info.name（西瓜/头条）
+function bytedanceAuthor(data) {
+  const ui = deepFind(data, 'user_info');
+  if (ui && typeof ui === 'object') return ui.name || ui.nickname || ui.screen_name || '';
+  return '';
+}
+
+// ===== 视频多档位（variants）：只用详情里已有的多档地址，单档平台不造假档位 =====
+// 档位标签：有高度用高度（如 1080P），没有就从档位名里找数字兜底
+function variantLabel(height, name) {
+  const h = Number(height) || 0;
+  if (h) return h + 'P';
+  const n = String(name || '');
+  const m = n.match(/(2160|1440|1080|720|540|480|360)/);
+  if (m) return m[1] + 'P';
+  if (/4k|uhd/i.test(n)) return '2160P';
+  if (/高清/.test(n)) return '高清';
+  if (/标清/.test(n)) return '标清';
+  return n ? n.slice(0, 12) : '视频';
+}
+
+// 多档列表统一处理：按 score（分辨率/码率）降序（稳定排序）、按 URL 去重；第一档与旧版选档结果一致
+function sortedRenditions(rends) {
+  const sorted = [...(rends || [])].sort((a, b) => (b.score || 0) - (a.score || 0));
+  const seen = new Set(); const out = [];
+  for (const r of sorted) {
+    if (!r || typeof r.url !== 'string' || !/^https?:\/\//i.test(r.url) || seen.has(r.url)) continue;
+    seen.add(r.url); out.push(r);
+  }
+  return out;
+}
+
+// 至少 2 个不同档位才返回 variants（挂到视频 item 上），否则返回 null（不带这个字段）
+function variantsFromRends(rends) {
+  const s = sortedRenditions(rends);
+  if (s.length < 2) return null;
+  return s.map(r => ({ label: variantLabel(r.height, r.name), url: r.url, width: Number(r.width) || 0, height: Number(r.height) || 0 }));
+}
+
 function extractDouyin(data) {
   const aw = data && (data.aweme_detail || (data.data && data.data.aweme_detail));
   if (!aw) return [];
   const out = [];
   if (aw.video) {
-    let best = null;
+    // 多档位：bit_rate 每一档都留给指令选画质（variants），item.url 仍取最高档（与旧版选档结果一致）
+    const rends = [];
     if (Array.isArray(aw.video.bit_rate)) {
       for (const br of aw.video.bit_rate) {
-        const urls = br && br.play_addr && br.play_addr.url_list;
-        if (urls && urls.length) {
-          const score = (Number(br.play_addr.width) || 0) * (Number(br.play_addr.height) || 0) || Number(br.bit_rate) || 0;
-          if (!best || score > best.score) best = { url: urls[0], score };
-        }
+        const pa = br && br.play_addr; const urls = pa && pa.url_list;
+        if (!urls || !urls.length) continue;
+        const w = Number(pa.width) || 0, h = Number(pa.height) || 0;
+        rends.push({ url: urls[0], width: w, height: h, score: (w * h) || Number(br.bit_rate) || 0, name: br.gear_name || '' });
       }
     }
-    const u = best ? best.url : (aw.video.play_addr && aw.video.play_addr.url_list && aw.video.play_addr.url_list[0]);
-    if (u) out.push({ url: u, type: 'video' });
+    const sorted = sortedRenditions(rends);
+    const u = sorted.length ? sorted[0].url : (aw.video.play_addr && aw.video.play_addr.url_list && aw.video.play_addr.url_list[0]);
+    if (u) {
+      const item = { url: u, type: 'video' };
+      const vs = variantsFromRends(rends);
+      if (vs) item.variants = vs;
+      out.push(item);
+    }
+    // 视频封面：有视频时附带并标 role=cover（与 B站/西瓜行为一致），供指令单独存封面
+    const cov = aw.video.cover || aw.video.origin_cover || aw.video.dynamic_cover;
+    const cu = cov && Array.isArray(cov.url_list) ? cov.url_list.find(x => typeof x === 'string' && /^https?:\/\//i.test(x)) : null;
+    if (cu && !out.find(x => x.url === cu)) out.push({ url: cu, type: 'image', role: 'cover' });
   }
   if (Array.isArray(aw.images)) {
     for (const img of aw.images) {
@@ -341,6 +515,13 @@ function extractDouyin(data) {
     }
   }
   return out;
+}
+
+// 抖音正文：desc 是文案（进 body），作者取 author.nickname
+function douyinText(data, url) {
+  const aw = data && (data.aweme_detail || (data.data && data.data.aweme_detail));
+  if (!aw) return null;
+  return makeText({ body: typeof aw.desc === 'string' ? aw.desc : '', author: (aw.author && aw.author.nickname) || '' }, url);
 }
 
 function xhsNote(data) {
@@ -373,7 +554,7 @@ async function parseXiaohongshu(url) {
     }
   }
   if (!out.length) collectMedia(d1, out);
-  return out;
+  return { media: out, text: makeText({ title: typeof note.title === 'string' ? note.title : '', body: typeof note.desc === 'string' ? note.desc : '', author: (note.user && (note.user.nickname || note.user.nick_name)) || '' }, url) };
 }
 
 function extractKuaishou(data) {
@@ -381,6 +562,17 @@ function extractKuaishou(data) {
   const mv = deepFind(data, 'mainMvUrls');
   if (Array.isArray(mv)) {
     for (const m of mv) { const u = m && (typeof m === 'string' ? m : m.url); if (typeof u === 'string') { out.push({ url: u, type: 'video' }); break; } }
+  }
+  // 视频封面：详情里明确带了封面字段才附带并标 role=cover；没有就不加（媒体结果与旧版一致）。快手是单档平台，不造 variants
+  if (out.length) {
+    let cov = null;
+    for (const k of ['coverUrl', 'cover_url', 'coverURL', 'poster_url', 'thumbnail']) {
+      const v = deepFind(data, k);
+      if (typeof v === 'string' && isImageUrl(v)) { cov = v; break; }
+      if (Array.isArray(v) && v.length) { const e = v[0]; const u = typeof e === 'string' ? e : (e && e.url); if (typeof u === 'string' && isImageUrl(u)) { cov = u; break; } }
+      if (v && typeof v === 'object' && !Array.isArray(v) && typeof v.url === 'string' && isImageUrl(v.url)) { cov = v.url; break; }
+    }
+    if (cov && !out.find(x => x.url === cov)) out.push({ url: cov, type: 'image', role: 'cover' });
   }
   return out;
 }
@@ -399,8 +591,8 @@ async function parseBilibili(url) {
     // 只取 durl 直链 MP4（可直接下载）；高清是 dash 音画分离流，快捷指令无法合并，故不取
     if (Array.isArray(pd.durl) && pd.durl.length && pd.durl[0].url) out.push({ url: pd.durl[0].url, type: 'video' });
   }
-  if (out.length && (dd.pic || dd.cover)) out.push({ url: dd.pic || dd.cover, type: 'image' });
-  return out;
+  if (out.length && (dd.pic || dd.cover)) out.push({ url: dd.pic || dd.cover, type: 'image', role: 'cover' });
+  return { media: out, text: makeText({ title: typeof dd.title === 'string' ? dd.title : '', body: typeof dd.desc === 'string' ? dd.desc : '', author: (dd.owner && dd.owner.name) || '' }, url) };
 }
 
 async function parseWeibo(url) {
@@ -423,33 +615,633 @@ async function parseWeibo(url) {
   const mediaInfo = deepFind(data, 'media_info');
   if (mediaInfo) {
     const v = mediaInfo.stream_url_hd || mediaInfo.mp4_720p_mp4 || mediaInfo.stream_url || mediaInfo.mp4_hd_url;
-    if (v) out.unshift({ url: v, type: 'video' });
+    if (v) {
+      const item = { url: v, type: 'video' };
+      // 多档位：高清/720P/标清地址都在时挂 variants；item.url 保持原来的首选档并排第一
+      const cands = [
+        { u: mediaInfo.stream_url_hd, label: '高清' },
+        { u: mediaInfo.mp4_720p_mp4, label: '720P' },
+        { u: mediaInfo.mp4_hd_url, label: '高清' },
+        { u: mediaInfo.stream_url, label: '标清' },
+      ].filter(c => typeof c.u === 'string' && /^https?:\/\//i.test(c.u));
+      const seenV = new Set(); const vs = [];
+      for (const c of cands) { if (seenV.has(c.u)) continue; seenV.add(c.u); vs.push({ label: c.label, url: c.u, width: 0, height: 0 }); }
+      if (vs.length >= 2) {
+        const rank = l => (l === '高清' ? 3 : l === '720P' ? 2 : 1);
+        vs.sort((a, b) => ((a.url === v ? 0 : 1) - (b.url === v ? 0 : 1)) || (rank(b.label) - rank(a.label)));
+        item.variants = vs;
+      }
+      out.unshift(item);
+      // 视频封面（page_pic）：有视频时附带并标 role=cover
+      const pp = deepFind(data, 'page_pic');
+      if (typeof pp === 'string' && isImageUrl(pp) && !out.find(x => x.url === pp)) out.push({ url: pp, type: 'image', role: 'cover' });
+    }
   }
   if (!out.length) collectMedia(data, out);
-  return out;
+  const rawText = deepFind(data, 'text');
+  return { media: out, text: makeText({ body: typeof rawText === 'string' ? rawText : '', bodyIsHtml: true, author: strField(data, ['screen_name']) }, url) };
+}
+
+// ===== 字节系（西瓜/头条/皮皮虾）共用提取工具 =====
+// 字节系接口的播放地址常是 Base64 编码（西瓜详情、头条 video_list 的 main_url），明文 http 直接放行
+function decodeMaybeB64(s) {
+  if (typeof s !== 'string') return null;
+  const t = s.trim();
+  if (/^https?:\/\//i.test(t)) return t;
+  if (t.length < 24 || !/^[A-Za-z0-9+/]+={0,2}$/.test(t)) return null;
+  try { const dec = Buffer.from(t, 'base64').toString('utf8'); return /^https?:\/\//i.test(dec) ? dec : null; } catch { return null; }
+}
+
+// url_list 两种形态都吃：抖音是字符串数组，皮皮虾是 [{url}] 对象数组
+function firstUrlListEntry(list) {
+  if (!Array.isArray(list)) return null;
+  for (const e of list) {
+    if (typeof e === 'string' && /^https?:\/\//i.test(e)) return e;
+    if (e && typeof e.url === 'string' && /^https?:\/\//i.test(e.url)) return e.url;
+  }
+  return null;
+}
+
+// video_list 全部档位（供 variants）：与 pickVideoListBest 同一套取址/打分规则，保证第一档就是旧版选的那档
+function videoListRenditions(vl) {
+  const arr = Array.isArray(vl) ? vl : (vl && typeof vl === 'object' ? Object.values(vl) : null);
+  if (!arr || !arr.length) return [];
+  const rends = [];
+  for (const v of arr) {
+    if (!v || typeof v !== 'object') continue;
+    const u = decodeMaybeB64(v.main_url || v.backup_url_1 || v.backup_url) || firstUrlListEntry(v.url_list);
+    if (!u) continue;
+    const w = Number(v.vwidth) || Number(v.width) || 0, h = Number(v.vheight) || Number(v.height) || 0;
+    rends.push({ url: u, width: w, height: h, score: (w * h) || Number(v.bitrate) || Number(v.size) || 0, name: v.definition || v.quality || '' });
+  }
+  return rends;
+}
+
+// 字节系多档位视频列表（video_list）：数组或 {video_1:{...}} 对象两种形态，按分辨率/码率取最高一档
+function pickVideoListBest(vl) {
+  const s = sortedRenditions(videoListRenditions(vl));
+  return s.length ? s[0].url : null;
+}
+
+// 字节系视频提取（西瓜/头条共用）：video_list 多档位 → play_addr 风格 → 直链字段；有视频时附带封面（与 B站行为一致）
+function extractByteDance(data, out) {
+  const rends = videoListRenditions(deepFind(data, 'video_list'));
+  const srt = sortedRenditions(rends);
+  if (srt.length && !out.find(m => m.url === srt[0].url)) {
+    const item = { url: srt[0].url, type: 'video' };
+    const vs = variantsFromRends(rends);
+    if (vs) item.variants = vs;
+    out.push(item);
+  }
+  if (!out.some(m => m.type === 'video')) {
+    const pa = deepFind(data, 'play_addr') || deepFind(data, 'video_play_addr');
+    const u = pa && firstUrlListEntry(pa.url_list);
+    if (u) out.push({ url: u, type: 'video' });
+  }
+  if (!out.some(m => m.type === 'video')) {
+    for (const k of ['direct_play_url', 'play_url', 'video_url', 'download_url']) {
+      const u = decodeMaybeB64(deepFind(data, k));
+      if (u) { out.push({ url: u, type: 'video' }); break; }
+    }
+  }
+  if (out.some(m => m.type === 'video')) {
+    let cu = null;
+    const poster = deepFind(data, 'poster_url');
+    if (typeof poster === 'string') cu = poster;
+    if (!cu) { const li = deepFind(data, 'detail_video_large_image'); if (li) cu = typeof li === 'string' ? li : (li.url || firstUrlListEntry(li.url_list)); }
+    if (!cu) { const ci = deepFind(data, 'cover_image'); if (ci) cu = typeof ci === 'string' ? ci : (ci.url || firstUrlListEntry(ci.url_list)); }
+    if (!cu) { const cv = deepFind(data, 'cover'); if (typeof cv === 'string') cu = cv; else if (cv && typeof cv === 'object') cu = cv.url || firstUrlListEntry(cv.url_list); }
+    if (cu && /^https?:\/\//i.test(cu) && !out.find(m => m.url === cu)) out.push({ url: cu, type: 'image', role: 'cover' });
+  }
+}
+
+async function parseXigua(url) {
+  let target = url;
+  let m = target.match(/ixigua\.com\/(\d{10,})/);
+  if (!m) {
+    // v.ixigua.com 等短链先跟随跳转拿真实地址（同 B站 b23.tv 的处理）
+    try { const r = await fetch(url, { redirect: 'follow', headers: { 'User-Agent': 'Mozilla/5.0' } }); target = r.url || url; } catch {}
+    m = target.match(/(\d{15,})/);
+  }
+  if (!m) throw new Error('西瓜链接里没找到作品ID');
+  const itemId = m[1];
+  const out = [];
+  let firstErr = null;
+  let textParts = null;
+  // 播放链接接口直接返回明文直链，优先用它（详情接口里的地址是 Base64 编码的）
+  try {
+    const pd = await tikhub('/api/v1/xigua/app/v2/fetch_one_video_play_url?item_id=' + encodeURIComponent(itemId));
+    if (typeof pd === 'string') { const u = decodeMaybeB64(pd); if (u) out.push({ url: u, type: 'video' }); }
+    else { extractByteDance(pd, out); if (!out.length) collectMedia(pd, out); }
+  } catch (e) { firstErr = e; }
+  // 详情 V2 补封面；播放接口失败时详情里的 Base64 地址也能兜底解出视频（已拿到视频就不重复加，避免存两份）
+  try {
+    const dd = await tikhub('/api/v1/xigua/app/v2/fetch_one_video_v2?item_id=' + encodeURIComponent(itemId));
+    textParts = { title: strField(dd, ['title']), body: strField(dd, ['abstract', 'description', 'desc']), author: bytedanceAuthor(dd) };
+    const tmp = [];
+    extractByteDance(dd, tmp);
+    if (!tmp.length) collectMedia(dd, tmp);
+    // 播放接口先拿到的视频若没档位、详情里有同地址的多档，把 variants 补到保留的那条上
+    const keptV = out.find(x => x.type === 'video' && !x.variants);
+    const tmpV = tmp.find(x => x.type === 'video' && x.variants);
+    if (keptV && tmpV && tmpV.url === keptV.url) keptV.variants = tmpV.variants;
+    const hasVideo = out.some(x => x.type === 'video');
+    for (const mm of tmp) {
+      if (mm.type === 'video' && hasVideo) continue;
+      if (!out.find(x => x.url === mm.url)) out.push(mm);
+    }
+  } catch (e) { if (!firstErr) firstErr = e; }
+  if (!out.length) throw firstErr || new Error('西瓜解析没有返回媒体');
+  return { media: out, text: makeText(textParts || {}, url) };
+}
+
+function extractToutiaoImages(data, out) {
+  // 图集/图文的图片列表（头条图文帖的主要媒体）
+  for (const key of ['image_list', 'gallery']) {
+    const list = deepFind(data, key);
+    if (!Array.isArray(list) || !list.length) continue;
+    for (const im of list) {
+      if (!im) continue;
+      const u = typeof im === 'string' ? im : (im.url || firstUrlListEntry(im.url_list) || (im.origin && im.origin.url) || (im.large && im.large.url));
+      if (u && /^https?:\/\//i.test(u) && !out.find(x => x.url === u)) out.push({ url: u, type: 'image' });
+    }
+    if (out.length) return;
+  }
+  // 图文正文是 HTML，图片在 <img> 里
+  const content = deepFind(data, 'content');
+  if (typeof content === 'string') {
+    for (const mm of content.matchAll(/<img[^>]+src=["']([^"']+)["']/gi)) {
+      const u = mm[1].replace(/&amp;/g, '&');
+      if (/^https?:\/\//i.test(u) && !out.find(x => x.url === u)) out.push({ url: u, type: 'image' });
+      if (out.length >= 20) break;
+    }
+  }
+}
+
+async function parseToutiao(url) {
+  let target = url;
+  let m = target.match(/toutiao\.com\/(?:video|article)\/(\d{10,})/) || target.match(/toutiao\.com\/a(\d{10,})/);
+  if (!m) {
+    // m.toutiao.com/is/ 等分享短链先跟随跳转（同微博 t.cn 的处理）
+    try { const r = await fetch(url, { redirect: 'follow', headers: { 'User-Agent': 'Mozilla/5.0' } }); target = r.url || url; } catch {}
+    m = target.match(/toutiao\.com\/(?:video|article)\/(\d{10,})/) || target.match(/toutiao\.com\/a(\d{10,})/) || target.match(/(\d{15,})/);
+  }
+  if (!m) throw new Error('头条链接里没找到作品ID');
+  const id = m[1];
+  const out = [];
+  let firstErr = null;
+  const textCands = [];
+  const grabText = d => {
+    const content = deepFind(d, 'content');
+    const isHtml = typeof content === 'string' && content.includes('<');
+    const parts = { title: strField(d, ['title']), body: isHtml ? content : strField(d, ['abstract', 'description', 'desc']), bodyIsHtml: isHtml, author: bytedanceAuthor(d) || strField(d, ['source']) };
+    if (parts.title || parts.body) textCands.push(parts);
+  };
+  const tryVideo = async () => {
+    const d = await tikhub('/api/v1/toutiao/app/get_video_info?group_id=' + encodeURIComponent(id));
+    grabText(d);
+    extractByteDance(d, out);
+    if (!out.length) collectMedia(d, out);
+  };
+  const tryArticle = async () => {
+    const d = await tikhub('/api/v1/toutiao/app/get_article_info?group_id=' + encodeURIComponent(id));
+    grabText(d);
+    extractToutiaoImages(d, out);
+    if (!out.length) { extractByteDance(d, out); if (!out.length) collectMedia(d, out); }
+  };
+  // 按链接形态先试对应接口，拿不到媒体再试另一个（类型判错时兜底，第二次调用只在第一次为空时发生）
+  const seq = /\/video\//.test(target) ? [tryVideo, tryArticle] : [tryArticle, tryVideo];
+  for (const fn of seq) {
+    try { await fn(); } catch (e) { if (!firstErr) firstErr = e; }
+    if (out.length) break;
+  }
+  if (!out.length) throw firstErr || new Error('头条解析没有返回媒体');
+  let bestParts = null;
+  for (const p of textCands) { if (!bestParts || (p.body || '').length > (bestParts.body || '').length) bestParts = p; }
+  return { media: out, text: makeText(bestParts || {}, url) };
+}
+
+async function parsePipixia(url) {
+  let target = url;
+  let m = target.match(/\/(?:item|post)\/(\d{10,})/) || target.match(/[?&](?:item_id|cell_id)=(\d{10,})/);
+  if (!m) {
+    // h5.pipix.com/s/xxxx 分享短链先跟随跳转，真实地址是 /item/<id>
+    try { const r = await fetch(url, { redirect: 'follow', headers: { 'User-Agent': 'Mozilla/5.0' } }); target = r.url || url; } catch {}
+    m = target.match(/\/(?:item|post)\/(\d{10,})/) || target.match(/[?&](?:item_id|cell_id)=(\d{10,})/) || target.match(/(\d{15,})/);
+  }
+  if (!m) throw new Error('皮皮虾链接里没找到作品ID');
+  const data = await tikhub('/api/v1/pipixia/app/fetch_post_detail?cell_id=' + encodeURIComponent(m[1]));
+  const out = [];
+  const item = deepFind(data, 'item') || data;
+  const video = (item && typeof item === 'object') ? item.video : null;
+  if (video && typeof video === 'object') {
+    // 播放流优先（video_play），其次下载流（video_download）；url_list 元素是 {url} 对象（与抖音的字符串数组不同）
+    for (const s of [video.video_play, video.video_download, video]) {
+      if (!s || typeof s !== 'object') continue;
+      const u = firstUrlListEntry(s.url_list) || (typeof s.url === 'string' && /^https?:\/\//i.test(s.url) ? s.url : null);
+      if (u) { out.push({ url: u, type: 'video' }); break; }
+    }
+    const cov = video.cover_image || video.cover;
+    const cu = cov ? (typeof cov === 'string' ? cov : (cov.url || firstUrlListEntry(cov.url_list))) : null;
+    if (cu && /^https?:\/\//i.test(cu) && !out.find(x => x.url === cu)) out.push({ url: cu, type: 'image', role: 'cover' });
+  }
+  // 图文帖：图片列表
+  if (item && typeof item === 'object') {
+    for (const list of [item.images, item.image_list, item.pictures]) {
+      if (!Array.isArray(list) || !list.length) continue;
+      for (const im of list) {
+        if (!im) continue;
+        const u = typeof im === 'string' ? im : (im.url || firstUrlListEntry(im.url_list));
+        if (u && /^https?:\/\//i.test(u) && !out.find(x => x.url === u)) out.push({ url: u, type: 'image' });
+      }
+      if (out.length) break;
+    }
+  }
+  if (!out.length) collectMedia(data, out);
+  const it = item && typeof item === 'object' ? item : {};
+  const authorObj = it.author || it.user;
+  return { media: out, text: makeText({ title: typeof it.title === 'string' ? it.title : '', body: typeof it.content === 'string' ? it.content : '', author: (authorObj && typeof authorObj === 'object' ? (authorObj.name || authorObj.nickname || '') : '') || strField(it, ['author_name']) }, url) };
+}
+
+// ===== 知乎 / 公众号共用：正文 HTML 提取 =====
+// 收集所有名为 content / content_html 的字符串字段（知乎回答/文章/想法、公众号文章的正文都放这里）
+function collectHtmlStrings(node, out, depth) {
+  if (!node || (depth || 0) > 6 || out.length >= 5) return;
+  if (Array.isArray(node)) { node.forEach(n => collectHtmlStrings(n, out, (depth || 0) + 1)); return; }
+  if (typeof node === 'object') {
+    for (const k of Object.keys(node)) {
+      const v = node[k];
+      if ((k === 'content' || k === 'content_html') && typeof v === 'string' && v.includes('<')) { out.push(v); continue; }
+      collectHtmlStrings(v, out, (depth || 0) + 1);
+    }
+  }
+}
+
+// 从 HTML 里按属性优先级取 <img> 地址（知乎原图在 data-original；微信懒加载图在 data-src）
+function imgUrlsFromHtml(html, attrs) {
+  const urls = [];
+  for (const tag of String(html).matchAll(/<img\b[^>]*>/gi)) {
+    for (const a of attrs) {
+      const m = tag[0].match(new RegExp(a + '=["\']([^"\']+)["\']', 'i'));
+      if (m) { const u = m[1].replace(/&amp;/g, '&'); if (/^https?:\/\//i.test(u)) { urls.push(u); break; } }
+    }
+  }
+  return urls;
+}
+
+function videoUrlsFromHtml(html) {
+  const urls = [];
+  for (const tag of String(html).matchAll(/<video\b[^>]*>/gi)) {
+    const m = tag[0].match(/src=["']([^"']+)["']/i);
+    if (m && /^https?:\/\//i.test(m[1])) urls.push(m[1].replace(/&amp;/g, '&'));
+  }
+  return urls;
+}
+
+// ===== 知乎：回答走 fetch_answer_detail、专栏文章走 fetch_column_article_detail、想法走 fetch_pin_detail =====
+// 知乎视频 playlist 全部档位（供 variants）：数组或按清晰度分键的对象都吃，取址/打分与旧版 pickZhihuVideo 一致
+function zhihuRenditions(data) {
+  const pl = deepFind(data, 'playlist');
+  const rends = [];
+  const add = (p, keyName) => {
+    if (!p || typeof p !== 'object') return;
+    const u = p.play_url || p.url;
+    if (typeof u !== 'string' || !/^https?:\/\//i.test(u)) return;
+    const w = Number(p.width) || 0, h = Number(p.height) || 0;
+    rends.push({ url: u, width: w, height: h, score: (w * h) || Number(p.size) || 0, name: p.definition || p.quality || p.name || keyName || '' });
+  };
+  if (Array.isArray(pl)) pl.forEach(p => add(p, ''));
+  else if (pl && typeof pl === 'object') Object.entries(pl).forEach(([k, p]) => add(p, k));
+  return rends;
+}
+
+function extractZhihu(data, out) {
+  const push = (url, type) => { if (url && /^https?:\/\//i.test(url) && !out.find(x => x.url === url) && out.length < 20) out.push({ url, type }); };
+  const rends = zhihuRenditions(data);
+  const srt = sortedRenditions(rends);
+  let video = srt.length ? srt[0].url : null;
+  if (!video) {
+    for (const k of ['play_url', 'video_url']) {
+      const u = deepFind(data, k);
+      if (typeof u === 'string' && isVideoUrl(u)) { video = u; break; }
+    }
+  }
+  if (video) {
+    const item = { url: video, type: 'video' };
+    const vs = variantsFromRends(rends);
+    if (vs) item.variants = vs;
+    if (!out.find(x => x.url === video) && out.length < 20) out.push(item);
+  }
+  // 想法图片 / 结构化 images 数组（元素是 {url} 或字符串）
+  const images = deepFind(data, 'images');
+  if (Array.isArray(images)) for (const im of images) {
+    if (!im) continue;
+    push(typeof im === 'string' ? im : (im.url || firstUrlListEntry(im.url_list)), 'image');
+  }
+  // 想法 content 块数组里的直链（图片块/视频块自带 url）
+  const blocks = deepFind(data, 'content');
+  if (Array.isArray(blocks)) for (const b of blocks) {
+    if (b && typeof b.url === 'string') push(b.url, isVideoUrl(b.url) ? 'video' : 'image');
+  }
+  // 正文 HTML：图片取原图（data-original 优先），顺带收 <video src>
+  const htmls = [];
+  collectHtmlStrings(data, htmls);
+  for (const h of htmls) {
+    for (const u of videoUrlsFromHtml(h)) push(u, 'video');
+    for (const u of imgUrlsFromHtml(h, ['data-original', 'data-actualsrc', 'src'])) {
+      if (/zhihu\.com\/equation/i.test(u)) continue; // 公式渲染图不是正文图片
+      push(u, 'image');
+    }
+  }
+  // 专栏文章封面（title_image / image_url）：没被正文收录时补到图片队首，并标 role=cover
+  const coverRaw = deepFind(data, 'title_image') || deepFind(data, 'image_url');
+  const cover = typeof coverRaw === 'string' ? coverRaw : null;
+  if (cover) {
+    const ex = out.find(x => x.url === cover);
+    if (ex) { if (ex.type === 'image' && !ex.role) ex.role = 'cover'; }
+    else {
+      const idx = out.findIndex(x => x.type === 'image');
+      if (idx === -1) out.push({ url: cover, type: 'image', role: 'cover' }); else out.splice(idx, 0, { url: cover, type: 'image', role: 'cover' });
+    }
+  }
+  // 有视频但没封面时，用视频缩略图当封面并标 role=cover（同 B站附带封面的行为）
+  if (video && !cover) {
+    const th = deepFind(data, 'thumbnail');
+    if (typeof th === 'string' && /^https?:\/\//i.test(th) && !out.find(x => x.url === th)) out.splice(1, 0, { url: th, type: 'image', role: 'cover' });
+  }
+}
+
+async function parseZhihu(url) {
+  let target = url;
+  let kind = null, id = null;
+  const tryMatch = () => {
+    let m = target.match(/\/answer\/(\d+)/) || target.match(/zhihu\.com\/answer\/(\d+)/);
+    if (m) { kind = 'answer'; id = m[1]; return; }
+    m = target.match(/zhuanlan\.zhihu\.com\/p\/(\d+)/) || target.match(/zhihu\.com\/p\/(\d+)/);
+    if (m) { kind = 'article'; id = m[1]; return; }
+    m = target.match(/\/pin\/(\d+)/);
+    if (m) { kind = 'pin'; id = m[1]; return; }
+  };
+  tryMatch();
+  if (!id) {
+    // App 分享链可能不带标准路径，先跟随跳转拿真实地址（同 B站 b23.tv 的处理）
+    try { const r = await fetch(url, { redirect: 'follow', headers: { 'User-Agent': 'Mozilla/5.0' } }); target = r.url || url; } catch {}
+    tryMatch();
+  }
+  if (!id) throw new Error('知乎链接里没找到回答/文章/想法ID');
+  let data;
+  if (kind === 'answer') data = await tikhub('/api/v1/zhihu/web/fetch_answer_detail?answer_id=' + encodeURIComponent(id));
+  else if (kind === 'article') data = await tikhub('/api/v1/zhihu/web/fetch_column_article_detail?article_id=' + encodeURIComponent(id));
+  else data = await tikhub('/api/v1/zhihu/web/fetch_pin_detail?pin_id=' + encodeURIComponent(id));
+  const out = [];
+  extractZhihu(data, out);
+  if (!out.length) collectMedia(data, out);
+  // 正文：回答/专栏走正文 HTML；想法拼 content 块里的文字（或纯文本 content）
+  const htmls = []; collectHtmlStrings(data, htmls);
+  let body = '', bodyIsHtml = false;
+  if (htmls.length) { body = htmls.sort((a, b) => b.length - a.length)[0]; bodyIsHtml = true; }
+  else {
+    const c = deepFind(data, 'content');
+    if (typeof c === 'string') body = c;
+    else if (Array.isArray(c)) body = c.map(b => (b && typeof b === 'object' ? (typeof b.text === 'string' ? b.text : (typeof b.content === 'string' ? b.content : '')) : '')).filter(Boolean).join('\n');
+  }
+  const authorObj = deepFind(data, 'author');
+  const author = authorObj && typeof authorObj === 'object' ? (authorObj.name || '') : (typeof authorObj === 'string' ? authorObj : '');
+  return { media: out, text: makeText({ title: strField(data, ['title']), body, bodyIsHtml, author }, url) };
+}
+
+// ===== 微信公众号：fetch_article_detail_h5（POST，文章链接直接传）=====
+// 微信图文图片 CDN（mmbiz.qpic.cn）路径末段是尺寸档位（如 /640 表示宽 640），换成 /0 取原图尺寸；已是 /0 的不变
+function upgradeWxImg(u) {
+  const m = String(u).match(/^(https?:\/\/mmbiz\.qpic\.cn\/.+)\/(\d+)(\?.*)?$/i);
+  return m ? m[1] + '/0' + (m[3] || '') : u;
+}
+
+function extractWechatMp(data, out) {
+  const push = (url, type) => { if (url && /^https?:\/\//i.test(url) && !out.find(x => x.url === url) && out.length < 20) out.push({ url, type }); };
+  // 封面：不同结构里字段名不一（原始结构是 msg_cdn_url），逐个试
+  let cover = null;
+  for (const k of ['msg_cdn_url', 'cdn_url', 'cover_image', 'cover_url', 'cover', 'thumb_url', 'pic_url']) {
+    const v = deepFind(data, k);
+    if (typeof v === 'string' && /^https?:\/\//i.test(v)) { cover = upgradeWxImg(v); break; }
+  }
+  // 文章图片清单（原始结构 data.itemPictureUrls）
+  const pics = deepFind(data, 'itemPictureUrls') || deepFind(data, 'pictureUrls');
+  if (Array.isArray(pics)) for (const p of pics) {
+    const u = typeof p === 'string' ? p : (p && (p.url || p.src));
+    if (typeof u === 'string') push(upgradeWxImg(u), 'image');
+  }
+  // 结构化 images 数组
+  const images = deepFind(data, 'images');
+  if (Array.isArray(images)) for (const im of images) {
+    if (!im) continue;
+    const u = typeof im === 'string' ? im : (im.url || im.src);
+    if (typeof u === 'string') push(upgradeWxImg(u), 'image');
+  }
+  // 正文 HTML：微信图片懒加载，真实地址在 data-src（src 常是占位图）
+  const htmls = [];
+  collectHtmlStrings(data, htmls);
+  for (const h of htmls) {
+    for (const u of imgUrlsFromHtml(h, ['data-src', 'src'])) {
+      if (/res\.wx\.qq\.com/i.test(u)) continue; // 微信 UI 资源/占位图不是正文图片
+      push(upgradeWxImg(u), 'image');
+    }
+  }
+  // 封面排第一并标 role=cover（已被正文收录的就地标记，不重复加）
+  if (cover) {
+    const ex = out.find(x => x.url === cover);
+    if (ex) ex.role = 'cover';
+    else out.unshift({ url: cover, type: 'image', role: 'cover' });
+  }
+}
+
+async function parseWechatMp(url) {
+  const out = [];
+  let firstErr = null, data = null, rawData = null;
+  // 先用精简结构（raw=false）；拿不到媒体再用原始结构（raw=true）兜底——第二次调用只在第一次为空时发生（同头条的省钱逻辑）
+  try { data = await tikhubPost('/api/v1/wechat_mp/v2/fetch_article_detail_h5', { url, raw: false }); extractWechatMp(data, out); }
+  catch (e) { firstErr = e; }
+  if (!out.length) {
+    try {
+      const d2 = await tikhubPost('/api/v1/wechat_mp/v2/fetch_article_detail_h5', { url, raw: true });
+      rawData = d2;
+      extractWechatMp(d2, out);
+      if (!out.length) collectMedia(d2, out);
+    } catch (e) { if (!firstErr) firstErr = e; }
+  }
+  if (!out.length && data) collectMedia(data, out);
+  if (!out.length) throw firstErr || new Error('公众号解析没有返回媒体');
+  // 正文：精简/原始两次响应哪个带正文用哪个（正文长的优先）
+  const textFrom = d => {
+    if (!d) return null;
+    const hs = []; collectHtmlStrings(d, hs);
+    const b = hs.length ? hs.sort((a, b2) => b2.length - a.length)[0] : '';
+    return { title: strField(d, ['title', 'msg_title', 'appmsg_title']), body: b, bodyIsHtml: !!b, author: strField(d, ['nickname', 'author', 'msg_author']) };
+  };
+  const t1 = textFrom(data), t2 = textFrom(rawData);
+  const tp = (t2 && (t2.body || '').length > (t1 ? (t1.body || '').length : 0)) ? t2 : t1;
+  return { media: out, text: makeText(tp || {}, url) };
+}
+
+// ===== Reddit（TikHub reddit_app）：帖子详情 → 图集原图 / 视频。注意：reddit_video 的 fallback_url 是 DASH 视频轨（通常无声），
+// 响应里若带合成版 MP4 字段优先用它；只有 DASH 时也先返回（静音限制见交付报告，需真链验证）。
+function redditPost(data) {
+  if (!data || typeof data !== 'object') return null;
+  if (typeof data.selftext === 'string' || typeof data.title === 'string') return data;
+  for (const k of ['post', 'detail', 'info']) {
+    const v = data[k];
+    if (v && typeof v === 'object' && (typeof v.selftext === 'string' || typeof v.title === 'string')) return v;
+  }
+  return data;
+}
+
+function extractReddit(post, out) {
+  const push = (u, type) => { if (u && /^https?:\/\//i.test(u) && !out.find(x => x.url === u) && out.length < 20) out.push({ url: u, type }); };
+  // 视频：优先带声的合成 MP4 字段，其次 reddit_video.fallback_url（DASH 视频轨）
+  const rv = deepFind(post, 'reddit_video');
+  if (rv && typeof rv === 'object') {
+    const muxed = [rv.download_url, rv.muxed_url, rv.mp4_url].find(u => typeof u === 'string' && u);
+    const u = muxed || (typeof rv.fallback_url === 'string' ? rv.fallback_url : null) || (typeof rv.dash_url === 'string' ? rv.dash_url : null);
+    if (u) push(u, 'video');
+  }
+  // 图集：gallery_data 定顺序，media_metadata[id].s.u 是原图（地址里的 &amp; 要还原）
+  const gallery = deepFind(post, 'gallery_data');
+  const mm = deepFind(post, 'media_metadata');
+  if (gallery && Array.isArray(gallery.items) && mm && typeof mm === 'object') {
+    for (const it of gallery.items) {
+      const meta = it && mm[it.media_id];
+      const s = meta && meta.s;
+      if (s && typeof s.u === 'string') push(s.u.replace(/&amp;/g, '&'), 'image');
+    }
+  }
+  // 单图帖：帖子地址本身就是图片直链时收下（视频帖的地址是 v.redd.it 页面，不会命中图片判断）
+  const directUrl = (typeof post.url_overridden_by_dest === 'string' && post.url_overridden_by_dest) || (typeof post.url === 'string' ? post.url : '');
+  if (directUrl && isImageUrl(directUrl)) push(directUrl, 'image');
+  // 预览图兜底：上面都没拿到时用 preview 的原图
+  if (!out.length) {
+    const preview = deepFind(post, 'preview');
+    const imgs = preview && Array.isArray(preview.images) ? preview.images : [];
+    for (const im of imgs) { const s = im && im.source; if (s && typeof s.url === 'string') push(s.url.replace(/&amp;/g, '&'), 'image'); }
+  }
+}
+
+async function parseReddit(url) {
+  let target = url;
+  const idRe = /comments\/([a-z0-9]+)/i;
+  let m = target.match(/redd\.it\/([a-z0-9]+)/i) || target.match(idRe);
+  if (!m) {
+    // 分享短链先跟随跳转拿真实地址（同 B站 b23.tv 的处理）
+    try { const r = await fetch(url, { redirect: 'follow', headers: { 'User-Agent': 'Mozilla/5.0' } }); target = r.url || url; } catch {}
+    m = target.match(idRe);
+  }
+  if (!m) throw new Error('Reddit 链接里没找到帖子ID');
+  const data = await tikhub('/api/v1/reddit/app/fetch_post_details?post_id=' + encodeURIComponent('t3_' + m[1].toLowerCase()));
+  const post = redditPost(data) || {};
+  const out = [];
+  extractReddit(post, out);
+  if (!out.length) collectMedia(data, out);
+  return { media: out, text: makeText({ title: typeof post.title === 'string' ? post.title : strField(post, ['title']), body: typeof post.selftext === 'string' ? post.selftext : '', author: typeof post.author === 'string' ? post.author : '' }, url) };
+}
+
+// ===== Lemon8（TikHub lemon8_app）：作品详情 → 图片 + 视频（字节系结构，防御式提取）
+function extractLemon8(data, out) {
+  const push = (u, type) => { if (u && /^https?:\/\//i.test(u) && !out.find(x => x.url === u) && out.length < 20) out.push({ url: u, type }); };
+  // 视频：play_addr 风格优先，其次 video 对象里的直链
+  const pa = deepFind(data, 'play_addr') || deepFind(data, 'video_play_addr');
+  const vu = pa && firstUrlListEntry(pa.url_list);
+  if (vu) push(vu, 'video');
+  if (!out.some(x => x.type === 'video')) {
+    const vd = deepFind(data, 'video');
+    const u2 = vd && typeof vd === 'object' ? (typeof vd.play_url === 'string' ? vd.play_url : (typeof vd.url === 'string' && isVideoUrl(vd.url) ? vd.url : null)) : null;
+    if (u2) push(u2, 'video');
+  }
+  // 图片：images 数组（字符串 / {url_list} / {url} 都吃）
+  const images = deepFind(data, 'images');
+  if (Array.isArray(images)) for (const im of images) {
+    if (!im) continue;
+    push(typeof im === 'string' ? im : (firstUrlListEntry(im.url_list) || im.url), 'image');
+  }
+  // 视频封面：有视频且详情带封面时附带并标 role=cover
+  if (out.some(x => x.type === 'video')) {
+    const cov = deepFind(data, 'cover') || deepFind(data, 'poster');
+    const cu = typeof cov === 'string' ? cov : (cov && typeof cov === 'object' ? (cov.url || firstUrlListEntry(cov.url_list)) : null);
+    if (cu && /^https?:\/\//i.test(cu) && !out.find(x => x.url === cu)) out.push({ url: cu, type: 'image', role: 'cover' });
+  }
+}
+
+async function parseLemon8(url) {
+  let target = url;
+  const idOf = s => { const m = String(s).match(/(\d{15,})/); return m ? m[1] : null; };
+  let itemId = idOf(target);
+  if (!itemId) {
+    try { const r = await fetch(url, { redirect: 'follow', headers: { 'User-Agent': 'Mozilla/5.0' } }); target = r.url || url; } catch {}
+    itemId = idOf(target);
+  }
+  if (!itemId) {
+    // 链接里提不到 ID 时，用官方的「分享链接换 ID」接口（这是该平台解析的必要一步，不是额外绕路）
+    const idData = await tikhub('/api/v1/lemon8/app/get_item_id?share_text=' + encodeURIComponent(url));
+    const idv = typeof idData === 'string' ? idData : (idData && (idData.item_id || idData.id || deepFind(idData, 'item_id')));
+    if (typeof idv === 'string' && idv) itemId = idv;
+    else if (typeof idv === 'number' && idv) itemId = String(idv);
+  }
+  if (!itemId) throw new Error('Lemon8 链接里没找到作品ID');
+  const data = await tikhub('/api/v1/lemon8/app/fetch_post_detail?item_id=' + encodeURIComponent(itemId));
+  const out = [];
+  extractLemon8(data, out);
+  if (!out.length) collectMedia(data, out);
+  const authorObj = deepFind(data, 'author');
+  const author = authorObj && typeof authorObj === 'object' ? (authorObj.nickname || authorObj.name || '') : (typeof authorObj === 'string' ? authorObj : '');
+  return { media: out, text: makeText({ body: strField(data, ['desc', 'caption', 'title']), author }, url) };
 }
 
 async function parseViaTikHub(url) {
   let out = [];
+  let text = null;
   if (/(douyin\.com|iesdouyin\.com)/i.test(url)) {
     const data = await tikhub('/api/v1/douyin/web/fetch_one_video_by_share_url?share_url=' + encodeURIComponent(url));
     out = extractDouyin(data);
     if (!out.length) collectMedia(data, out);
+    text = douyinText(data, url);
   } else if (/(xiaohongshu\.com|xhslink\.com)/i.test(url)) {
-    out = await parseXiaohongshu(url);
+    const r = await parseXiaohongshu(url);
+    out = r.media; text = r.text;
   } else if (/(kuaishou\.com|gifshow\.com)/i.test(url)) {
     const data = await tikhub('/api/v1/kuaishou/app/fetch_one_video_by_url?url=' + encodeURIComponent(url));
     out = extractKuaishou(data);
     if (!out.length) collectMedia(data, out);
+    text = makeText({ body: strField(data, ['caption', 'description', 'desc']), author: strField(data, ['userName', 'nickname', 'author_name']) }, url);
   } else if (/(bilibili\.com|b23\.tv)/i.test(url)) {
-    out = await parseBilibili(url);
+    const r = await parseBilibili(url);
+    out = r.media; text = r.text;
   } else if (/(weibo\.com|weibo\.cn)/i.test(url)) {
-    out = await parseWeibo(url);
+    const r = await parseWeibo(url);
+    out = r.media; text = r.text;
+  } else if (/(ixigua\.com)/i.test(url)) {
+    const r = await parseXigua(url);
+    out = r.media; text = r.text;
+  } else if (/(toutiao\.com)/i.test(url)) {
+    const r = await parseToutiao(url);
+    out = r.media; text = r.text;
+  } else if (/(pipixia\.com|pipix\.com)/i.test(url)) {
+    const r = await parsePipixia(url);
+    out = r.media; text = r.text;
+  } else if (/(zhihu\.com)/i.test(url)) {
+    const r = await parseZhihu(url);
+    out = r.media; text = r.text;
+  } else if (/(mp\.weixin\.qq\.com)/i.test(url)) {
+    const r = await parseWechatMp(url);
+    out = r.media; text = r.text;
+  } else if (/(reddit\.com|redd\.it)/i.test(url)) {
+    const r = await parseReddit(url);
+    out = r.media; text = r.text;
+  } else if (/(lemon8)/i.test(url)) {
+    const r = await parseLemon8(url);
+    out = r.media; text = r.text;
   }
   const seen = new Set();
   out = out.filter(x => x && x.url && !seen.has(x.url) && seen.add(x.url));
   if (!out.length) throw new Error('国内解析通道没有返回媒体');
-  return out;
+  return { media: out, text };
 }
 
 // ===== 链接质检：上游偶尔返回签名失效的坏链接，手机下载到的是 "Bad URL hash" 之类的错误文本。
@@ -490,27 +1282,29 @@ async function parseMedia(url, farmat) {
   if (/\.(mp4|mov|m4v|webm|jpg|jpeg|png|webp|gif|heic)(\?|$)/i.test(url)) {
     const isVideo = /\.(mp4|mov|m4v|webm)(\?|$)/i.test(url);
     console.log('[parse] via=direct', url.slice(0, 100));
-    return [{ url, type: isVideo ? 'video' : 'image' }];
+    return { media: [{ url, type: isVideo ? 'video' : 'image' }], text: null };
   }
   // 海外平台：先走付费解析通道，失败回落
   let saverMsg = '';
   if (SAVER_KEY && SAVER_HOSTS.test(url)) {
     try {
-      let m = await parseViaSaver(url, farmat);
+      const r = await parseViaSaver(url, farmat);
+      let m = r.media;
       if (!/youtube\.com|youtu\.be/i.test(url)) { m = await verifyMedia(m); if (!m.length) throw new Error('付费通道返回的链接已失效'); }
       console.log('[parse] via=saver ok n=' + m.length, m.map(x => x.type + ':' + x.url.slice(0, 60)).join(' | '));
-      return m;
+      return { media: m, text: r.text };
     }
     catch (e) { saverMsg = e.message || ''; console.log('[parse] via=saver FAIL', saverMsg); /* 回落到免费解析 */ }
   }
-  // 国内平台：先走 TikHub 通道，失败回落
+  // 国内平台 + TikHub 海外平台（Reddit/Lemon8）：先走 TikHub 通道，失败回落
   let tikMsg = '';
-  if (TIKHUB_KEY && DOMESTIC_HOSTS.test(url)) {
+  if (TIKHUB_KEY && (DOMESTIC_HOSTS.test(url) || TIKHUB_GLOBAL_HOSTS.test(url))) {
     try {
-      const m = await verifyMedia(await parseViaTikHub(url));
+      const r = await parseViaTikHub(url);
+      const m = await verifyMedia(r.media);
       if (!m.length) throw new Error('国内通道返回的链接已失效');
       console.log('[parse] via=tikhub ok n=' + m.length, m.map(x => x.type + ':' + x.url.slice(0, 60)).join(' | '));
-      return m;
+      return { media: m, text: r.text };
     }
     catch (e) { tikMsg = e.message || ''; console.log('[parse] via=tikhub FAIL', tikMsg); /* 回落到免费解析 */ }
   }
@@ -520,7 +1314,7 @@ async function parseMedia(url, farmat) {
   });
   const finalUrl = res.url || url;
   if (/\.(mp4|mov|jpg|jpeg|png|webp)(\?|$)/i.test(finalUrl)) {
-    return [{ url: finalUrl, type: /\.(mp4|mov)/i.test(finalUrl) ? 'video' : 'image' }];
+    return { media: [{ url: finalUrl, type: /\.(mp4|mov)/i.test(finalUrl) ? 'video' : 'image' }], text: null };
   }
   const html = await res.text();
   const pick = re => { const m = html.match(re); return m ? m[1].replace(/&amp;/g, '&') : null; };
@@ -538,12 +1332,17 @@ async function parseMedia(url, farmat) {
     ...[...html.matchAll(/property="og:image(?::url|:secure_url)?"[^>]*content="([^"]+)"/gi)].map(m => m[1].replace(/&amp;/g, '&')),
     ...[...html.matchAll(/content="([^"]+)"[^>]*property="og:image/gi)].map(m => m[1].replace(/&amp;/g, '&')),
   ])].slice(0, 10);
-  if (out.length && ogImages.length) out.push({ url: ogImages[0], type: 'image' });
+  if (out.length && ogImages.length) out.push({ url: ogImages[0], type: 'image', role: 'cover' });
   else ogImages.forEach(u => out.push({ url: u, type: 'image' }));
   const vout = out.length ? await verifyMedia(out) : out;
   if (!vout.length) { console.log('[parse] via=og FAIL', url.slice(0, 100)); throw new Error('这个链接没解析到可保存的媒体（平台可能拦截或需要登录），请换分享链接重试' + (saverMsg ? '｜付费通道返回：' + saverMsg : '') + (tikMsg ? '｜国内通道返回：' + tikMsg : '')); }
   console.log('[parse] via=og ok n=' + vout.length, vout.map(x => x.type + ':' + x.url.slice(0, 60)).join(' | '));
-  return vout;
+  // 通用网页的正文：og:title / og:description 就是页面标题与摘要，一并带回给备忘录备份
+  const ogText = makeText({
+    title: pick(/property="og:title"[^>]*content="([^"]+)"/i) || pick(/content="([^"]+)"[^>]*property="og:title/i) || '',
+    body: pick(/property="og:description"[^>]*content="([^"]+)"/i) || pick(/content="([^"]+)"[^>]*property="og:description/i) || '',
+  }, url);
+  return { media: vout, text: ogText };
 }
 
 function readBody(req) {
@@ -558,29 +1357,33 @@ const ADMIN_HTML = `<!doctype html><html lang="zh"><head><meta charset="utf-8"><
 <body><nav class="xnav"><a class="on" href="https://mediasaver-fafo.onrender.com/admin">🎫 卡密后台</a><a href="https://shortcut-update-center.onrender.com/admin">🔄 指令更新中心</a></nav><h2>📲 媒体保存快捷指令 · 卡密后台</h2>
 <div class="card" id="loginBox"><p id="loginTip">输入管理员口令（首次使用时输入即设为口令）</p><input type="password" id="pw" placeholder="管理员口令"> <button onclick="login()">登录</button></div>
 <div id="main" style="display:none">
-<div class="card"><b>批量生成年卡</b>（未激活不过期，首次激活起365天）<br><br>数量 <input id="n" type="number" value="10" style="width:70px"> 备注 <input id="note" placeholder="如：小红书店铺批次1"> <button onclick="gen()">生成</button>
+<div class="card"><b>批量生成年卡</b>（未激活不过期，首次激活起365天）<br><br>数量 <input id="n" type="number" value="10" style="width:70px"> 备注 <input id="note" placeholder="如：小红书店铺批次1"> 档位 <select id="genTier"><option value="all">通用版</option><option value="cn">国内版</option><option value="global">海外版</option></select> <button onclick="gen()">生成</button>
 <p><button onclick="exp()">导出数据JSON备份</button> <label style="border:1px solid #ccc;padding:8px;border-radius:8px;cursor:pointer">导入数据JSON<input type="file" id="imp" style="display:none" onchange="impF(this)"></label></p>
 <pre id="newKeys" style="white-space:pre-wrap"></pre></div>
 <div class="card"><b>卡密列表</b><div id="list"></div></div>
 <div class="card"><b>平台状态</b> <span style="color:#888;font-size:12px">每个平台贴一条分享链接点「测试」，服务器会真跑一次解析（会消耗少量解析额度）；结果和备注都存在云端，重启不丢。状态不对时先看详情，再去对应通道处理。</span><div id="plats" style="margin-top:10px"></div></div>
 <div class="card"><b>版本更新弹窗</b> <span style="color:#888;font-size:12px">发布新版指令后：把版本号改大、填更新说明和新版 iCloud 链接保存。旧版买家每次运行时会收到更新提示，直到换上新版为止（新版指令里写死的版本号要和这里一致）。</span><br><br>最新版本号 <input id="cfgVer" type="number" style="width:80px"> 更新链接 <input id="cfgUrl" placeholder="新版指令的 iCloud 链接" style="width:320px"><br><br><textarea id="cfgNote" rows="4" style="width:100%;box-sizing:border-box" placeholder="更新说明，如：本次更新：1. 新增 XX；2. 修复 XX"></textarea><br><button onclick="saveCfg()">保存更新设置</button> <span id="cfgTip" style="color:#888;font-size:12px"></span></div>
-<div class="card"><b>🛒 购买订单</b> <span style="color:#888;font-size:12px">买家在购买页 /buy 下单、用微信/支付宝扫码或 PayPal 付款并点「我已付款」后（订单上会标出付款方式，去对应渠道核对到账），这个页面开着就会响铃并闪标题提醒；点「发卡」服务器自动生成一张新卡发给买家，你不用复制、不用手打卡密。</span><br><br>售价 ¥ <input id="buyPrice" type="number" style="width:80px"> <label><input type="checkbox" id="buyEnabled"> 启用购买</label> <label><input type="checkbox" id="muteChk"> 静音</label><br><br>微信收款码 <input type="file" id="buyQrFile" accept="image/*" onchange="qrPick(this)"> <button onclick="qrClear()">清除收款码</button><br><img id="buyQrPrev" style="display:none;width:140px;height:140px;object-fit:contain;border:1px solid #eee;border-radius:8px;margin-top:8px"><br>支付宝收款码 <input type="file" id="buyAliQrFile" accept="image/*" onchange="aliQrPick(this)"> <button onclick="aliQrClear()">清除收款码</button><br><img id="buyAliQrPrev" style="display:none;width:140px;height:140px;object-fit:contain;border:1px solid #eee;border-radius:8px;margin-top:8px"><br>PayPal 收款链接 <input id="buyPaypal" placeholder="如 https://www.paypal.com/paypalme/你的名" style="width:320px"><br><br>指令下载链接（iCloud） <input id="buyShortcut" placeholder="如 https://www.icloud.com/shortcuts/…" style="width:320px"> <span style="color:#888;font-size:12px">买家付款、你发卡后，订单页会出现「添加快捷指令」按钮，买家点它就能装指令</span><br><br>订单推送 SendKey（Server酱） <input id="buyPushKey" type="password" placeholder="填 Server酱 SendKey，新订单/待发卡推送到你微信" style="width:320px"> <button onclick="pushTest()">发送测试推送</button> <span id="pushTip" style="color:#888;font-size:12px"></span><br><span style="color:#888;font-size:12px">先填好 SendKey 点「保存购买设置」，再点「发送测试推送」确认微信能收到；不填就不推送（本页响铃提醒照常）。</span><br><br><button onclick="saveBuyCfg()">保存购买设置</button> <span id="buyCfgTip" style="color:#888;font-size:12px"></span><br><br><input id="ordSearch" placeholder="🔍 搜订单号 / 买家备注 / 状态" style="width:280px" oninput="filterOrders()"><div id="ordersBox" style="margin-top:12px"></div></div>
-<div class="card"><b>买家问题反馈</b> <button onclick="fbClear()" style="float:right">清空</button><div id="fbs" style="margin-top:10px"></div></div></div>
+<div class="card"><b>🛒 购买订单</b> <span style="color:#888;font-size:12px">买家在购买页 /buy 下单、用微信/支付宝扫码或 PayPal 付款并点「我已付款」后（订单上会标出付款方式，去对应渠道核对到账），这个页面开着就会响铃并闪标题提醒；点「发卡」服务器自动生成一张新卡发给买家，你不用复制、不用手打卡密。</span><br><br>售价：国内版 ¥ <input id="buyPriceCn" type="number" style="width:70px"> 海外版 ¥ <input id="buyPriceGlobal" type="number" style="width:70px"> 通用版 ¥ <input id="buyPriceAll" type="number" style="width:70px"> <label><input type="checkbox" id="buyEnabled"> 启用购买</label> <label><input type="checkbox" id="muteChk"> 静音</label><br><br>微信收款码 <input type="file" id="buyQrFile" accept="image/*" onchange="qrPick(this)"> <button onclick="qrClear()">清除收款码</button><br><img id="buyQrPrev" style="display:none;width:140px;height:140px;object-fit:contain;border:1px solid #eee;border-radius:8px;margin-top:8px"><br>支付宝收款码 <input type="file" id="buyAliQrFile" accept="image/*" onchange="aliQrPick(this)"> <button onclick="aliQrClear()">清除收款码</button><br><img id="buyAliQrPrev" style="display:none;width:140px;height:140px;object-fit:contain;border:1px solid #eee;border-radius:8px;margin-top:8px"><br>PayPal 收款链接 <input id="buyPaypal" placeholder="如 https://www.paypal.com/paypalme/你的名" style="width:320px"><br><br>指令下载链接（iCloud） <input id="buyShortcut" placeholder="如 https://www.icloud.com/shortcuts/…" style="width:320px"> <span style="color:#888;font-size:12px">买家付款、你发卡后，订单页会出现「添加快捷指令」按钮，买家点它就能装指令</span><br><br>订单推送 SendKey（Server酱） <input id="buyPushKey" type="password" placeholder="填 Server酱 SendKey，新订单/待发卡推送到你微信" style="width:320px"> <button onclick="pushTest()">发送测试推送</button> <span id="pushTip" style="color:#888;font-size:12px"></span><br><span style="color:#888;font-size:12px">先填好 SendKey 点「保存购买设置」，再点「发送测试推送」确认微信能收到；不填就不推送（本页响铃提醒照常）。</span><br><br><button onclick="saveBuyCfg()">保存购买设置</button> <span id="buyCfgTip" style="color:#888;font-size:12px"></span><br><br><input id="ordSearch" placeholder="🔍 搜订单号 / 买家备注 / 状态" style="width:280px" oninput="filterOrders()"><div id="ordersBox" style="margin-top:12px"></div></div>
+<div class="card"><b>买家问题反馈</b> <button onclick="fbClear()" style="float:right">清空</button><div id="fbs" style="margin-top:10px"></div></div>
+<div class="card"><b>🧯 解析失败记录</b> <span style="color:#888;font-size:12px">买家解析失败会自动记在这里（只记真正解析坏了的；档位拦截、小红书、卡的问题不记）</span> <button onclick="pfClear()" style="float:right">清空失败记录</button><div id="pfs" style="margin-top:10px"></div></div></div>
 <script>
 async function api(u,o={}){const r=await fetch(u,{headers:{'Content-Type':'application/json'},...o});return r.json()}
 async function login(){const d=await api('/api/admin/login',{method:'POST',body:JSON.stringify({password:pw.value})});if(d.ok){loginBox.style.display='none';main.style.display='block';refresh();loadPlats();loadCfg();loadOrders(true);startOrdPoll()}else alert(d.error||'口令错误')}
 async function loadCfg(){const d=await api('/api/admin/app-config');if(d.ok&&d.config){cfgVer.value=d.config.latestVer||0;cfgUrl.value=d.config.updateUrl||'';cfgNote.value=d.config.updateNote||''}}
 async function saveCfg(){const d=await api('/api/admin/app-config',{method:'POST',body:JSON.stringify({latestVer:+cfgVer.value||0,updateUrl:cfgUrl.value.trim(),updateNote:cfgNote.value})});cfgTip.textContent=d.ok?'已保存 ✅ 买家下次运行旧版就会看到更新提示':'保存失败';if(d.ok)setTimeout(()=>cfgTip.textContent='',4000)}
-async function refresh(){const d=await api('/api/admin/cards');list.innerHTML='<table><tr><th>卡密</th><th>备注</th><th>状态</th><th>激活</th><th>到期</th><th>剩余</th><th>次数</th><th>操作</th></tr>'+d.cards.map(c=>'<tr><td>'+c.key+'</td><td>'+(c.note||'')+'</td><td>'+(c.status==='revoked'?'已作废':!c.activatedAt?'未激活':(c.daysLeft===0?'已过期':'使用中'))+'</td><td>'+(c.activatedAt||'-')+'</td><td>'+(c.expiresAt||'-')+'</td><td>'+(c.daysLeft==null?'-':c.daysLeft+'天')+'</td><td>'+c.useCount+'</td><td><button onclick="rev(\\''+c.key+'\\')">'+(c.status==='revoked'?'恢复':'作废')+'</button>'+(c.activatedAt&&c.deviceId?' <button onclick="unb(\\''+c.key+'\\')">解绑</button>':'')+'</td></tr>').join('')+'</table>'}
-async function gen(){const d=await api('/api/admin/generate',{method:'POST',body:JSON.stringify({count:+n.value,note:note.value})});newKeys.textContent=d.keys.join('\\n');refresh()}
+async function refresh(){const d=await api('/api/admin/cards');list.innerHTML='<table><tr><th>卡密</th><th>档位</th><th>备注</th><th>状态</th><th>激活</th><th>到期</th><th>剩余</th><th>次数</th><th>操作</th></tr>'+d.cards.map(c=>'<tr><td>'+c.key+'</td><td>'+({cn:'国内版',global:'海外版'}[c.tier]||'通用版')+'</td><td>'+(c.note||'')+'</td><td>'+(c.status==='revoked'?'已作废':!c.activatedAt?'未激活':(c.daysLeft===0?'已过期':'使用中'))+'</td><td>'+(c.activatedAt||'-')+'</td><td>'+(c.expiresAt||'-')+'</td><td>'+(c.daysLeft==null?'-':c.daysLeft+'天')+'</td><td>'+c.useCount+'</td><td><button onclick="rev(\\''+c.key+'\\')">'+(c.status==='revoked'?'恢复':'作废')+'</button>'+(c.activatedAt&&c.deviceId?' <button onclick="unb(\\''+c.key+'\\')">解绑</button>':'')+'</td></tr>').join('')+'</table>'}
+async function gen(){const d=await api('/api/admin/generate',{method:'POST',body:JSON.stringify({count:+n.value,note:note.value,tier:genTier.value})});newKeys.textContent=d.keys.join('\\n');refresh()}
 async function rev(k){await api('/api/admin/revoke',{method:'POST',body:JSON.stringify({key:k})});refresh()}
 async function unb(k){if(!confirm('解绑这张卡的设备？解绑后买家可在任意设备上重新激活，到期日不变。'))return;await api('/api/admin/unbind',{method:'POST',body:JSON.stringify({key:k})});refresh()}
 async function exp(){const d=await api('/api/admin/export');const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(d,null,2)],{type:'application/json'}));a.download='media-saver-backup.json';a.click()}
 function impF(i){const f=i.files[0];f.text().then(async t=>{await api('/api/admin/import',{method:'POST',body:t});alert('导入完成，请用原口令重新登录');location.reload()})}
-async function loadPlats(){const d=await api('/api/admin/platforms');plats.innerHTML='<table><tr><th>平台</th><th>通道</th><th>状态</th><th>上次测试</th><th>测试（粘贴链接）</th><th>问题备注</th></tr>'+d.platforms.map(p=>{const s=p.status;const st=p.off?'🚫 不提供':(!s||!s.at?'⚪ 未测试':(s.ok?'✅ 正常':'❌ 异常'));const tc=p.off?'<span style="color:#888">已关闭，不用测</span>':'<input id="tu-'+p.id+'" placeholder="粘贴该平台分享链接" style="width:160px"> <button id="tb-'+p.id+'" onclick="testP(\\''+p.id+'\\')">测试</button>';const det=s&&s.detail?'<br><span style="color:#888">'+s.detail+'</span>':'';const note=s&&s.note?s.note.replace(/"/g,'&quot;'):'';return '<tr><td>'+p.name+'</td><td>'+p.channel+'</td><td>'+st+det+'</td><td>'+(s&&s.at?s.at.replace('T',' ').slice(0,16):'-')+'</td><td>'+tc+'</td><td><input id="pn-'+p.id+'" value="'+note+'" placeholder="记录问题" style="width:140px"> <button onclick="saveNote(\\''+p.id+'\\')">存</button></td></tr>'}).join('')+'</table>';fbs.innerHTML=d.feedback.length?d.feedback.map(f=>'<div style="border-bottom:1px solid #eee;padding:6px 0;font-size:13px;color:#333">'+(f.at||'').replace('T',' ').slice(0,16)+' ｜ 卡 '+(f.card||'')+'<br><span style="color:#06c">'+(f.url||'')+'</span>'+(f.note?'<br>买家备注：'+f.note:'')+'</div>').join(''):'<span style="color:#888;font-size:13px">暂无反馈。快捷指令后续加「反馈问题」入口后，买家报的坏链接会出现在这里；你也可以自己在上面逐个平台测试。</span>'}
+async function loadPlats(){const d=await api('/api/admin/platforms');plats.innerHTML='<table><tr><th>平台</th><th>通道</th><th>状态</th><th>上次测试</th><th>测试（粘贴链接）</th><th>问题备注</th></tr>'+d.platforms.map(p=>{const s=p.status;const st=p.off?'🚫 不提供':(!s||!s.at?'⚪ 未测试':(s.ok?'✅ 正常':'❌ 异常'));const tc=p.off?'<span style="color:#888">已关闭，不用测</span>':'<input id="tu-'+p.id+'" placeholder="粘贴该平台分享链接" style="width:160px"> <button id="tb-'+p.id+'" onclick="testP(\\''+p.id+'\\')">测试</button>';const det=s&&s.detail?'<br><span style="color:#888">'+s.detail+'</span>':'';const note=s&&s.note?s.note.replace(/"/g,'&quot;'):'';return '<tr><td>'+p.name+'</td><td>'+p.channel+'</td><td>'+st+det+'</td><td>'+(s&&s.at?s.at.replace('T',' ').slice(0,16):'-')+'</td><td>'+tc+'</td><td><input id="pn-'+p.id+'" value="'+note+'" placeholder="记录问题" style="width:140px"> <button onclick="saveNote(\\''+p.id+'\\')">存</button></td></tr>'}).join('')+'</table>';fbs.innerHTML=d.feedback.length?d.feedback.map(f=>'<div style="border-bottom:1px solid #eee;padding:6px 0;font-size:13px;color:#333">'+(f.at||'').replace('T',' ').slice(0,16)+' ｜ 卡 '+(f.card||'')+'<br><span style="color:#06c">'+(f.url||'')+'</span>'+(f.note?'<br>买家备注：'+f.note:'')+'</div>').join(''):'<span style="color:#888;font-size:13px">暂无反馈。快捷指令后续加「反馈问题」入口后，买家报的坏链接会出现在这里；你也可以自己在上面逐个平台测试。</span>';pfData=d.parseFailures||[];var pmap={};d.platforms.forEach(function(p){pmap[p.id]=p.name});pfs.innerHTML=pfData.length?pfData.map(function(f,i){var t='';try{t=new Date(f.at).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false})}catch(e){t=f.at||''}return '<div style="border-bottom:1px solid #eee;padding:6px 0;font-size:13px;color:#333">'+t+' ｜ '+(pmap[f.platform]||f.platform||'')+' ｜ 卡尾 '+(f.card||'')+'<br><span style="color:#c00">'+escH(f.error||'')+'</span><br><span style="color:#06c">'+escH(f.url||'')+'</span> <button onclick="cpPf('+i+')">复制链接</button></div>'}).join(''):'<span style="color:#888;font-size:13px">暂无解析失败记录。买家解析失败（通道报错、链接失效等）会自动记到这里，方便你发现哪个平台坏了。</span>'}
 async function testP(id){const inp=document.getElementById('tu-'+id);const url=(inp.value||'').trim();if(!url)return alert('先粘贴一条该平台的分享链接');const btn=document.getElementById('tb-'+id);btn.textContent='测试中…';btn.disabled=true;const d=await api('/api/admin/test-parse',{method:'POST',body:JSON.stringify({url})});btn.disabled=false;if(!d.ok)alert(d.error||'测试失败');loadPlats()}
 async function saveNote(id){const v=document.getElementById('pn-'+id).value;await api('/api/admin/platform-note',{method:'POST',body:JSON.stringify({platform:id,note:v})});loadPlats()}
 async function fbClear(){if(!confirm('清空全部买家反馈？'))return;await api('/api/admin/feedback-clear',{method:'POST',body:'{}'});loadPlats()}
+var pfData=[];
+function cpPf(i){var u=(pfData[i]||{}).url||'';if(!u)return;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(u)}else{var ta=document.createElement('textarea');ta.value=u;ta.style.position='fixed';ta.style.opacity='0';document.body.appendChild(ta);ta.select();try{document.execCommand('copy')}catch(e){}document.body.removeChild(ta)}}
+async function pfClear(){if(!confirm('清空全部解析失败记录？'))return;await api('/api/admin/clear-parse-failures',{method:'POST',body:'{}'});loadPlats()}
 var buyQrData='',buyAliQrData='',ordPrev=null,ordTimer=null,titleFlash=null,actx=null;
 function escH(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}
 document.addEventListener('click',function(){try{if(!actx)actx=new (window.AudioContext||window.webkitAudioContext)();if(actx.state==='suspended')actx.resume()}catch(e){} stopFlash()});
@@ -592,14 +1395,14 @@ function qrPick(inp){var f=inp.files[0];if(!f)return;var rd=new FileReader();rd.
 function qrClear(){buyQrData='';buyQrPrev.src='';buyQrPrev.style.display='none';buyQrFile.value=''}
 function aliQrPick(inp){var f=inp.files[0];if(!f)return;var rd=new FileReader();rd.onload=function(){var img=new Image();img.onload=function(){var sc=Math.min(1,600/Math.max(img.width,img.height));var cv=document.createElement('canvas');cv.width=Math.round(img.width*sc);cv.height=Math.round(img.height*sc);cv.getContext('2d').drawImage(img,0,0,cv.width,cv.height);buyAliQrData=cv.toDataURL('image/jpeg',0.85);buyAliQrPrev.src=buyAliQrData;buyAliQrPrev.style.display='block'};img.src=rd.result};rd.readAsDataURL(f)}
 function aliQrClear(){buyAliQrData='';buyAliQrPrev.src='';buyAliQrPrev.style.display='none';buyAliQrFile.value=''}
-async function saveBuyCfg(){const d=await api('/api/admin/buy-config',{method:'POST',body:JSON.stringify({price:+buyPrice.value||0,qrImg:buyQrData,aliQrImg:buyAliQrData,paypal:buyPaypal.value.trim(),shortcutUrl:buyShortcut.value.trim(),pushKey:buyPushKey.value.trim(),enabled:buyEnabled.checked})});buyCfgTip.textContent=d.ok?'已保存 ✅':'保存失败：'+(d.error||'');if(d.ok)setTimeout(()=>buyCfgTip.textContent='',4000)}
+async function saveBuyCfg(){const d=await api('/api/admin/buy-config',{method:'POST',body:JSON.stringify({priceCn:+buyPriceCn.value,priceGlobal:+buyPriceGlobal.value,priceAll:+buyPriceAll.value,qrImg:buyQrData,aliQrImg:buyAliQrData,paypal:buyPaypal.value.trim(),shortcutUrl:buyShortcut.value.trim(),pushKey:buyPushKey.value.trim(),enabled:buyEnabled.checked})});buyCfgTip.textContent=d.ok?'已保存 ✅':'保存失败：'+(d.error||'');if(d.ok)setTimeout(()=>buyCfgTip.textContent='',4000)}
 async function pushTest(){pushTip.textContent='发送中…';const d=await api('/api/admin/push-test',{method:'POST',body:'{}'});pushTip.textContent=d.ok?'测试推送已发送，去微信看看 ✅':'发送失败：'+(d.error||'');if(d.ok)setTimeout(()=>pushTip.textContent='',6000)}
-async function loadOrders(first){const d=await api('/api/admin/orders');if(!d.ok)return;if(first){buyPrice.value=d.buyConfig.price;buyEnabled.checked=!!d.buyConfig.enabled;buyQrData=d.buyConfig.qrImg||'';if(buyQrData){buyQrPrev.src=buyQrData;buyQrPrev.style.display='block'}buyAliQrData=d.buyConfig.aliQrImg||'';if(buyAliQrData){buyAliQrPrev.src=buyAliQrData;buyAliQrPrev.style.display='block'}buyPaypal.value=d.buyConfig.paypal||'';buyShortcut.value=d.buyConfig.shortcutUrl||'';buyPushKey.value=d.buyConfig.pushKey||''}
+async function loadOrders(first){const d=await api('/api/admin/orders');if(!d.ok)return;if(first){buyPriceCn.value=d.buyConfig.priceCn;buyPriceGlobal.value=d.buyConfig.priceGlobal;buyPriceAll.value=d.buyConfig.priceAll;buyEnabled.checked=!!d.buyConfig.enabled;buyQrData=d.buyConfig.qrImg||'';if(buyQrData){buyQrPrev.src=buyQrData;buyQrPrev.style.display='block'}buyAliQrData=d.buyConfig.aliQrImg||'';if(buyAliQrData){buyAliQrPrev.src=buyAliQrData;buyAliQrPrev.style.display='block'}buyPaypal.value=d.buyConfig.paypal||'';buyShortcut.value=d.buyConfig.shortcutUrl||'';buyPushKey.value=d.buyConfig.pushKey||''}
 const stMap={pending:'🟡 待付款',paid:'🔵 待发卡',issued:'🟢 已发卡',cancelled:'⚫ 已作废'};
 const cur={};d.orders.forEach(o=>{cur[o.orderNo]=o.status});
 if(ordPrev){let hasNew=false;d.orders.forEach(o=>{if(!(o.orderNo in ordPrev))hasNew=true;else if(ordPrev[o.orderNo]!=='paid'&&o.status==='paid')hasNew=true});if(hasNew){beep();startFlash()}}
 ordPrev=cur;
-ordersBox.innerHTML=d.orders.length?'<table><tr><th>订单号</th><th>金额</th><th>买家备注</th><th>状态</th><th>下单时间</th><th>卡密</th><th>操作</th></tr>'+d.orders.map(o=>'<tr><td>'+o.orderNo+'</td><td>¥'+o.amount+'</td><td>'+escH(o.contact||'')+'</td><td>'+(stMap[o.status]||o.status)+(o.payMethod?'<br><span style="color:#06c;font-size:12px">'+({wechat:'微信',alipay:'支付宝',paypal:'PayPal'}[o.payMethod]||o.payMethod)+'</span>':'')+'</td><td>'+(o.createdAt||'').replace('T',' ').slice(0,16)+'</td><td>'+(o.card||'-')+'</td><td>'+((o.status==='pending'||o.status==='paid')?'<button onclick="issueOrd(\\''+o.orderNo+'\\')">发卡</button> ':'')+(o.status!=='issued'&&o.status!=='cancelled'?'<button onclick="cancelOrd(\\''+o.orderNo+'\\')">作废</button>':'')+'</td></tr>').join('')+'</table>':'<span style="color:#888;font-size:13px">暂无订单。买家购买页地址是 /buy ，之后会放进快捷指令的购买入口。</span>';filterOrders()}
+ordersBox.innerHTML=d.orders.length?'<table><tr><th>订单号</th><th>金额</th><th>买家备注</th><th>状态</th><th>下单时间</th><th>卡密</th><th>操作</th></tr>'+d.orders.map(o=>'<tr><td>'+o.orderNo+'</td><td>¥'+o.amount+'<br><span style="color:#888;font-size:12px">'+({cn:'国内版',global:'海外版'}[o.tier]||'通用版')+'</span></td><td>'+escH(o.contact||'')+'</td><td>'+(stMap[o.status]||o.status)+(o.payMethod?'<br><span style="color:#06c;font-size:12px">'+({wechat:'微信',alipay:'支付宝',paypal:'PayPal'}[o.payMethod]||o.payMethod)+'</span>':'')+'</td><td>'+(o.createdAt||'').replace('T',' ').slice(0,16)+'</td><td>'+(o.card||'-')+'</td><td>'+((o.status==='pending'||o.status==='paid')?'<button onclick="issueOrd(\\''+o.orderNo+'\\')">发卡</button> ':'')+(o.status!=='issued'&&o.status!=='cancelled'?'<button onclick="cancelOrd(\\''+o.orderNo+'\\')">作废</button>':'')+'</td></tr>').join('')+'</table>':'<span style="color:#888;font-size:13px">暂无订单。买家购买页地址是 /buy ，之后会放进快捷指令的购买入口。</span>';filterOrders()}
 function filterOrders(){var inp=document.getElementById('ordSearch');if(!inp)return;var q=(inp.value||'').trim().toLowerCase();var rows=ordersBox.querySelectorAll('table tr');rows.forEach(function(r,i){if(i===0){r.style.display='';return}r.style.display=(!q||r.textContent.toLowerCase().indexOf(q)>=0)?'':'none'})}
 async function issueOrd(no){if(!confirm('确定发卡？将自动生成一张新卡'))return;const d=await api('/api/admin/orders/issue',{method:'POST',body:JSON.stringify({orderNo:no})});if(!d.ok)alert(d.error||'发卡失败');loadOrders(false);refresh()}
 async function cancelOrd(no){if(!confirm('确定作废这个订单？'))return;const d=await api('/api/admin/orders/cancel',{method:'POST',body:JSON.stringify({orderNo:no})});if(!d.ok)alert(d.error||'作废失败');loadOrders(false)}
@@ -607,7 +1410,7 @@ async function cancelOrd(no){if(!confirm('确定作废这个订单？'))return;c
 
 // ===== 购买页（v8.7 上线，v8.8 起三种付款）：买家在 /buy 下单 → 订单页选微信/支付宝扫码或 PayPal 付款 → 点「我已付款」（带 payMethod）
 // → 卖家后台一键「发卡」（服务器自动生成新卡）→ 买家订单页轮询自动显示卡密。卖家全程不复制不手打卡密。
-const BUY_STYLE = '*{box-sizing:border-box}body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;margin:0;background:#f7f2fc;color:#2c2545;min-height:100vh}.blob{position:fixed;border-radius:50%;filter:blur(55px);opacity:.5;z-index:0;pointer-events:none}.b1{width:260px;height:260px;background:#ffc2dd;top:-90px;left:-80px}.b2{width:230px;height:230px;background:#d3c2ff;top:16%;right:-90px}.b3{width:210px;height:210px;background:#ffe6a3;bottom:-70px;left:-60px}.b4{width:170px;height:170px;background:#bfe0ff;bottom:22%;right:-70px}.wrap{max-width:560px;margin:0 auto;padding:26px 16px 44px;position:relative;z-index:1}.card{background:#fff;border-radius:24px;padding:26px 22px;box-shadow:0 12px 32px rgba(122,84,210,.13);margin-bottom:18px}h1{font-size:23px;margin:0 0 6px;line-height:1.35}.grad{background:linear-gradient(92deg,#ff4f9a,#ff8a4c 48%,#9b5cff);-webkit-background-clip:text;background-clip:text;color:transparent}.tagline{color:#7a7396;font-size:14px;line-height:1.7}.price{font-size:34px;font-weight:800;margin:8px 0 2px}.price small{font-size:14px;color:#9890b5;font-weight:400}.chips{margin:14px 0 0}.chip{display:inline-block;border-radius:999px;padding:6px 13px;font-size:13px;margin:0 7px 9px 0;background:#f1ebff;color:#6748c9;font-weight:600}.sect{font-size:16px;font-weight:800;margin:0 0 12px}.pchips{margin:2px 0 0}.pchip{display:inline-block;border-radius:999px;padding:6px 13px;font-size:13px;margin:0 7px 9px 0;font-weight:600;color:#4a4266}.pchip:nth-child(4n+1){background:#ffe3f0}.pchip:nth-child(4n+2){background:#e7deff}.pchip:nth-child(4n+3){background:#dff0ff}.pchip:nth-child(4n+4){background:#fff3cf}.step{display:flex;gap:12px;margin-bottom:14px}.step:last-child{margin-bottom:0}.sno{flex:0 0 26px;width:26px;height:26px;border-radius:50%;background:linear-gradient(135deg,#ff4f9a,#9b5cff);color:#fff;font-size:14px;font-weight:700;text-align:center;line-height:26px}.stx{font-size:14px;line-height:1.65;color:#4c4666;padding-top:2px}.stx b{color:#2c2545}.btn{display:block;width:100%;text-align:center;background:linear-gradient(92deg,#ff4f9a,#ff8a4c 55%,#9b5cff);color:#fff;border:0;font-size:17px;font-weight:700;padding:15px;border-radius:999px;margin:18px 0 10px;cursor:pointer;box-shadow:0 8px 20px rgba(255,79,154,.28);text-decoration:none}.btn:disabled{background:#cfc9de;box-shadow:none}.tip{color:#8b84a6;font-size:13px;line-height:1.75}.tip a{color:#8a4fff;font-weight:600}.oversea{background:#fff7e0;border:1px solid #ffe1a1;border-radius:16px;padding:12px 15px;font-size:13px;line-height:1.75;color:#7a5b12;margin:14px 0}.oversea a{color:#b97e0a;font-weight:700}input{width:100%;font-size:16px;padding:13px 15px;border:1.5px solid #e4ddf5;border-radius:14px;background:#fbf9ff;outline:none}input:focus{border-color:#b18cff;background:#fff}.qr{display:block;width:240px;height:240px;object-fit:contain;margin:14px auto;border:1px solid #f0eafd;border-radius:16px;background:#fff}.ono{font-size:13px;color:#9890b5}.amt{font-size:18px;font-weight:800;margin-top:4px}.keybox{font-size:21px;font-weight:800;letter-spacing:1px;background:linear-gradient(180deg,#fdf3ff,#f1ebff);border:2px dashed #c99bf5;border-radius:16px;padding:18px;text-align:center;word-break:break-all;margin:14px 0;color:#5b2ea6}.st{font-size:16px;font-weight:800;margin:12px 0 8px}.pmrow{display:flex;gap:8px;margin:14px 0}.pm{flex:1;padding:12px 0;font-size:15px;border-radius:999px;border:1.5px solid #e4ddf5;background:#fff;color:#4c4666;cursor:pointer;font-weight:600}.pm.on{border-color:transparent;background:linear-gradient(92deg,#ff4f9a,#9b5cff);color:#fff;font-weight:700;box-shadow:0 6px 16px rgba(155,92,255,.3)}.fq{font-size:14px;font-weight:700;color:#2c2545;margin:16px 0 4px}.fq:first-of-type{margin-top:0}.fa{font-size:13.5px;line-height:1.75;color:#655e80}.foot{text-align:center;color:#9890b5;font-size:13px;line-height:2.1}.foot a{color:#8a4fff;font-weight:600;text-decoration:none}.prog{display:flex;align-items:flex-start;margin:18px 0 4px}.pdot{flex:0 0 auto;text-align:center;width:64px}.pdot .c{display:block;width:28px;height:28px;margin:0 auto;border-radius:50%;background:#e9e3f7;color:#9890b5;font-size:14px;font-weight:700;line-height:28px}.pdot .t{display:block;font-size:12px;color:#9890b5;margin-top:5px}.pdot.done .c{background:linear-gradient(135deg,#ff4f9a,#9b5cff);color:#fff}.pdot.done .t{color:#6748c9;font-weight:700}.pdot.now .c{background:#fff;border:2px solid #ff4f9a;color:#ff4f9a;line-height:24px}.pdot.now .t{color:#ff4f9a;font-weight:700}.pline{flex:1;height:2px;background:#e9e3f7;margin-top:13px}.pline.done{background:linear-gradient(90deg,#ff4f9a,#9b5cff)}.hint{background:#fdf0f7;border:1px solid #ffd3e6;border-radius:14px;padding:11px 14px;font-size:13px;line-height:1.7;color:#9c2b63;margin:12px 0}.wa{display:inline-block;background:linear-gradient(92deg,#25d366,#1eb85c);color:#fff;font-weight:700;font-size:14px;padding:9px 20px;border-radius:999px;text-decoration:none;box-shadow:0 6px 16px rgba(37,211,102,.3)}.foot a.wa{color:#fff}.wxmask{position:fixed;inset:0;background:rgba(38,28,66,.55);z-index:60;display:none;align-items:center;justify-content:center;padding:22px}.wxmask.open{display:flex}.wxbox{background:#fff;border-radius:22px;padding:26px 22px 20px;max-width:360px;width:100%;text-align:center;box-shadow:0 18px 44px rgba(60,30,120,.32)}.wxtitle{font-size:18px;font-weight:800}.wxid{font-size:21px;font-weight:800;letter-spacing:.5px;border:2px dashed #c99bf5;background:linear-gradient(180deg,#fdf3ff,#f1ebff);border-radius:14px;padding:13px 10px;margin:14px 0 12px;word-break:break-all;color:#5b2ea6;cursor:pointer}.wxsteps{text-align:left;font-size:14px;line-height:1.95;color:#4c4666;background:#fbf9ff;border-radius:12px;padding:10px 14px}';
+const BUY_STYLE = '*{box-sizing:border-box}body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;margin:0;background:#f7f2fc;color:#2c2545;min-height:100vh}.blob{position:fixed;border-radius:50%;filter:blur(55px);opacity:.5;z-index:0;pointer-events:none}.b1{width:260px;height:260px;background:#ffc2dd;top:-90px;left:-80px}.b2{width:230px;height:230px;background:#d3c2ff;top:16%;right:-90px}.b3{width:210px;height:210px;background:#ffe6a3;bottom:-70px;left:-60px}.b4{width:170px;height:170px;background:#bfe0ff;bottom:22%;right:-70px}.wrap{max-width:560px;margin:0 auto;padding:26px 16px 44px;position:relative;z-index:1}.card{background:#fff;border-radius:24px;padding:26px 22px;box-shadow:0 12px 32px rgba(122,84,210,.13);margin-bottom:18px}h1{font-size:23px;margin:0 0 6px;line-height:1.35}.grad{background:linear-gradient(92deg,#ff4f9a,#ff8a4c 48%,#9b5cff);-webkit-background-clip:text;background-clip:text;color:transparent}.tagline{color:#7a7396;font-size:14px;line-height:1.7}.price{font-size:34px;font-weight:800;margin:8px 0 2px}.price small{font-size:14px;color:#9890b5;font-weight:400}.chips{margin:14px 0 0}.chip{display:inline-block;border-radius:999px;padding:6px 13px;font-size:13px;margin:0 7px 9px 0;background:#f1ebff;color:#6748c9;font-weight:600}.sect{font-size:16px;font-weight:800;margin:0 0 12px}.pchips{margin:2px 0 0}.pchip{display:inline-block;border-radius:999px;padding:6px 13px;font-size:13px;margin:0 7px 9px 0;font-weight:600;color:#4a4266}.pchip:nth-child(4n+1){background:#ffe3f0}.pchip:nth-child(4n+2){background:#e7deff}.pchip:nth-child(4n+3){background:#dff0ff}.pchip:nth-child(4n+4){background:#fff3cf}.step{display:flex;gap:12px;margin-bottom:14px}.step:last-child{margin-bottom:0}.sno{flex:0 0 26px;width:26px;height:26px;border-radius:50%;background:linear-gradient(135deg,#ff4f9a,#9b5cff);color:#fff;font-size:14px;font-weight:700;text-align:center;line-height:26px}.stx{font-size:14px;line-height:1.65;color:#4c4666;padding-top:2px}.stx b{color:#2c2545}.btn{display:block;width:100%;text-align:center;background:linear-gradient(92deg,#ff4f9a,#ff8a4c 55%,#9b5cff);color:#fff;border:0;font-size:17px;font-weight:700;padding:15px;border-radius:999px;margin:18px 0 10px;cursor:pointer;box-shadow:0 8px 20px rgba(255,79,154,.28);text-decoration:none}.btn:disabled{background:#cfc9de;box-shadow:none}.tip{color:#8b84a6;font-size:13px;line-height:1.75}.tip a{color:#8a4fff;font-weight:600}.oversea{background:#fff7e0;border:1px solid #ffe1a1;border-radius:16px;padding:12px 15px;font-size:13px;line-height:1.75;color:#7a5b12;margin:14px 0}.oversea a{color:#b97e0a;font-weight:700}input{width:100%;font-size:16px;padding:13px 15px;border:1.5px solid #e4ddf5;border-radius:14px;background:#fbf9ff;outline:none}input:focus{border-color:#b18cff;background:#fff}.qr{display:block;width:240px;height:240px;object-fit:contain;margin:14px auto;border:1px solid #f0eafd;border-radius:16px;background:#fff}.ono{font-size:13px;color:#9890b5}.amt{font-size:18px;font-weight:800;margin-top:4px}.keybox{font-size:21px;font-weight:800;letter-spacing:1px;background:linear-gradient(180deg,#fdf3ff,#f1ebff);border:2px dashed #c99bf5;border-radius:16px;padding:18px;text-align:center;word-break:break-all;margin:14px 0;color:#5b2ea6}.st{font-size:16px;font-weight:800;margin:12px 0 8px}.pmrow{display:flex;gap:8px;margin:14px 0}.pm{flex:1;padding:12px 0;font-size:15px;border-radius:999px;border:1.5px solid #e4ddf5;background:#fff;color:#4c4666;cursor:pointer;font-weight:600}.pm.on{border-color:transparent;background:linear-gradient(92deg,#ff4f9a,#9b5cff);color:#fff;font-weight:700;box-shadow:0 6px 16px rgba(155,92,255,.3)}.fq{font-size:14px;font-weight:700;color:#2c2545;margin:16px 0 4px}.fq:first-of-type{margin-top:0}.fa{font-size:13.5px;line-height:1.75;color:#655e80}.foot{text-align:center;color:#9890b5;font-size:13px;line-height:2.1}.foot a{color:#8a4fff;font-weight:600;text-decoration:none}.prog{display:flex;align-items:flex-start;margin:18px 0 4px}.pdot{flex:0 0 auto;text-align:center;width:64px}.pdot .c{display:block;width:28px;height:28px;margin:0 auto;border-radius:50%;background:#e9e3f7;color:#9890b5;font-size:14px;font-weight:700;line-height:28px}.pdot .t{display:block;font-size:12px;color:#9890b5;margin-top:5px}.pdot.done .c{background:linear-gradient(135deg,#ff4f9a,#9b5cff);color:#fff}.pdot.done .t{color:#6748c9;font-weight:700}.pdot.now .c{background:#fff;border:2px solid #ff4f9a;color:#ff4f9a;line-height:24px}.pdot.now .t{color:#ff4f9a;font-weight:700}.pline{flex:1;height:2px;background:#e9e3f7;margin-top:13px}.pline.done{background:linear-gradient(90deg,#ff4f9a,#9b5cff)}.hint{background:#fdf0f7;border:1px solid #ffd3e6;border-radius:14px;padding:11px 14px;font-size:13px;line-height:1.7;color:#9c2b63;margin:12px 0}.wa{display:inline-block;background:linear-gradient(92deg,#25d366,#1eb85c);color:#fff;font-weight:700;font-size:14px;padding:9px 20px;border-radius:999px;text-decoration:none;box-shadow:0 6px 16px rgba(37,211,102,.3)}.foot a.wa{color:#fff}.wxmask{position:fixed;inset:0;background:rgba(38,28,66,.55);z-index:60;display:none;align-items:center;justify-content:center;padding:22px}.wxmask.open{display:flex}.wxbox{background:#fff;border-radius:22px;padding:26px 22px 20px;max-width:360px;width:100%;text-align:center;box-shadow:0 18px 44px rgba(60,30,120,.32)}.wxtitle{font-size:18px;font-weight:800}.wxid{font-size:21px;font-weight:800;letter-spacing:.5px;border:2px dashed #c99bf5;background:linear-gradient(180deg,#fdf3ff,#f1ebff);border-radius:14px;padding:13px 10px;margin:14px 0 12px;word-break:break-all;color:#5b2ea6;cursor:pointer}.wxsteps{text-align:left;font-size:14px;line-height:1.95;color:#4c4666;background:#fbf9ff;border-radius:12px;padding:10px 14px}.tiers{display:flex;flex-direction:column;gap:10px;margin:16px 0 4px}.tier{border:2px solid #e4ddf5;border-radius:16px;padding:13px 15px;cursor:pointer;display:flex;justify-content:space-between;align-items:center;background:#fbf9ff}.tier.on{border-color:#ff4f9a;background:#fff5fa;box-shadow:0 6px 16px rgba(255,79,154,.15)}.tier .tn{font-weight:800;font-size:16px;color:#2c2545}.tier .td{font-size:12.5px;color:#8b84a6;margin-top:2px}.tier .tp{font-size:19px;font-weight:800;color:#5b2ea6;white-space:nowrap;margin-left:10px}.tier .rec{display:inline-block;background:linear-gradient(92deg,#ff4f9a,#9b5cff);color:#fff;font-size:11px;font-weight:700;border-radius:999px;padding:2px 8px;vertical-align:2px}';
 // ===== 联系卖家：点按复制微信号 + 弹窗（购买页/订单页共用；弹窗与函数都放在订单页每 5 秒重渲染的 #box 之外，不会被冲掉）=====
 const WX_MODAL = '<div class="wxmask" id="wxMask" onclick="if(event.target===this)wxClose()"><div class="wxbox"><div class="wxtitle">✅ 微信号已复制</div><div class="wxid" onclick="wxSel(this)">Yelan516_</div><div class="wxsteps">打开微信 → 点右上角 <b>＋</b> → 添加朋友 → 粘贴搜索添加</div><button class="btn" style="margin:16px 0 6px" onclick="wxClose()">关闭</button><div class="tip">加不上？试试<a href="https://vlink.cc/yelan" target="_blank" rel="noopener">备用联系页</a></div></div></div>';
 const WX_JS = 'function wxCopy(){var t="Yelan516_";function open(){document.getElementById("wxMask").classList.add("open")}function fb(){var ta=document.createElement("textarea");ta.value=t;ta.style.position="fixed";ta.style.opacity="0";document.body.appendChild(ta);ta.select();try{document.execCommand("copy")}catch(e){}document.body.removeChild(ta);open()}if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t).then(open).catch(fb)}else fb()}'
@@ -616,6 +1419,8 @@ const WX_JS = 'function wxCopy(){var t="Yelan516_";function open(){document.getE
 function buyPageHtml() {
   normalizeData();
   const cfg = data.buyConfig;
+  const tierCard = (t, name, desc, price) => '<div class="tier' + (t === 'all' ? ' on' : '') + '" data-t="' + t + '" onclick="selTier(this)"><div><div class="tn">' + name + (t === 'all' ? ' <span class="rec">主推</span>' : '') + '</div><div class="td">' + desc + '</div></div><div class="tp">¥' + price + '</div></div>';
+  const tiersHtml = '<div class="tiers">' + tierCard('cn', '🇨🇳 国内版', '抖音 / 快手 / B站 / 微博 / 西瓜视频 / 今日头条 / 皮皮虾 / 知乎 / 公众号图文', cfg.priceCn) + tierCard('global', '🌍 海外版', 'YouTube / Instagram / TikTok / Facebook / X / Threads / Pinterest / Vimeo / Twitch / Snapchat / Likee / Reddit / Lemon8', cfg.priceGlobal) + tierCard('all', '👑 通用版', '全部平台，国内海外都能保存', cfg.priceAll) + '</div>';
   const offNote = !cfg.enabled
     ? '<div class="tip" style="color:#c60">卖家正在设置收款方式：可以先下单，订单页会引导你联系卖家付款。</div>'
     : (!cfg.qrImg && !cfg.aliQrImg && !cfg.paypal ? '<div class="tip" style="color:#c60">收款方式待卖家设置：下单后请按订单页提示联系卖家付款。</div>' : '');
@@ -624,18 +1429,19 @@ function buyPageHtml() {
     + '<div class="card">'
     + '<h1 class="grad">📲 LU 保存助手 · 年卡版</h1>'
     + '<div class="tagline">一键保存海内外自媒体图片、视频到手机相册，保存自己或已获授权的内容，画质为平台公开的最高清版本。</div>'
-    + '<div class="price">¥' + cfg.price + ' <small>/ 年卡</small></div>'
     + '<div class="chips"><span class="chip">📅 激活起 365 天</span><span class="chip">💤 未激活不过期</span><span class="chip">📱 一卡一设备</span><span class="chip">🔄 更新不用重新激活</span></div>'
     + '</div>'
     + '<div class="card"><div class="sect">✨ 能保存哪些平台</div>'
-    + '<div class="pchips"><span class="pchip">YouTube</span><span class="pchip">Instagram</span><span class="pchip">TikTok</span><span class="pchip">Facebook</span><span class="pchip">X</span><span class="pchip">Threads</span><span class="pchip">抖音</span><span class="pchip">快手</span><span class="pchip">哔哩哔哩</span><span class="pchip">微博</span></div>'
+    + '<div class="pchips"><span class="pchip">YouTube</span><span class="pchip">Instagram</span><span class="pchip">TikTok</span><span class="pchip">Facebook</span><span class="pchip">X</span><span class="pchip">Threads</span><span class="pchip">Pinterest</span><span class="pchip">Vimeo</span><span class="pchip">Twitch</span><span class="pchip">Snapchat</span><span class="pchip">Likee</span><span class="pchip">Reddit</span><span class="pchip">Lemon8</span><span class="pchip">抖音</span><span class="pchip">快手</span><span class="pchip">哔哩哔哩</span><span class="pchip">微博</span><span class="pchip">西瓜视频</span><span class="pchip">今日头条</span><span class="pchip">皮皮虾</span><span class="pchip">知乎</span><span class="pchip">公众号图文</span></div>'
     + '<div class="tip" style="margin-top:6px">复制帖子链接，运行指令即可保存图片和视频。</div></div>'
     + '<div class="card"><div class="sect">🛒 怎么买</div>'
-    + '<div class="step"><div class="sno">1</div><div class="stx"><b>填联系方式下单</b>：留个微信号或备注，点下方「立即下单」，生成你的专属订单。</div></div>'
+    + '<div class="step"><div class="sno">1</div><div class="stx"><b>选版本、填联系方式下单</b>：先选你要的版本，留个微信号或备注，点下方「立即下单」，生成你的专属订单。</div></div>'
     + '<div class="step"><div class="sno">2</div><div class="stx"><b>选微信 / 支付宝 / PayPal 付款</b>：在订单页扫码或打开 PayPal 付款，付完点「我已付款」。</div></div>'
     + '<div class="step"><div class="sno">3</div><div class="stx"><b>本页自动显示卡密</b>：卖家确认收款后点发卡，卡密直接出现在你的订单页，复制粘贴到指令即可激活。</div></div>'
     + '<div class="oversea">🌍 海外买家注意：微信、支付宝的个人收款码可能无法接受境外银行卡付款，建议在订单页选 <b>PayPal</b>；付不了再 <a href="javascript:void(0)" onclick="wxCopy()">联系卖家</a>。</div>'
     + offNote
+    + tiersHtml
+    + '<div class="tip" style="margin:4px 0 12px">🌐 海外保存提醒：下载时你的手机需直连海外平台服务器，国内网络通常无法直连或很慢，请在能正常访问这些平台的网络环境下使用；国内平台不受影响。</div>'
     + '<input id="contact" placeholder="微信号/备注，方便联系（选填）" maxlength="100">'
     + '<button class="btn" id="go" onclick="createOrder()">立即下单</button>'
     + '<div class="tip">下单后请保存好订单号——它是你查看卡密的唯一凭证。卖家确认收款后会在后台给你发卡，一般几分钟内完成。</div>'
@@ -648,13 +1454,16 @@ function buyPageHtml() {
     + '<div class="tip">凭订单号 + 下单时填的联系方式，就能找回你的订单页，卡密就在订单页里。</div></div>'
     + '<div class="card"><div class="sect">❓ 常见问题</div>'
     + '<div class="fq">买完怎么激活？</div><div class="fa">把订单页显示的卡密粘贴到快捷指令顶部的输入框里，运行一次就激活了，之后正常使用不用再填。</div>'
+    + '<div class="fq">国内网络能存 YouTube / Instagram 的视频吗？</div><div class="fa">解析由海外服务器完成，但下载是你的手机直接连接海外平台的服务器，国内网络直连通常无法连接或很慢。请在能正常访问这些平台的网络环境下使用海外保存功能；国内平台（抖音 / 快手 / 哔哩哔哩 / 微博 / 西瓜视频 / 今日头条 / 皮皮虾 / 知乎 / 公众号）不受影响。</div>'
+    + '<div class="fq">能存多长的视频？</div><div class="fa">没有写死的时长上限，短视频和几十分钟的视频都可以；1 小时以上或几个 GB 的超大文件受手机性能和网络限制，可能保存失败。</div>'
     + '<div class="fq">指令更新了要重新激活吗？</div><div class="fa">不用。按提示替换成新版指令后直接使用，卡密和到期时间都不受影响。</div>'
     + '<div class="fq">一张卡能几台设备用？</div><div class="fa">一卡一设备，激活后绑定当前设备；换了设备请联系卖家解绑后重新激活。</div>'
     + '<div class="fq">到期了怎么办？</div><div class="fa">回到本页重新下单续费即可，或者联系卖家处理。</div>'
     + '</div>'
     + '<div class="foot"><a class="wa waGate" style="display:none" href="https://wa.me/qr/EFJ3YOGDCS3YI1" target="_blank" rel="noopener">💬 WhatsApp 联系卖家</a><br><a href="javascript:void(0)" onclick="wxCopy()">💁 联系卖家</a> · <a href="https://xhslink.com/m/4ZWouTOYhVU" target="_blank">🏪 卖家店铺</a><br>LU 保存助手 · 年卡版</div>'
     + '</div>' + WX_MODAL + '<script>'
-    + 'async function createOrder(){var btn=document.getElementById("go");btn.disabled=true;btn.textContent="下单中…";try{var r=await fetch("/api/buy/create",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({contact:document.getElementById("contact").value})});var d=await r.json();if(d.ok&&d.orderNo){location.href="/buy/"+d.orderNo}else{alert(d.error||"下单失败，请重试");btn.disabled=false;btn.textContent="立即下单"}}catch(e){alert("网络异常，请重试");btn.disabled=false;btn.textContent="立即下单"}}'
+    + 'var selT="all";function selTier(el){selT=el.getAttribute("data-t")||"all";var ts=document.querySelectorAll(".tier");for(var i=0;i<ts.length;i++)ts[i].classList.toggle("on",ts[i]===el)}'
+    + 'async function createOrder(){var btn=document.getElementById("go");btn.disabled=true;btn.textContent="下单中…";try{var r=await fetch("/api/buy/create",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({contact:document.getElementById("contact").value,tier:selT})});var d=await r.json();if(d.ok&&d.orderNo){location.href="/buy/"+d.orderNo}else{alert(d.error||"下单失败，请重试");btn.disabled=false;btn.textContent="立即下单"}}catch(e){alert("网络异常，请重试");btn.disabled=false;btn.textContent="立即下单"}}'
     + 'async function lookupOrder(){var res=document.getElementById("lkRes");res.innerHTML="<div class=\\"tip\\">查询中…</div>";try{var r=await fetch("/api/buy/lookup",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({orderNo:document.getElementById("lkNo").value,contact:document.getElementById("lkContact").value})});var d=await r.json();if(d.ok){var st={pending:"待付款",paid:"已付款待发卡",issued:"已发卡",cancelled:"已作废"}[d.status]||d.status;var h="<div class=\\"tip\\" style=\\"color:#2c7a3f;font-weight:600\\">✅ 找到订单 · 状态："+st+"</div>";if(d.status!=="cancelled")h+="<a class=\\"btn\\" href=\\""+d.url+"\\">打开我的订单页</a>";res.innerHTML=h}else{res.innerHTML="<div class=\\"tip\\" style=\\"color:#c60\\">"+(d.error||"没找到这个订单，请检查订单号和联系方式，或联系卖家")+"</div>"}}catch(e){res.innerHTML="<div class=\\"tip\\" style=\\"color:#c60\\">网络异常，请重试</div>"}}'
     + 'function waGate(){try{var tz=Intl.DateTimeFormat().resolvedOptions().timeZone||"";var lg=(navigator.language||"").toLowerCase();var dom=(tz==="Asia/Shanghai"||tz==="Asia/Chongqing")&&lg.indexOf("zh")===0;var els=document.querySelectorAll(".waGate");for(var i=0;i<els.length;i++)els[i].style.display=dom?"none":""}catch(e){}}waGate();' + WX_JS
     + '</' + 'script></body></html>';
@@ -662,7 +1471,7 @@ function buyPageHtml() {
 function orderPageHtml(o) {
   normalizeData();
   const cfg = data.buyConfig;
-  const state = { orderNo: o.orderNo, amount: o.amount, status: o.status, card: o.status === 'issued' ? (o.card || '') : '', qrImg: cfg.qrImg || '', aliQrImg: cfg.aliQrImg || '', paypal: cfg.paypal || '', shortcutUrl: cfg.shortcutUrl || '', enabled: !!cfg.enabled, payMethod: o.payMethod || '', sel: o.payMethod || 'wechat' };
+  const state = { orderNo: o.orderNo, amount: o.amount, tier: normTier(o.tier), tierLabel: tierLabel(o.tier), status: o.status, card: o.status === 'issued' ? (o.card || '') : '', qrImg: cfg.qrImg || '', aliQrImg: cfg.aliQrImg || '', paypal: cfg.paypal || '', shortcutUrl: cfg.shortcutUrl || '', enabled: !!cfg.enabled, payMethod: o.payMethod || '', sel: o.payMethod || 'wechat' };
   const stateJson = JSON.stringify(state).replace(/</g, '\\u003c');
   const blobs = '<div class="blob b1"></div><div class="blob b2"></div><div class="blob b3"></div><div class="blob b4"></div>';
   return '<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>我的订单 · LU 保存助手年卡</title><style>' + BUY_STYLE + '</style></head><body>' + blobs + '<div class="wrap"><div class="card">'
@@ -673,7 +1482,7 @@ function orderPageHtml(o) {
     + 'function waGate(){try{var tz=Intl.DateTimeFormat().resolvedOptions().timeZone||"";var lg=(navigator.language||"").toLowerCase();var dom=(tz==="Asia/Shanghai"||tz==="Asia/Chongqing")&&lg.indexOf("zh")===0;var els=document.querySelectorAll(".waGate");for(var i=0;i<els.length;i++)els[i].style.display=dom?"none":""}catch(e){}}' + WX_JS
     + 'function prog(){var s2="",s3="",l2="",c2="2",c3="3";if(S.status==="pending"){s2="now"}else if(S.status==="paid"){s2="done";l2="done";s3="now";c2="✓"}else if(S.status==="issued"){s2="done";l2="done";s3="done";c2="✓";c3="✓"}return \'<div class="prog"><div class="pdot done"><span class="c">✓</span><span class="t">下单</span></div><div class="pline done"></div><div class="pdot \'+s2+\'"><span class="c">\'+c2+\'</span><span class="t">付款</span></div><div class="pline \'+l2+\'"></div><div class="pdot \'+s3+\'"><span class="c">\'+c3+\'</span><span class="t">本页出卡</span></div></div>\'}'
     + 'function render(){var el=document.getElementById("box");var h="";'
-    + 'h+=\'<div class="ono">订单号：\'+S.orderNo+\'</div><div class="amt">应付：¥\'+S.amount+\'</div>\';'
+    + 'h+=\'<div class="ono">订单号：\'+S.orderNo+\' · 版本：\'+S.tierLabel+\'</div><div class="amt">应付：¥\'+S.amount+\'</div>\';'
     + 'if(S.status==="pending"||S.status==="paid"){h+=\'<div style="margin-top:10px"><button class="pm" style="padding:8px 18px" onclick="copyOno()">📋 复制订单号</button></div><div class="tip" style="margin-top:8px">请截图或收藏本页；下次在购买页点「查找我的订单」，凭订单号+联系方式就能找回卡密。</div>\'}'
     + 'h+=prog();'
     + 'if(S.status==="pending"){h+=\'<div class="st">待付款 · 先选付款方式</div>\';'
@@ -739,7 +1548,10 @@ const server = http.createServer(async (req, res) => {
       normalizeData();
       let orderNo = genOrderNo();
       while (findOrder(orderNo)) orderNo = genOrderNo();
-      const order = { orderNo, amount: data.buyConfig.price, contact: String(b.contact || '').slice(0, 100), status: 'pending', payMethod: '', card: null, createdAt: new Date().toISOString(), paidAt: null, issuedAt: null };
+      const rawTier = (b.tier === undefined || b.tier === null || b.tier === '') ? 'all' : String(b.tier);
+      if (rawTier !== 'cn' && rawTier !== 'global' && rawTier !== 'all') return json(res, 400, { ok: false, error: '版本选择不正确，请重新选择' });
+      const amount = rawTier === 'cn' ? data.buyConfig.priceCn : rawTier === 'global' ? data.buyConfig.priceGlobal : data.buyConfig.priceAll;
+      const order = { orderNo, amount, tier: rawTier, contact: String(b.contact || '').slice(0, 100), status: 'pending', payMethod: '', card: null, createdAt: new Date().toISOString(), paidAt: null, issuedAt: null };
       data.orders.push(order);
       saveData(data);
       pushNewOrder(order);
@@ -808,7 +1620,7 @@ const server = http.createServer(async (req, res) => {
       const b = await readBody(req); const v = validateCard(b);
       if (v.error) return json(res, v.code, { ok: false, error: v.error, daysLeft: v.daysLeft ?? null, expiresAt: v.expiresAt ?? null });
       if (!v.card.activatedAt) return json(res, 403, { ok: false, error: '卡密尚未激活，请先激活' });
-      const out = { ok: true, expiresAt: v.card.expiresAt, daysLeft: daysLeftOf(v.card), latestVer: (data.appConfig && data.appConfig.latestVer) || 0, updateNote: (data.appConfig && data.appConfig.updateNote) || '', updateUrl: (data.appConfig && data.appConfig.updateUrl) || '' };
+      const out = { ok: true, expiresAt: v.card.expiresAt, daysLeft: daysLeftOf(v.card), latestVer: (data.appConfig && data.appConfig.latestVer) || 0, updateNote: (data.appConfig && data.appConfig.updateNote) || '', updateUrl: (data.appConfig && data.appConfig.updateUrl) || '', tier: normTier(v.card.tier), tierLabel: tierLabel(v.card.tier) };
       // 附带「更新口令」：更新中心把 LU 的自动口令（30 分钟轮换）发布在共享 Redis 的 uc:update-code:lu-saver，
       // 每次 check 都现读一次，指令把它显示在更新弹窗里给买家。读不到就不带这个字段，绝不影响验卡本身。
       if (USE_REDIS) {
@@ -823,11 +1635,32 @@ const server = http.createServer(async (req, res) => {
       const b = await readBody(req); const v = validateCard(b);
       if (v.error) return json(res, v.code, { ok: false, error: v.error, daysLeft: v.daysLeft ?? null });
       if (!v.card.activatedAt) return json(res, 403, { ok: false, error: '卡密尚未激活，请先激活' });
+      // 档位拦截：小红书拒绝优先（与 parseMedia 内一致）；再按卡档位判平台归属，越界直接拒绝，不调用任何解析通道（不花钱）
+      const purl = String(b.url || '');
+      if (/xiaohongshu\.com|xhslink\.com/i.test(purl)) return json(res, 422, { ok: false, error: '暂不支持小红书链接' });
+      const ctier = normTier(v.card.tier), cchan = channelOfUrl(purl);
+      if (ctier === 'cn' && cchan === 'global') return json(res, 403, { ok: false, error: '该链接是海外平台，国内版不包含海外保存；升级通用版即可使用，可联系卖家补差价换卡' });
+      if (ctier === 'global' && cchan === 'cn') return json(res, 403, { ok: false, error: '该链接是国内平台，海外版不包含国内保存；升级通用版即可使用，可联系卖家补差价换卡' });
       try {
-        const media = await parseMedia(String(b.url || ''), String(b.farmat || ''));
+        const r = await parseMedia(String(b.url || ''), String(b.farmat || ''));
         v.card.useCount++; v.card.lastUsedAt = new Date().toISOString(); saveData(data);
-        return json(res, 200, { ok: true, media, daysLeft: daysLeftOf(v.card), expiresAt: v.card.expiresAt });
-      } catch (e) { return json(res, 422, { ok: false, error: e.message }); }
+        const resp = { ok: true, media: r.media, daysLeft: daysLeftOf(v.card), expiresAt: v.card.expiresAt };
+        if (r.text) resp.text = r.text; // 帖子正文（备忘录备份用）：没正文就不带这个字段，老版指令无感
+        return json(res, 200, resp);
+      } catch (e) {
+        // 解析失败自动记录（断链侦测）：能走到这里的都是真正尝试过解析的失败（通道报错/业务错误/没返回可用媒体/质检全灭）。
+        // 档位拦截、小红书拒绝、未激活/绑定/到期、无链接的坏请求都在前面 return 了，不会记进来。记录本身绝不影响响应。
+        try {
+          const fu = String(b.url || '').trim();
+          if (/^https?:\/\//i.test(fu)) {
+            normalizeData();
+            data.parseFailures.push({ at: new Date().toISOString(), platform: platformOf(fu).id, url: fu.slice(0, 500), error: String(e.message || e).slice(0, 200), card: String(v.card.key || '').slice(-4) });
+            if (data.parseFailures.length > 200) data.parseFailures = data.parseFailures.slice(-200);
+            saveData(data);
+          }
+        } catch {}
+        return json(res, 422, { ok: false, error: e.message });
+      }
     }
     if (req.method === 'POST' && u.pathname === '/api/feedback') {
       // 买家在快捷指令里反馈存不下来的链接；需有效卡，防灌水。卖家在后台「买家问题反馈」里看
@@ -859,6 +1692,7 @@ const server = http.createServer(async (req, res) => {
         return json(res, 200, {
           platforms: PLATFORMS.map(p => ({ id: p.id, name: p.name, channel: p.channel, off: !!p.off, status: data.platformStatus[p.id] || null })),
           feedback: data.feedback.slice(-50).reverse(),
+          parseFailures: data.parseFailures.slice(-50).reverse(),
         });
       }
       if (req.method === 'GET' && u.pathname === '/api/admin/orders') {
@@ -868,7 +1702,7 @@ const server = http.createServer(async (req, res) => {
       const b = await readBody(req);
       if (u.pathname === '/api/admin/generate') {
         const keys = []; const n = Math.min(200, Math.max(1, +b.count || 1));
-        for (let i = 0; i < n; i++) { const key = genKey(); data.cards.push({ key, note: b.note || '', createdAt: new Date().toISOString(), activatedAt: null, expiresAt: null, deviceId: null, status: 'active', useCount: 0, lastUsedAt: null }); keys.push(key); }
+        for (let i = 0; i < n; i++) { const key = genKey(); data.cards.push({ key, tier: normTier(b.tier), note: b.note || '', createdAt: new Date().toISOString(), activatedAt: null, expiresAt: null, deviceId: null, status: 'active', useCount: 0, lastUsedAt: null }); keys.push(key); }
         saveData(data); return json(res, 200, { ok: true, keys });
       }
       if (u.pathname === '/api/admin/revoke') { const c = findCard(b.key); if (c) { c.status = c.status === 'revoked' ? 'active' : 'revoked'; saveData(data); } return json(res, 200, { ok: true }); }
@@ -881,7 +1715,7 @@ const server = http.createServer(async (req, res) => {
         const prev = data.platformStatus[p.id] || {};
         let rec;
         try {
-          const media = await parseMedia(url, '');
+          const { media } = await parseMedia(url, '');
           const cnt = {}; media.forEach(m => { cnt[m.type] = (cnt[m.type] || 0) + 1; });
           const label = { video: '视频', image: '图片', audio: '音频' };
           rec = { at: new Date().toISOString(), ok: true, url, detail: '返回 ' + media.length + ' 个：' + Object.keys(cnt).map(k => (label[k] || k) + '×' + cnt[k]).join(' ') };
@@ -897,6 +1731,7 @@ const server = http.createServer(async (req, res) => {
         return json(res, 200, { ok: true });
       }
       if (u.pathname === '/api/admin/feedback-clear') { normalizeData(); data.feedback = []; saveData(data); return json(res, 200, { ok: true }); }
+      if (u.pathname === '/api/admin/clear-parse-failures') { normalizeData(); data.parseFailures = []; saveData(data); return json(res, 200, { ok: true }); }
       if (u.pathname === '/api/admin/app-config') {
         normalizeData();
         if (req.method === 'GET') return json(res, 200, { ok: true, config: data.appConfig });
@@ -908,19 +1743,26 @@ const server = http.createServer(async (req, res) => {
       }
       if (u.pathname === '/api/admin/buy-config') {
         normalizeData();
-        const qr = String(b.qrImg || '');
+        // 部分保存语义：请求没带的字段一律保留已存值（后台页面是全量提交，但只改一项的保存不能把其他设置冲掉）
+        const curCfg = data.buyConfig;
+        const qr = b.qrImg === undefined ? (curCfg.qrImg || '') : String(b.qrImg || '');
         if (qr && (!qr.startsWith('data:image/') || qr.length > 700 * 1024)) return json(res, 400, { ok: false, error: '微信收款码图片不合规或过大（需小于约 700KB）' });
-        const aliQr = String(b.aliQrImg || '');
+        const aliQr = b.aliQrImg === undefined ? (curCfg.aliQrImg || '') : String(b.aliQrImg || '');
         if (aliQr && (!aliQr.startsWith('data:image/') || aliQr.length > 700 * 1024)) return json(res, 400, { ok: false, error: '支付宝收款码图片不合规或过大（需小于约 700KB）' });
-        const pp = String(b.paypal || '').trim();
+        const pp = b.paypal === undefined ? (curCfg.paypal || '') : String(b.paypal || '').trim();
         if (pp.length > 300) return json(res, 400, { ok: false, error: 'PayPal 链接过长（最多 300 字符）' });
         if (pp && !/^https?:\/\//i.test(pp)) return json(res, 400, { ok: false, error: 'PayPal 链接必须以 http:// 或 https:// 开头' });
-        const sc = String(b.shortcutUrl || '').trim();
+        const sc = b.shortcutUrl === undefined ? (curCfg.shortcutUrl || '') : String(b.shortcutUrl || '').trim();
         if (sc.length > 500) return json(res, 400, { ok: false, error: '指令下载链接过长（最多 500 字符）' });
         if (sc && !/^https?:\/\//i.test(sc)) return json(res, 400, { ok: false, error: '指令下载链接必须以 http:// 或 https:// 开头' });
         // SendKey 是密钥：请求没带这个字段时保留已存的值，带了就 trim 后截断到 200 字符
         const pk = b.pushKey === undefined ? (data.buyConfig.pushKey || '') : String(b.pushKey || '').trim().slice(0, 200);
-        data.buyConfig = { price: Math.max(0, Math.round((+b.price || 0) * 100) / 100), qrImg: qr, aliQrImg: aliQr, paypal: pp, shortcutUrl: sc, pushKey: pk, enabled: !!b.enabled };
+        // 三档价格：没传的字段保留已存值；传了但不合法（负数/NaN）回落到默认价
+        const cfgPrice = (v, cur, def) => { if (v === undefined || v === null) return cur; const n = Math.round((+v) * 100) / 100; return (Number.isFinite(n) && n >= 0) ? n : def; };
+        const priceCn = cfgPrice(b.priceCn, data.buyConfig.priceCn, 15);
+        const priceGlobal = cfgPrice(b.priceGlobal, data.buyConfig.priceGlobal, 19);
+        const priceAll = cfgPrice(b.priceAll, data.buyConfig.priceAll, 29);
+        data.buyConfig = { price: priceAll, priceCn, priceGlobal, priceAll, qrImg: qr, aliQrImg: aliQr, paypal: pp, shortcutUrl: sc, pushKey: pk, enabled: b.enabled === undefined ? !!curCfg.enabled : !!b.enabled };
         saveData(data);
         return json(res, 200, { ok: true, buyConfig: data.buyConfig });
       }
@@ -940,7 +1782,7 @@ const server = http.createServer(async (req, res) => {
         if (o.status === 'cancelled') return json(res, 400, { ok: false, error: '订单已作废，不能发卡' });
         // 一键发卡：服务器当场生成一张全新年卡（未激活、不过期），卖家不接触卡密本身
         let key = genKey(); while (findCard(key)) key = genKey();
-        data.cards.push({ key, note: '购买订单 ' + o.orderNo, createdAt: new Date().toISOString(), activatedAt: null, expiresAt: null, deviceId: null, status: 'active', useCount: 0, lastUsedAt: null });
+        data.cards.push({ key, tier: normTier(o.tier), note: '购买订单 ' + o.orderNo, createdAt: new Date().toISOString(), activatedAt: null, expiresAt: null, deviceId: null, status: 'active', useCount: 0, lastUsedAt: null });
         o.card = key; o.status = 'issued'; o.issuedAt = new Date().toISOString();
         saveData(data);
         return json(res, 200, { ok: true, order: o });
