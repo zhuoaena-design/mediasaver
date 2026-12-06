@@ -1649,20 +1649,19 @@ function extractWechatMp(data, out) {
     const best = sortedRenditions(rends)[0];
     if (best) push(best.url, 'video');
   }
-  // 公众号语音（2026-12-07 扩容，防御式）：原始载荷里语音在 voice_in_appmsg 数组、音频卡在
-  // finder_audio_card.list（验收样本那篇两者皆空，无真实样本）——条目带 http 直链才收为 audio，
-  // 没有就静默跳过，图文/视频行为完全不变。
+  // 公众号语音（2026-12-07 定案，真实载荷实测）：正文 HTML 里的语音播放器是
+  // <mp-common-mpaudio voice_encode_fileid="<ID>">，可播放地址是固定拼法
+  // https://res.wx.qq.com/voice/getvoice?mediaid=<ID>（实测 HTTP 200、audio/mpeg）。
+  // 结构化字段 voice_in_appmsg[].voice_id 是同一个 ID（条目里没有直链字段），一并收、按 ID 去重。
+  // 旧版在 voice_in_appmsg/finder_audio_card 里找直链字段的防御式扫描从未在真实载荷里命中，已退役。
   {
-    const vlist = [];
+    const ids = [];
+    const seenId = new Set();
+    const addId = id => { if (id && !seenId.has(id)) { seenId.add(id); ids.push(id); } };
+    for (const h of htmls) for (const mm of h.matchAll(/voice_encode_fileid="?([A-Za-z0-9_\-=]+)/g)) addId(mm[1]);
     const voices = deepFind(data, 'voice_in_appmsg');
-    if (Array.isArray(voices)) vlist.push(...voices);
-    const fc = deepFind(data, 'finder_audio_card');
-    if (fc && Array.isArray(fc.list)) vlist.push(...fc.list);
-    for (const v of vlist) {
-      if (!v || typeof v !== 'object') continue;
-      const u = [v.url, v.play_url, v.voice_url, v.audio_url, v.media_url, v.src].find(x => typeof x === 'string' && /^https?:\/\//i.test(x));
-      if (u) push(u.replace(/&amp;/g, '&'), 'audio');
-    }
+    if (Array.isArray(voices)) for (const v of voices) { if (v && typeof v.voice_id === 'string') addId(v.voice_id); }
+    for (const id of ids) push('https://res.wx.qq.com/voice/getvoice?mediaid=' + id, 'audio');
   }
   // 封面排第一并标 role=cover（已被正文收录的就地标记，不重复加）
   if (cover) {
@@ -2313,6 +2312,23 @@ async function parseBilibiliDynamic(url) {
 // thumbnails 档位组（同一张图多尺寸）：每组取最大一张，去尺寸后缀去重；作者头像组跳过。
 function extractYouTubePost(data, out) {
   const seenKey = new Set();
+  // 2026-12-07 实测结构（web_v2）：帖子图在 post.attachment.images —— 同一张图的多档尺寸组
+  // （地址尾部带 =s<尺寸> 后缀），不是 thumbnails 数组，旧版的 thumbnails 遍历和 collectMedia
+  // 都够不着它（attachment 不在 collectMedia 的递归白名单里），整条帖子会误报"没有返回媒体"。
+  // 按去后缀 key 分组、每组取最大一张；作者头像在 post.author_thumbnails，不在 attachment 里，不会误收。
+  const att = deepFind(data, 'attachment');
+  if (att && Array.isArray(att.images)) {
+    const groups = new Map();
+    for (const im of att.images) {
+      if (!im || typeof im.url !== 'string' || !/^https?:\/\//i.test(im.url)) continue;
+      const key = im.url.replace(/=s\d+.*$/, '').replace(/\?.*$/, '');
+      const score = (Number(im.width) || 0) * (Number(im.height) || 0);
+      if (!groups.has(key) || score > groups.get(key).score) groups.set(key, { url: im.url, score });
+    }
+    for (const [key, g] of groups) {
+      if (out.length < 20 && !seenKey.has(key)) { seenKey.add(key); out.push({ url: g.url, type: 'image' }); }
+    }
+  }
   const walk = (node, depth, keyName) => {
     if (!node || (depth || 0) > 10 || out.length >= 20) return;
     if (Array.isArray(node)) { node.forEach(n => walk(n, (depth || 0) + 1, keyName)); return; }
@@ -2345,8 +2361,14 @@ async function parseYouTubePost(url, postId) {
   const ct = deepFind(data, 'contentText');
   if (typeof ct === 'string') body = ct; else body = runsText(ct);
   if (!body) { const c2 = deepFind(data, 'content'); if (typeof c2 === 'string') body = c2; else body = runsText(c2); }
+  // 实测结构里正文叫 content_text（蛇形），旧版只找 contentText/content 永远落空
+  if (!body) { const c3 = deepFind(data, 'content_text'); if (typeof c3 === 'string') body = c3; else body = runsText(c3); }
   if (!body) body = strFieldDeep(data, ['contentText', 'post_text']);
-  const author = strFieldDeep(data, ['author', 'channel_name', 'channelName']);
+  // 作者：实测结构在 post.author_name（旧版找的 author/channel_name 在这条接口里不存在，作者恒空）；
+  // 先直取 post.author_name，再深查同名字段，最后回落旧候选。
+  const postObj = (data && data.post && typeof data.post === 'object') ? data.post : null;
+  const author = (postObj && typeof postObj.author_name === 'string' && postObj.author_name.trim()) ? postObj.author_name
+    : strFieldDeep(data, ['author_name']) || strFieldDeep(data, ['author', 'channel_name', 'channelName']);
   return { media: out, text: makeText({ body, author }, url) };
 }
 
@@ -3171,6 +3193,21 @@ const server = http.createServer(async (req, res) => {
           try { raws.get_post_detail = await rawGet('/api/v1/youtube/web_v2/get_post_detail?post_id=' + encodeURIComponent(pm[1])); }
           catch (e) { raws.get_post_detail = { error: String((e && e.message) || e) }; }
         }
+      } else if (kind === 'reddit') {
+        // 与 parseReddit 完全相同：帖子 ID 用同一条正则从链接里提（含 /gallery/ 形态），
+        // 走 reddit/app/fetch_post_details?post_id=t3_<id>（找图集帖载荷的真实结构——
+        // /gallery/ 帖已能到达通道，但返回"没解析到媒体"，提取器假设的图集结构对不上）
+        const m = url.match(/redd\.it\/([a-z0-9]+)/i) || url.match(/(?:comments|gallery)\/([a-z0-9]+)/i);
+        if (!m) raws.fetch_post_details = { error: '链接里没找到帖子ID' };
+        else {
+          try { raws.fetch_post_details = await rawGet('/api/v1/reddit/app/fetch_post_details?post_id=' + encodeURIComponent('t3_' + m[1].toLowerCase())); }
+          catch (e) { raws.fetch_post_details = { error: String((e && e.message) || e) }; }
+        }
+      } else if (kind === 'bili') {
+        // 与 parseBilibili 的详情调用完全相同：bilibili/web/fetch_one_video_v3?url=<整条链接>
+        // （找某些普通视频详情失败、只剩封面时 TikHub 到底返回了什么）
+        try { raws.fetch_one_video_v3 = await rawGet('/api/v1/bilibili/web/fetch_one_video_v3?url=' + encodeURIComponent(url)); }
+        catch (e) { raws.fetch_one_video_v3 = { error: String((e && e.message) || e) }; }
       } else {
         return json(res, 400, { ok: false, error: 'unknown kind' });
       }
