@@ -652,26 +652,31 @@ function extractDouyin(data) {
   const aw = data && (data.aweme_detail || (data.data && data.data.aweme_detail));
   if (!aw) return [];
   const out = [];
+  const hasImages = Array.isArray(aw.images) && aw.images.length > 0;
   if (aw.video) {
-    // 多档位：bit_rate 每一档都留给指令选画质（variants），item.url 仍取最高档（与旧版选档结果一致）
-    const rends = [];
-    if (Array.isArray(aw.video.bit_rate)) {
-      for (const br of aw.video.bit_rate) {
-        const pa = br && br.play_addr; const urls = pa && pa.url_list;
-        if (!urls || !urls.length) continue;
-        const w = Number(pa.width) || 0, h = Number(pa.height) || 0;
-        rends.push({ url: urls[0], width: w, height: h, score: (w * h) || Number(br.bit_rate) || 0, name: br.gear_name || '' });
+    // 图文帖的顶层 video 是相册音乐视频（纯音频流、无画面，2026-12-06 实测确认）——有图时不取它当视频；
+    // 实况动图在每张图的嵌套 video 里（见下面 images 循环）。纯视频帖照旧取顶层 video。
+    if (!hasImages) {
+      // 多档位：bit_rate 每一档都留给指令选画质（variants），item.url 仍取最高档（与旧版选档结果一致）
+      const rends = [];
+      if (Array.isArray(aw.video.bit_rate)) {
+        for (const br of aw.video.bit_rate) {
+          const pa = br && br.play_addr; const urls = pa && pa.url_list;
+          if (!urls || !urls.length) continue;
+          const w = Number(pa.width) || 0, h = Number(pa.height) || 0;
+          rends.push({ url: urls[0], width: w, height: h, score: (w * h) || Number(br.bit_rate) || 0, name: br.gear_name || '' });
+        }
+      }
+      const sorted = sortedRenditions(rends);
+      const u = sorted.length ? sorted[0].url : (aw.video.play_addr && aw.video.play_addr.url_list && aw.video.play_addr.url_list[0]);
+      if (u) {
+        const item = { url: u, type: 'video' };
+        const vs = variantsFromRends(rends);
+        if (vs) item.variants = vs;
+        out.push(item);
       }
     }
-    const sorted = sortedRenditions(rends);
-    const u = sorted.length ? sorted[0].url : (aw.video.play_addr && aw.video.play_addr.url_list && aw.video.play_addr.url_list[0]);
-    if (u) {
-      const item = { url: u, type: 'video' };
-      const vs = variantsFromRends(rends);
-      if (vs) item.variants = vs;
-      out.push(item);
-    }
-    // 视频封面：有视频时附带并标 role=cover（与 B站/西瓜行为一致），供指令单独存封面
+    // 视频封面：有视频时附带并标 role=cover（与 B站/西瓜行为一致），供指令单独存封面；图文帖同样取它作封面（即首图）
     const cov = aw.video.cover || aw.video.origin_cover || aw.video.dynamic_cover;
     const cu = cov && Array.isArray(cov.url_list) ? cov.url_list.find(x => typeof x === 'string' && /^https?:\/\//i.test(x)) : null;
     if (cu && !out.find(x => x.url === cu)) out.push({ url: cu, type: 'image', role: 'cover' });
@@ -682,6 +687,28 @@ function extractDouyin(data) {
       // 同一张图有多个档位：优先 jpeg（url_list[0] 常是最压缩的 webp）；不要用 download_url_list，那是带官方水印的版本
       const u = list.find(x => /\.jpe?g(\?|&|$)/i.test(x)) || list[0];
       if (u) out.push({ url: u, type: 'image' });
+      // 实况图：图片条目自带嵌套 video（动图部分）——取最高档作 video 条目（不用 download_addr，那是带水印的版本）
+      const iv = img && img.video;
+      if (iv) {
+        const rends = [];
+        if (Array.isArray(iv.bit_rate)) {
+          for (const br of iv.bit_rate) {
+            const pa = br && br.play_addr; const urls = pa && pa.url_list;
+            if (!urls || !urls.length) continue;
+            const w = Number(pa.width) || 0, h = Number(pa.height) || 0;
+            // 动图各档常同分辨率：score 把码率也算进去，同尺寸时取码率最高的那档
+            rends.push({ url: urls[0], width: w, height: h, score: (w * h) * 100000 + (Number(br.bit_rate) || 0), name: br.gear_name || '' });
+          }
+        }
+        const sorted = sortedRenditions(rends);
+        const vu = sorted.length ? sorted[0].url : (iv.play_addr && iv.play_addr.url_list && iv.play_addr.url_list[0]);
+        if (vu && !out.find(x => x.url === vu)) {
+          const item = { url: vu, type: 'video' };
+          const vs = variantsFromRends(rends);
+          if (vs) item.variants = vs;
+          out.push(item);
+        }
+      }
     }
   }
   return out;
@@ -1899,31 +1926,6 @@ const server = http.createServer(async (req, res) => {
       touchCardMeta(v.card, { ip: cIp, model: cModel, os: cOs });
       recordUsage({ kind: 'check', card: v.card.key, deviceId: b.deviceId || v.card.deviceId, ok: true, ip: cIp, model: cModel, os: cOs });
       return json(res, 200, out);
-    }
-    if (req.method === 'POST' && u.pathname === '/api/raw-douyin') {
-      // 临时诊断（2026-12-06：查实况图文帖的原始结构，定位后随修复包删除）：需有效卡 + 临时口令
-      const b = await readBody(req); const v = validateCard(b);
-      if (v.error) return json(res, v.code, { ok: false, error: v.error });
-      if (String(b.k || '') !== 'dbg-1216') return json(res, 403, { ok: false, error: 'forbidden' });
-      const url = String(b.url || '');
-      const host = (u) => { try { const x = new URL(u); return x.host + x.pathname.slice(-48); } catch { return String(u || '').slice(0, 90); } };
-      const paInfo = (pa) => pa ? { w: pa.width || 0, h: pa.height || 0, urls: (pa.url_list || []).map(host) } : null;
-      const prune = (aw) => {
-        if (!aw) return null;
-        const o = { keys: Object.keys(aw), aweme_id: aw.aweme_id || '', media_type: aw.media_type, aweme_type: aw.aweme_type };
-        if (aw.image_post_info) o.image_post_info = { keys: Object.keys(aw.image_post_info), images: Array.isArray(aw.image_post_info.images) ? aw.image_post_info.images.map(im => ({ keys: Object.keys(im || {}), video: im && im.video ? { play_addr: paInfo(im.video.play_addr) } : null })) : null };
-        if (aw.video) o.video = { keys: Object.keys(aw.video), play_addr: paInfo(aw.video.play_addr), bit_rate: (aw.video.bit_rate || []).map(br => ({ gear: br.gear_name || '', w: (br.play_addr || {}).width || 0, h: (br.play_addr || {}).height || 0, urls: (((br.play_addr || {}).url_list) || []).map(host) })) };
-        if (Array.isArray(aw.images)) o.images = aw.images.map(img => { const e = { keys: Object.keys(img || {}) }; if (img && img.video) e.video = { keys: Object.keys(img.video), play_addr: paInfo(img.video.play_addr) }; return e; });
-        if (aw.music) o.music = { keys: Object.keys(aw.music), play_url: aw.music.play_url ? paInfo(aw.music.play_url) : null };
-        return o;
-      };
-      const pick = (d) => d && (d.aweme_detail || (d.data && d.data.aweme_detail));
-      const out = {};
-      let awid = '';
-      try { const d = await tikhub('/api/v1/douyin/web/fetch_one_video_by_share_url?share_url=' + encodeURIComponent(url)); const aw = pick(d); out.web = prune(aw); awid = (aw && aw.aweme_id) || ''; } catch (e) { out.webErr = String(e.message || e).slice(0, 200); }
-      try { const d2 = await tikhub('/api/v1/douyin/app/v3/fetch_one_video_by_share_url?share_url=' + encodeURIComponent(url)); out.appShare = prune(pick(d2)); } catch (e) { out.appShareErr = String(e.message || e).slice(0, 200); }
-      if (awid) { try { const d3 = await tikhub('/api/v1/douyin/app/v3/fetch_one_video_v3?aweme_id=' + encodeURIComponent(awid)); out.appV3 = prune(pick(d3)); } catch (e) { out.appV3Err = String(e.message || e).slice(0, 200); } }
-      return json(res, 200, { ok: true, out });
     }
     if (req.method === 'POST' && u.pathname === '/api/parse') {
       const parseT0 = Date.now();
