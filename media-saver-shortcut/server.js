@@ -216,6 +216,7 @@ const PLATFORMS = [
   { id: 'wechatmp', name: '公众号图文', channel: '国内通道', hosts: /mp\.weixin\.qq\.com/i },
   { id: 'reddit', name: 'Reddit', channel: '海外通道', hosts: /reddit\.com|redd\.it/i },
   { id: 'lemon8', name: 'Lemon8', channel: '海外通道', hosts: /lemon8/i },
+  { id: 'telegram', name: 'Telegram', channel: '海外通道', hosts: /(?:^|[\/.])t\.me(?:\/|$)|telegram\.me/i },
   { id: 'other', name: '其他网页/直链', channel: '免费解析', hosts: /./ },
 ];
 const platformOf = url => PLATFORMS.find(p => p.hosts.test(String(url || ''))) || PLATFORMS[PLATFORMS.length - 1];
@@ -554,6 +555,19 @@ async function parseViaSaver(url, farmat) {
     else out.unshift({ url: d.download_url, type: t });
   }
   const seen = new Set(); const media = out.filter(m => !seen.has(m.url) && seen.add(m.url));
+  // TikTok 图文帖（2026-12-07 扩容）：付费通道对图文帖的返回形态不稳（medias 可能漏图或只给
+  // 视频式条目）。载荷里若带 aweme 同系的 image_post_info，按备用通道同一规则逐张补齐原图。
+  if (/tiktok\.com/i.test(url)) {
+    const ipi = deepFindWhere(d, o => o && typeof o === 'object' && o.image_post_info && Array.isArray(o.image_post_info.images));
+    if (ipi) {
+      for (const im of ipi.image_post_info.images) {
+        const u = firstUrl(im && im.display_image && im.display_image.url_list)
+          || firstUrl(im && im.origin_image && im.origin_image.url_list)
+          || firstUrl(im && im.url_list);
+        if (u && !media.find(x => x.url === u)) media.push({ url: u, type: 'image' });
+      }
+    }
+  }
   // HLS 播放列表（.m3u8）不是可保存的视频文件（Vimeo 实测只给这个）：剔除，免得买家把一个
   // 播不了的播放列表文本当视频存进相册；剔完没有了就走下面的正常失败
   for (let i = media.length - 1; i >= 0; i--) { if (media[i].type === 'video' && /\.m3u8(\?|&|$)/i.test(media[i].url)) media.splice(i, 1); }
@@ -583,8 +597,9 @@ async function parseViaSaver(url, farmat) {
 const TIKHUB_KEY = process.env.TIKHUB_KEY || '';
 const TIKHUB_BASE = process.env.TIKHUB_BASE || 'https://api.tikhub.io';
 const DOMESTIC_HOSTS = new RegExp(CN_HOST_SRC + '|xiaohongshu\\.com|xhslink\\.com', 'i');
-// TikHub 的海外平台（Reddit/Lemon8）：档位归属是海外（global），只是解析通道借 TikHub
-const TIKHUB_GLOBAL_HOSTS = /(reddit\.com|redd\.it|lemon8)/i;
+// TikHub 的海外平台（Reddit/Lemon8/Telegram）：档位归属是海外（global），只是解析通道借 TikHub
+// Telegram 的 t.me 不在 CN_TIER_HOSTS 里，channelOfUrl 自动归 global——国内版卡会被档位拦截（与 Reddit/Lemon8 同）
+const TIKHUB_GLOBAL_HOSTS = /(reddit\.com|redd\.it|lemon8|t\.me|telegram\.me)/i;
 
 async function tikhub(p) {
   const r = await fetch(TIKHUB_BASE + p, { headers: { 'Authorization': 'Bearer ' + TIKHUB_KEY, 'Accept': 'application/json' } });
@@ -795,6 +810,17 @@ function extractDouyin(data) {
         }
       }
     }
+  }
+  // 作品原声 BGM（2026-12-07 扩容）：aweme 详情自带 music.play_url（原声/配乐的音频地址），
+  // 与已收条目不同址时追加一条 audio——指令的音频模式会把它和视频提取音一并存下（已知且接受的副作用）。
+  // play_url 两种形态都见过：{url_list:[...]} 对象、或直接是地址字符串。
+  const mu = aw.music && typeof aw.music === 'object' ? aw.music : null;
+  if (mu) {
+    const pu = mu.play_url;
+    const muUrl = (typeof pu === 'string' && pu)
+      || (pu && Array.isArray(pu.url_list) ? pu.url_list.find(x => typeof x === 'string' && /^https?:\/\//i.test(x)) : '')
+      || (typeof mu.play_url_url === 'string' ? mu.play_url_url : '');
+    if (muUrl && /^https?:\/\//i.test(muUrl) && !out.find(x => x.url === muUrl)) out.push({ url: muUrl, type: 'audio' });
   }
   return out;
 }
@@ -1306,13 +1332,37 @@ async function parsePipixia(url) {
   const item = deepFind(data, 'item') || data;
   const video = (item && typeof item === 'object') ? item.video : null;
   if (video && typeof video === 'object') {
-    // 播放流优先（video_play），其次下载流（video_download）；url_list 元素是 {url} 对象（与抖音的字符串数组不同）
-    for (const s of [video.video_play, video.video_download, video]) {
-      if (!s || typeof s !== 'object') continue;
-      const u = firstUrlListEntry(s.url_list) || (typeof s.url === 'string' && /^https?:\/\//i.test(s.url) ? s.url : null);
-      if (u) { out.push({ url: u, type: 'video' }); break; }
+    // 2026-12-07 真链抓包定位：video_download / video_fallback 的 url_list 是空数组、也没有 video_play 键，
+    // 旧版只看这两处所以永远只剩封面。真播放地址在 video_high / video_mid / video_low 的 url_list
+    // （元素是 {url} 对象，与抖音的字符串数组不同）和 item.origin_video_download 里。
+    // 候选全收后按分辨率（宽×高）取最高档，同分按候选顺序（video_high 优先），与抖音选档口径一致。
+    const cands = [];
+    const addCand = (o) => {
+      if (!o || typeof o !== 'object') return;
+      const u = firstUrlListEntry(o.url_list) || (typeof o.url === 'string' && /^https?:\/\//i.test(o.url) ? o.url : null);
+      if (u && !cands.find(c => c.url === u)) cands.push({ url: u, score: (Number(o.width) || 0) * (Number(o.height) || 0) });
+    };
+    addCand(video.video_high);
+    addCand(video.video_mid);
+    addCand(video.video_low);
+    addCand(item.origin_video_download);
+    addCand(video.video_download);
+    addCand(video.video_fallback);
+    addCand(video.video_play);
+    addCand(video);
+    if (!cands.length) {
+      // video_model（JSON 字符串）档位表兜底：常挂在 video_high 上，字段结构与西瓜/头条的 video_list 同系
+      for (const holder of [video.video_high, video]) {
+        const vm = holder && typeof holder.video_model === 'string' ? holder.video_model : '';
+        if (!vm) continue;
+        try { const best = pickVideoListBest((JSON.parse(vm) || {}).video_list); if (best) { cands.push({ url: best, score: 0 }); break; } } catch {}
+      }
     }
-    const cov = video.cover_image || video.cover;
+    if (cands.length) {
+      cands.sort((a, b) => b.score - a.score);
+      out.push({ url: cands[0].url, type: 'video' });
+    }
+    const cov = video.cover_image || video.cover || item.cover;
     const cu = cov ? (typeof cov === 'string' ? cov : (cov.url || firstUrlListEntry(cov.url_list))) : null;
     if (cu && /^https?:\/\//i.test(cu) && !out.find(x => x.url === cu)) out.push({ url: cu, type: 'image', role: 'cover' });
   }
@@ -1331,7 +1381,7 @@ async function parsePipixia(url) {
   if (!out.length) collectMedia(data, out);
   const it = item && typeof item === 'object' ? item : {};
   const authorObj = it.author || it.user;
-  return { media: out, text: makeText({ title: typeof it.title === 'string' ? it.title : '', body: typeof it.content === 'string' ? it.content : '', author: (authorObj && typeof authorObj === 'object' ? (authorObj.name || authorObj.nickname || '') : '') || strField(it, ['author_name']) }, url) };
+  return { media: out, text: makeText({ title: typeof it.title === 'string' ? it.title : (video && typeof video.title === 'string' ? video.title : ''), body: typeof it.content === 'string' ? it.content : (video && typeof video.text === 'string' ? video.text : ''), author: (authorObj && typeof authorObj === 'object' ? (authorObj.name || authorObj.nickname || '') : '') || strField(it, ['author_name']) }, url) };
 }
 
 // ===== 知乎 / 公众号共用：正文 HTML 提取 =====
@@ -1593,6 +1643,21 @@ function extractWechatMp(data, out) {
     const best = sortedRenditions(rends)[0];
     if (best) push(best.url, 'video');
   }
+  // 公众号语音（2026-12-07 扩容，防御式）：原始载荷里语音在 voice_in_appmsg 数组、音频卡在
+  // finder_audio_card.list（验收样本那篇两者皆空，无真实样本）——条目带 http 直链才收为 audio，
+  // 没有就静默跳过，图文/视频行为完全不变。
+  {
+    const vlist = [];
+    const voices = deepFind(data, 'voice_in_appmsg');
+    if (Array.isArray(voices)) vlist.push(...voices);
+    const fc = deepFind(data, 'finder_audio_card');
+    if (fc && Array.isArray(fc.list)) vlist.push(...fc.list);
+    for (const v of vlist) {
+      if (!v || typeof v !== 'object') continue;
+      const u = [v.url, v.play_url, v.voice_url, v.audio_url, v.media_url, v.src].find(x => typeof x === 'string' && /^https?:\/\//i.test(x));
+      if (u) push(u.replace(/&amp;/g, '&'), 'audio');
+    }
+  }
   // 封面排第一并标 role=cover（已被正文收录的就地标记，不重复加）
   if (cover) {
     const ex = out.find(x => x.url === cover);
@@ -1701,14 +1766,39 @@ function extractReddit(post, out) {
     }
   }
   // 图集：gallery_data 定顺序，media_metadata[id].s.u 是原图（地址里的 &amp; 要还原）
+  const galImgs = [];
+  const gpush = u => { const c = String(u || '').replace(/&amp;/g, '&'); if (c && !galImgs.includes(c)) { galImgs.push(c); push(c, 'image'); } };
   const gallery = deepFind(post, 'gallery_data');
   const mm = deepFind(post, 'media_metadata');
   if (gallery && Array.isArray(gallery.items) && mm && typeof mm === 'object') {
     for (const it of gallery.items) {
       const meta = it && mm[it.media_id];
       const s = meta && meta.s;
-      if (s && typeof s.u === 'string') push(s.u.replace(/&amp;/g, '&'), 'image');
+      if (s && typeof s.u === 'string') gpush(s.u);
     }
+  }
+  // GraphQL 形态（2026-12-07 扩容）：字段变驼峰 gallery / mediaMetadata，条目键 mediaId，
+  // 原图在 s.u 或 s.url；也有的条目自带 s/source 档位对象。两种都按 gallery 的顺序收齐最大档。
+  if (!galImgs.length) {
+    const g2 = deepFind(post, 'gallery');
+    const mm2 = deepFind(post, 'mediaMetadata') || mm;
+    const items2 = g2 && Array.isArray(g2.items) ? g2.items : (Array.isArray(g2) ? g2 : []);
+    for (const it of items2) {
+      if (!it || typeof it !== 'object') continue;
+      const mid = it.mediaId || it.media_id || it.id;
+      const meta = (mid && mm2 && typeof mm2 === 'object') ? mm2[mid] : null;
+      const s = (meta && meta.s) || it.s || it.source || null;
+      const su = s && (typeof s.u === 'string' ? s.u : (typeof s.url === 'string' ? s.url : ''));
+      if (su) { gpush(su); continue; }
+      const du = (it.media && typeof it.media === 'object' && it.media.download && typeof it.media.download.url === 'string') ? it.media.download.url
+        : (typeof it.url === 'string' && isImageUrl(it.url) ? it.url : '');
+      if (du) gpush(du);
+    }
+  }
+  // 图集帖（无视频）时第一张标封面——指令的封面模式才有得存（与抖音图文的封面语义一致）
+  if (galImgs.length && !out.some(x => x.type === 'video') && !out.some(x => x.role === 'cover')) {
+    const first = out.find(x => x.url === galImgs[0]);
+    if (first) first.role = 'cover';
   }
   // 单图帖：帖子地址本身就是图片直链时收下（视频帖的地址是 v.redd.it 页面，不会命中图片判断）
   const directUrl = (typeof post.url_overridden_by_dest === 'string' && post.url_overridden_by_dest) || (typeof post.url === 'string' ? post.url : '');
@@ -1922,7 +2012,54 @@ function extractIgNode(node, out, st) {
     }
   } else if (ibest) out.push({ url: ibest, type: 'image' });
 }
+// 快拍/精选载荷里的 story 条目收集：自带 video_versions 或 image_versions2 的对象即一条
+function igStoryItems(data) {
+  const items = [];
+  const seen = new Set();
+  const walk = (node, depth) => {
+    if (!node || (depth || 0) > 10 || items.length >= 40) return;
+    if (Array.isArray(node)) { node.forEach(n => walk(n, (depth || 0) + 1)); return; }
+    if (typeof node === 'object') {
+      if (Array.isArray(node.video_versions) || (node.image_versions2 && Array.isArray(node.image_versions2.candidates))) {
+        const key = String(node.pk != null ? node.pk : (node.id != null ? node.id : ((node.video_versions && node.video_versions[0] && node.video_versions[0].url) || igBestImageUrl(node.image_versions2 && node.image_versions2.candidates))));
+        if (key && !seen.has(key)) { seen.add(key); items.push(node); }
+        return;
+      }
+      for (const v of Object.values(node)) walk(v, (depth || 0) + 1);
+    }
+  };
+  walk(data, 0);
+  return items;
+}
+
 async function parseInstagramViaTikHub(url) {
+  // 快拍 / 精选（2026-12-07 扩容）：/stories/<用户名>/<快拍ID>、/stories/highlights/<精选ID>。
+  // 仅公开账号：快拍按用户名拉当前快拍列表再按 ID 挑中那一条（挑不到 = 已过期/非公开，老实失败）；
+  // 精选按 highlight_id 拉整组。条目结构与帖子 media 同系，复用 extractIgNode（视频取最高档、
+  // 首个视频的图作封面，口径与帖子一致）。
+  const hlM = String(url).match(/instagram\.com\/stories\/highlights\/(\d+)/i);
+  const stM = !hlM && String(url).match(/instagram\.com\/stories\/([^/?#]+)\/(\d+)/i);
+  if (hlM || stM) {
+    let data;
+    if (hlM) data = await tikhub('/api/v1/instagram/v2/fetch_highlight_stories?highlight_id=' + encodeURIComponent(hlM[1]));
+    else data = await tikhub('/api/v1/instagram/v2/fetch_user_stories?username=' + encodeURIComponent(stM[1]));
+    const items = igStoryItems(data);
+    let pick = items;
+    if (stM) {
+      const want = stM[2];
+      const hit = items.find(it => { const idv = it ? (it.pk != null ? it.pk : it.id) : null; return idv != null && (String(idv) === want || String(idv).split('_')[0] === want); });
+      if (!hit) throw new Error('这条快拍已过期或账号非公开');
+      pick = [hit];
+    }
+    const out = [];
+    const state = { coverUsed: false };
+    for (const it of pick.slice(0, 20)) extractIgNode(it, out, state);
+    if (!out.length) collectMedia(data, out);
+    const seenS = new Set(); const mediaS = out.filter(x => x && x.url && !seenS.has(x.url) && seenS.add(x.url));
+    if (!mediaS.length) throw new Error('备用通道没有返回媒体');
+    const authorS = stM ? stM[1] : strFieldDeep(data, ['username']);
+    return { media: mediaS, text: makeText({ author: authorS }, url) };
+  }
   const data = await tikhub('/api/v1/instagram/v2/fetch_post_info?code_or_url=' + encodeURIComponent(url));
   const node = deepFindWhere(data, o => o && typeof o === 'object' && (o.video_versions || (o.image_versions2 && o.image_versions2.candidates) || o.carousel_media || typeof o.display_url === 'string'));
   const out = [];
@@ -1957,6 +2094,9 @@ function collectYtFormats(node, out, depth) {
   }
 }
 async function parseYouTubeViaTikHub(url, farmat) {
+  // 社区帖子（/post/<id>）先分流：没有视频流可取，走帖子详情（图片 + 文案），不受 farmat 影响
+  const pm = String(url).match(/youtube\.com\/post\/([\w-]+)/i);
+  if (pm) return parseYouTubePost(url, pm[1]);
   if (String(farmat) === 'mp3') throw new Error('备用通道不支持音频提取');
   const vid = (String(url).match(/(?:v=|youtu\.be\/|shorts\/|embed\/|live\/)([\w-]{6,})/) || [])[1] || '';
   const q = vid ? 'video_id=' + encodeURIComponent(vid) : 'video_url=' + encodeURIComponent(url);
@@ -2007,6 +2147,194 @@ async function parseViaTikHubBig3(url, farmat) {
   if (/instagram\.com/i.test(url)) return parseInstagramViaTikHub(url);
   if (/(youtube\.com|youtu\.be)/i.test(url)) return parseYouTubeViaTikHub(url, farmat);
   throw new Error('备用通道没有返回媒体');
+}
+
+// ---- Telegram（新增平台，2026-12-07 扩容）：公开频道帖子 t.me/<频道>/<帖ID>。
+// TikHub telegram/web/fetch_post_detail（channel、post_id 均必填）；详情拿不到时用
+// fetch_channel_posts 列表兜底找同一条。载荷形状无文档：先定位帖子节点，再按常见字段
+// 收媒体，最后 collectMedia 兜底。档位上 t.me 不在国内清单里，自动归海外版/通用版。
+function telegramPostNode(data, postId) {
+  if (!data || typeof data !== 'object') return null;
+  const hit = deepFindWhere(data, o => {
+    if (!o || typeof o !== 'object') return false;
+    const oid = o.message_id != null ? o.message_id : (o.post_id != null ? o.post_id : o.id);
+    if (oid == null || String(oid) !== String(postId)) return false;
+    return (typeof o.text === 'string' || typeof o.html === 'string' || typeof o.caption === 'string' || !!o.media || !!o.photo || !!o.video);
+  });
+  if (hit) return hit;
+  for (const k of ['post', 'detail', 'message', 'result']) {
+    const v = data[k];
+    if (v && typeof v === 'object' && !Array.isArray(v)) return v;
+  }
+  return data;
+}
+
+function extractTelegram(data, postId, out) {
+  const node = telegramPostNode(data, postId) || data;
+  const push = (u, type) => { if (u && /^https?:\/\//i.test(u) && !out.find(x => x.url === u) && out.length < 20) out.push({ url: u, type }); };
+  if (node && typeof node === 'object') {
+    // 明确字段优先：photo / video 可能是地址字符串、{url} 对象或数组
+    const take = (v, type) => {
+      if (!v) return;
+      if (typeof v === 'string') { push(v, type); return; }
+      if (Array.isArray(v)) { v.forEach(x => take(x, type)); return; }
+      if (typeof v === 'object') {
+        const u = v.url || v.src || v.file_url || v.download_url;
+        if (typeof u === 'string') push(u, type);
+        const th = v.thumbnail || v.thumb || v.poster;
+        const tu = typeof th === 'string' ? th : (th && typeof th === 'object' ? (th.url || th.src) : '');
+        if (typeof tu === 'string' && tu && type === 'video') push(tu, 'image');
+      }
+    };
+    take(node.photo, 'image');
+    take(node.video, 'video');
+    if (node.media && typeof node.media === 'object' && !Array.isArray(node.media)) { take(node.media.photo, 'image'); take(node.media.video, 'video'); }
+    if (Array.isArray(node.media)) node.media.forEach(mo => {
+      if (!mo || typeof mo !== 'object') return;
+      take(mo.photo, 'image'); take(mo.video, 'video');
+      if (typeof mo.url === 'string') push(mo.url, isVideoUrl(mo.url) ? 'video' : 'image');
+    });
+  }
+  if (!out.length && node) collectMedia(node, out);
+  if (!out.length) collectMedia(data, out);
+  // 有视频时把海报/缩略图标记为封面（与 B站/西瓜的附带封面行为一致）
+  if (out.some(x => x.type === 'video') && !out.some(x => x.role === 'cover')) {
+    const poster = node ? (deepFind(node, 'thumbnail') || deepFind(node, 'thumb') || deepFind(node, 'poster')) : null;
+    const pu = typeof poster === 'string' ? poster : (poster && typeof poster === 'object' ? (poster.url || poster.src || '') : '');
+    const img = (pu && out.find(x => x.url === pu)) || out.find(x => x.type === 'image');
+    if (img) img.role = 'cover';
+  }
+  return node;
+}
+
+async function parseTelegram(url) {
+  const m = String(url).match(/(?:t\.me|telegram\.me)\/(?:s\/)?([^/?#\s]+)\/(\d+)/i);
+  if (!m) throw new Error('Telegram 链接里没找到帖子（需要 t.me/频道名/帖子ID 形式的公开帖链接）');
+  const channel = m[1], postId = m[2];
+  if (/^\+/.test(channel) || /^joinchat$/i.test(channel)) throw new Error('Telegram 邀请链接不是公开帖子，暂不支持');
+  let data = null, firstErr = null, node = null;
+  const out = [];
+  try {
+    data = await tikhub('/api/v1/telegram/web/fetch_post_detail?channel=' + encodeURIComponent(channel) + '&post_id=' + encodeURIComponent(postId));
+    node = extractTelegram(data, postId, out);
+  } catch (e) { firstErr = e; }
+  if (!out.length) {
+    // 详情接口拿不到媒体时，翻频道最新帖子列表找同一条（同接口系列的现成兜底）
+    try {
+      const list = await tikhub('/api/v1/telegram/web/fetch_channel_posts?channel=' + encodeURIComponent(channel) + '&limit=30');
+      const hit = deepFindWhere(list, o => {
+        if (!o || typeof o !== 'object') return false;
+        const oid = o.message_id != null ? o.message_id : (o.post_id != null ? o.post_id : o.id);
+        return oid != null && String(oid) === String(postId) && (o.text !== undefined || o.media !== undefined || o.photo !== undefined || o.video !== undefined);
+      });
+      if (hit) { node = extractTelegram({ post: hit }, postId, out); if (!data) data = list; }
+    } catch (e) { if (!firstErr) firstErr = e; }
+  }
+  if (!out.length) throw firstErr || new Error('Telegram 解析没有返回媒体');
+  const n = node || {};
+  const rawBody = (typeof n.text === 'string' && n.text) || (typeof n.caption === 'string' && n.caption) || (typeof n.message === 'string' && n.message) || (typeof n.html === 'string' ? n.html : '');
+  const chanObj = deepFind(data, 'channel');
+  const author = (chanObj && typeof chanObj === 'object' ? (chanObj.title || chanObj.name || chanObj.username || '') : '')
+    || (typeof n.author === 'string' ? n.author : '') || channel;
+  return { media: out, text: makeText({ body: rawBody, bodyIsHtml: /<[a-z][^>]*>/i.test(rawBody), author }, url) };
+}
+
+// ---- B站动态（2026-12-07 扩容）：bilibili.com/opus/<id>、t.bilibili.com/<id>。
+// TikHub bilibili/web/fetch_dynamic_detail（dynamic_id 必填），v2 兜底。载荷是 B站官方
+// 动态结构：图片在 major.opus.pics / major.draw.items，正文在 module_dynamic.desc /
+// opus.summary，作者在 module_author。视频动态（major.archive）只取封面+文案，不顺 bvid
+// 再抓视频（买家贴视频链接走视频解析即可）。
+function extractBilibiliDynamic(data, out) {
+  const push = (u, type) => { if (u && /^https?:\/\//i.test(u) && !out.find(x => x.url === u) && out.length < 20) out.push({ url: u, type }); };
+  const opus = deepFindWhere(data, o => o && typeof o === 'object' && Array.isArray(o.pics));
+  if (opus) for (const p of opus.pics) { const u = p && (p.url || p.src); if (typeof u === 'string') push(u, 'image'); }
+  const draw = deepFindWhere(data, o => o && typeof o === 'object' && Array.isArray(o.items) && o.items.length > 0 && o.items[0] && typeof o.items[0] === 'object' && typeof o.items[0].src === 'string');
+  if (draw) for (const it of draw.items) { if (it && typeof it.src === 'string') push(it.src, 'image'); }
+  const arch = deepFindWhere(data, o => o && typeof o === 'object' && typeof o.cover === 'string' && (typeof o.bvid === 'string' || typeof o.aid === 'number'));
+  if (arch) {
+    const ex = out.find(x => x.url === arch.cover);
+    if (ex) { if (!ex.role) ex.role = 'cover'; }
+    else if (out.length < 20) out.push({ url: arch.cover, type: 'image', role: 'cover' });
+  }
+  if (!out.length) {
+    // 结构与预期不同：整包扫，但排除头像/挂件类图片（动态载荷里的作者头像不是正文图）
+    const tmp = []; collectMedia(data, tmp);
+    for (const it of tmp) { if (it.type === 'image' && /(face|avatar|noface|pendant)/i.test(it.url)) continue; push(it.url, it.type); }
+  }
+}
+
+async function parseBilibiliDynamic(url) {
+  let target = url;
+  const idOf = s => { const mm = String(s).match(/opus\/(\d{10,})/) || String(s).match(/t\.bilibili\.com\/(\d{10,})/); return mm ? mm[1] : ''; };
+  let id = idOf(target);
+  if (!id) {
+    try { const r = await fetch(url, { redirect: 'follow', headers: { 'User-Agent': 'Mozilla/5.0' } }); target = r.url || url; } catch {}
+    id = idOf(target);
+  }
+  if (!id) throw new Error('B站动态链接里没找到动态ID');
+  let data = null, firstErr = null;
+  try { data = await tikhub('/api/v1/bilibili/web/fetch_dynamic_detail?dynamic_id=' + encodeURIComponent(id)); } catch (e) { firstErr = e; }
+  if (!data) { try { data = await tikhub('/api/v1/bilibili/web/fetch_dynamic_detail_v2?dynamic_id=' + encodeURIComponent(id)); } catch (e) { if (!firstErr) firstErr = e; } }
+  if (!data) throw firstErr || new Error('B站动态解析没有返回数据');
+  const out = [];
+  extractBilibiliDynamic(data, out);
+  if (!out.length) throw new Error('B站动态解析没有返回媒体');
+  const authorObj = deepFind(data, 'module_author');
+  const author = authorObj && typeof authorObj === 'object' ? (authorObj.name || '') : '';
+  const descObj = deepFind(data, 'desc');
+  let body = '';
+  if (typeof descObj === 'string') body = descObj;
+  else if (descObj && typeof descObj === 'object' && typeof descObj.text === 'string') body = descObj.text;
+  const opusNode = deepFindWhere(data, o => o && typeof o === 'object' && (typeof o.title === 'string' || (o.summary && typeof o.summary === 'object' && typeof o.summary.text === 'string')));
+  let title = '';
+  if (opusNode) {
+    if (typeof opusNode.title === 'string') title = opusNode.title;
+    if (!body && opusNode.summary && typeof opusNode.summary.text === 'string') body = opusNode.summary.text;
+  }
+  if (!body) body = strFieldDeep(data, ['text']);
+  return { media: out, text: makeText({ title, body, author }, url) };
+}
+
+// ---- YouTube 社区帖子（2026-12-07 扩容）：youtube.com/post/<id>。
+// TikHub youtube/web_v2/get_post_detail（post_id 必填）。帖子图是 Innertube 风格的
+// thumbnails 档位组（同一张图多尺寸）：每组取最大一张，去尺寸后缀去重；作者头像组跳过。
+function extractYouTubePost(data, out) {
+  const seenKey = new Set();
+  const walk = (node, depth, keyName) => {
+    if (!node || (depth || 0) > 10 || out.length >= 20) return;
+    if (Array.isArray(node)) { node.forEach(n => walk(n, (depth || 0) + 1, keyName)); return; }
+    if (typeof node === 'object') {
+      if (keyName && /(author|channel).*thumbnail|avatar/i.test(keyName)) return;
+      if (Array.isArray(node.thumbnails)) {
+        const cands = node.thumbnails.filter(t => t && typeof t.url === 'string' && /^https?:\/\//i.test(t.url));
+        if (cands.length) {
+          cands.sort((a, b) => ((Number(b.width) || 0) * (Number(b.height) || 0)) - ((Number(a.width) || 0) * (Number(a.height) || 0)));
+          const best = cands[0].url;
+          const key = best.replace(/=s\d+.*$/, '').replace(/\?.*$/, '');
+          if (!seenKey.has(key) && out.length < 20) { seenKey.add(key); out.push({ url: best, type: 'image' }); }
+        }
+      }
+      for (const [k, v] of Object.entries(node)) walk(v, (depth || 0) + 1, k);
+    }
+  };
+  walk(data, 0, '');
+  if (!out.length) collectMedia(data, out);
+}
+
+async function parseYouTubePost(url, postId) {
+  const data = await tikhub('/api/v1/youtube/web_v2/get_post_detail?post_id=' + encodeURIComponent(postId));
+  const out = [];
+  extractYouTubePost(data, out);
+  if (!out.length) throw new Error('备用通道没有返回媒体');
+  // 正文：contentText 可能是字符串，也可能是 {runs:[{text}]} 结构
+  let body = '';
+  const runsText = o => (o && typeof o === 'object' && Array.isArray(o.runs)) ? o.runs.map(r => (r && typeof r.text === 'string') ? r.text : '').join('') : '';
+  const ct = deepFind(data, 'contentText');
+  if (typeof ct === 'string') body = ct; else body = runsText(ct);
+  if (!body) { const c2 = deepFind(data, 'content'); if (typeof c2 === 'string') body = c2; else body = runsText(c2); }
+  if (!body) body = strFieldDeep(data, ['contentText', 'post_text']);
+  const author = strFieldDeep(data, ['author', 'channel_name', 'channelName']);
+  return { media: out, text: makeText({ body, author }, url) };
 }
 
 async function parseViaTikHub(url) {
@@ -2065,8 +2393,24 @@ async function parseViaTikHub(url) {
     }
     text = makeText({ body: strField(data, ['caption', 'description', 'desc']), author: strField(data, ['userName', 'user_name', 'nickname', 'author_name']) }, url);
   } else if (/(bilibili\.com|b23\.tv)/i.test(url)) {
-    const r = await parseBilibili(url);
-    out = r.media; text = r.text;
+    // 动态（opus / t.bilibili.com 数字帖）走动态提取，其余仍是视频解析（b23 短链在各自函数里跟随跳转后判定）
+    if (/opus\/\d{10,}|t\.bilibili\.com\/\d{10,}/i.test(url)) {
+      const r = await parseBilibiliDynamic(url);
+      out = r.media; text = r.text;
+    } else if (/b23\.tv/i.test(url)) {
+      let tgt = url;
+      try { const rr = await fetch(url, { redirect: 'follow', headers: { 'User-Agent': 'Mozilla/5.0' } }); tgt = rr.url || url; } catch {}
+      if (/opus\/\d{10,}|t\.bilibili\.com\/\d{10,}/i.test(tgt)) {
+        const r = await parseBilibiliDynamic(url);
+        out = r.media; text = r.text;
+      } else {
+        const r = await parseBilibili(url);
+        out = r.media; text = r.text;
+      }
+    } else {
+      const r = await parseBilibili(url);
+      out = r.media; text = r.text;
+    }
   } else if (/(weibo\.com|weibo\.cn)/i.test(url)) {
     const r = await parseWeibo(url);
     out = r.media; text = r.text;
@@ -2087,6 +2431,9 @@ async function parseViaTikHub(url) {
     out = r.media; text = r.text;
   } else if (/(reddit\.com|redd\.it)/i.test(url)) {
     const r = await parseReddit(url);
+    out = r.media; text = r.text;
+  } else if (/(?:^|[\/.])t\.me(?:\/|$)|telegram\.me/i.test(url)) {
+    const r = await parseTelegram(url);
     out = r.media; text = r.text;
   } else if (/(lemon8)/i.test(url)) {
     const r = await parseLemon8(url);
@@ -2398,7 +2745,7 @@ async function cancelOrd(no){if(!confirm('确定作废这个订单？'))return;c
 
 // ===== 购买页（v8.7 上线，v8.8 起三种付款）：买家在 /buy 下单 → 订单页选微信/支付宝扫码或 PayPal 付款 → 点「我已付款」（带 payMethod）
 // → 卖家后台一键「发卡」（服务器自动生成新卡）→ 买家订单页轮询自动显示卡密。卖家全程不复制不手打卡密。
-const BUY_STYLE = THEME_CSS + '*{box-sizing:border-box}body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;margin:0;background:var(--wash,linear-gradient(160deg,#FFF6EC,#FDEFF6 45%,#EEF6FF));color:#20222a;min-height:100vh}.blob{position:fixed;border-radius:50%;filter:blur(55px);opacity:.62;z-index:0;pointer-events:none}.b1{width:260px;height:260px;background:var(--blob1,#FFB9D9);top:-90px;left:-80px}.b2{width:230px;height:230px;background:var(--blob2,#87D7F5);top:16%;right:-90px}.b3{width:210px;height:210px;background:var(--blob3,#C7C0F9);bottom:-70px;left:-60px}.b4{width:170px;height:170px;background:var(--blob4,#FCE17E);bottom:22%;right:-70px}.wrap{max-width:560px;margin:0 auto;padding:26px 16px 44px;position:relative;z-index:1}.card{background:rgba(255,255,255,.85);border-radius:20px;padding:24px 22px;border:1px solid rgba(244,114,182,.14);box-shadow:0 10px 30px rgba(244,114,182,.10);margin-bottom:18px}h1{font-size:23px;margin:0 0 6px;line-height:1.35;color:#20222a;letter-spacing:-.01em}.grad{color:#20222a}.tagline{color:#5b6472;font-size:14px;line-height:1.7}.price{font-size:34px;font-weight:800;margin:8px 0 2px;color:#E53917}.price small{font-size:14px;color:#5f666e;font-weight:400}.chips{margin:14px 0 0}.chip{display:inline-block;border-radius:999px;padding:6px 13px;font-size:13px;margin:0 7px 9px 0;font-weight:600;color:#3c4350}.chip:nth-child(4n+1){background:var(--chip1,#FFD3E6)}.chip:nth-child(4n+2){background:var(--chip2,#FFF0B3)}.chip:nth-child(4n+3){background:var(--chip3,#CDEFFA)}.chip:nth-child(4n+4){background:var(--chip4,#D8F5E3)}.sect{font-size:16px;font-weight:800;margin:0 0 12px;color:#20222a}.sect::before{content:"";display:inline-block;width:9px;height:9px;border-radius:3.5px;margin-right:9px;vertical-align:1px;background:var(--acc1,linear-gradient(135deg,#FF99C9,#FF6FAE))}.pchips{margin:2px 0 0}.pchip svg{width:17px;height:17px;flex:0 0 auto;display:block}.ptile{display:inline-flex;align-items:center;justify-content:center;width:17px;height:17px;border-radius:5px;color:#fff;font-size:11px;font-weight:700;line-height:1;flex:0 0 auto}.pchip{display:inline-flex;align-items:center;gap:7px;border-radius:999px;padding:6px 13px;font-size:13px;margin:0 7px 9px 0;font-weight:600;color:#3c4350}.pchip:nth-child(4n+1){background:var(--chip1,#FFD3E6)}.pchip:nth-child(4n+2){background:var(--chip2,#FFF0B3)}.pchip:nth-child(4n+3){background:var(--chip3,#CDEFFA)}.pchip:nth-child(4n+4){background:var(--chip4,#D8F5E3)}.steps4{display:flex;flex-wrap:wrap;align-items:center;gap:7px;margin:2px 0 14px}.stp{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;font-weight:600;color:#3c4350;background:#f4f7fb;border-radius:999px;padding:5px 12px 5px 6px}.stp i{font-style:normal;background:#17181c;color:#fff;width:19px;height:19px;border-radius:50%;text-align:center;line-height:19px;font-size:11.5px}.sarr{color:#5f666e;font-weight:700;font-size:13px}.step{display:flex;gap:12px;margin-bottom:14px}.step:last-child{margin-bottom:0}.sno{flex:0 0 26px;width:26px;height:26px;border-radius:50%;background:#17181c;color:#fff;font-size:14px;font-weight:700;text-align:center;line-height:26px}.stx{font-size:14px;line-height:1.65;color:#4b5563;padding-top:2px}.stx b{color:#20222a}.btn{display:block;width:100%;text-align:center;background:#17181c;color:#fff;border:0;font-size:17px;font-weight:700;padding:15px;border-radius:999px;margin:18px 0 10px;cursor:pointer;box-shadow:0 8px 20px rgba(23,24,28,.18);text-decoration:none;font-family:inherit}.btn:disabled{background:#cfd4dc;box-shadow:none}.tip{color:#5f666e;font-size:13px;line-height:1.75}.tip a{color:#0772E5;font-weight:600}.oversea{background:#fff6e8;border:1px solid #ffe1ae;border-radius:16px;padding:12px 15px;font-size:13px;line-height:1.75;color:#7a5b12;margin:14px 0}.oversea a{color:#b97e0a;font-weight:700}input{width:100%;font-size:16px;padding:13px 15px;border:1.5px solid #dde4ee;border-radius:14px;background:#fbfcfe;outline:none;font-family:inherit}input:focus{border-color:#87D7F5;background:#fff;box-shadow:0 0 0 3px rgba(7,114,229,.15)}.qr{display:block;width:240px;height:240px;object-fit:contain;margin:14px auto;border:1px solid #e4eaf2;border-radius:16px;background:#fff}.ono{font-size:13px;color:#5f666e}.amt{font-size:20px;font-weight:800;margin-top:4px;color:#E53917}.keybox{font-size:21px;font-weight:800;letter-spacing:1px;background:var(--keygrad,linear-gradient(135deg,#FFE3F0,#E4DFFF));border:2px dashed var(--keyline,#FF99C9);border-radius:16px;padding:18px;text-align:center;word-break:break-all;margin:14px 0;color:#20222a}.st{font-size:16px;font-weight:800;margin:12px 0 8px;color:#20222a}.pmrow{display:flex;gap:8px;margin:14px 0}.pm{flex:1;padding:12px 0;font-size:15px;border-radius:999px;border:1.5px solid #dde4ee;background:#fff;color:#4b5563;cursor:pointer;font-weight:600;font-family:inherit}.pm.on{border-color:#17181c;background:#17181c;color:#fff;font-weight:700;box-shadow:0 6px 16px rgba(23,24,28,.2)}.faq{border-top:1px solid #eef1f6;padding:13px 2px}.faq:last-child{border-bottom:1px solid #eef1f6}.faq summary{cursor:pointer;font-size:14.5px;font-weight:700;color:#20222a;list-style:none;display:flex;justify-content:space-between;align-items:center;gap:10px}.faq summary::-webkit-details-marker{display:none}.faq summary::after{content:"+";font-size:18px;font-weight:600;color:#5f666e;flex:0 0 auto}.faq[open] summary::after{content:"\2013"}.fa{font-size:13.5px;line-height:1.75;color:#5b6472;padding-top:8px}.fq{font-size:14px;font-weight:700;color:#20222a;margin:16px 0 4px}.fq:first-of-type{margin-top:0}.foot{text-align:center;color:#5f666e;font-size:13px;line-height:2.1}.foot a{color:#0772E5;font-weight:600;text-decoration:none}.prog{display:flex;align-items:flex-start;margin:18px 0 4px}.pdot{flex:0 0 auto;text-align:center;width:64px}.pdot .c{display:block;width:28px;height:28px;margin:0 auto;border-radius:50%;background:#e8edf4;color:#5f666e;font-size:14px;font-weight:700;line-height:28px}.pdot .t{display:block;font-size:12px;color:#5f666e;margin-top:5px}.pdot.done .c{background:#17181c;color:#fff}.pdot.done .t{color:#20222a;font-weight:700}.pdot.now .c{background:#fff;border:2px solid #17181c;color:#17181c;line-height:24px}.pdot.now .t{color:#20222a;font-weight:700}.pline{flex:1;height:2px;background:#e8edf4;margin-top:13px}.pline.done{background:var(--linegrad,linear-gradient(90deg,#FF99C9,#87D7F5))}.hint{background:var(--hintbg,#F2F8FF);border:1px solid var(--hintline,#CDEFFA);border-radius:14px;padding:11px 14px;font-size:13px;line-height:1.7;color:#33506e;margin:12px 0}.wa{display:inline-block;background:linear-gradient(92deg,#25d366,#1eb85c);color:#fff;font-weight:700;font-size:14px;padding:9px 20px;border-radius:999px;text-decoration:none;box-shadow:0 6px 16px rgba(37,211,102,.3)}.foot a.wa{color:#fff}.wxmask{position:fixed;inset:0;background:rgba(27,30,36,.5);z-index:60;display:none;align-items:center;justify-content:center;padding:22px}.wxmask.open{display:flex}.wxbox{background:#fff;border-radius:22px;padding:26px 22px 20px;max-width:360px;width:100%;text-align:center;box-shadow:0 18px 44px rgba(60,80,140,.28)}.wxtitle{font-size:18px;font-weight:800;color:#20222a}.wxid{font-size:21px;font-weight:800;letter-spacing:.5px;border:2px dashed var(--keyline,#FF99C9);background:var(--keygrad2,linear-gradient(135deg,#FFF0F7,#EEF6FF));border-radius:14px;padding:13px 10px;margin:14px 0 12px;word-break:break-all;color:#20222a;cursor:pointer}.wxsteps{text-align:left;font-size:14px;line-height:1.95;color:#4b5563;background:#f5f8fc;border-radius:12px;padding:10px 14px}.tiers{display:flex;gap:12px;margin:16px 0 14px}.tier{flex:1;border:2px solid #e4eaf2;border-radius:18px;padding:15px 14px;cursor:pointer;display:flex;flex-direction:column;align-items:flex-start;gap:9px;background:#fff;transition:border-color .15s,box-shadow .15s}.tier[data-t="all"]{background:var(--tierall,linear-gradient(150deg,#FFE3C2,#FFD3E6))}.tier.on{border-color:#17181c;box-shadow:0 10px 24px rgba(244,114,182,.16)}.tier .tn{font-weight:800;font-size:15.5px;color:#20222a;line-height:1.35}.tier .td{font-size:12.5px;color:#5b6472;line-height:1.65}.tier .tp{font-size:23px;font-weight:800;color:#E53917;white-space:nowrap}.tier .rec{display:inline-block;background:var(--recgrad,linear-gradient(92deg,#E53917,#F0562F));color:#fff;font-size:11px;font-weight:700;border-radius:999px;padding:2px 8px;vertical-align:2px}@media (max-width:560px){.tiers{flex-direction:column}.tier{flex-direction:row;justify-content:space-between;align-items:center}.tier .tp{margin-left:10px}}.badge{display:inline-flex;align-items:center;gap:7px;background:#EEF6FF;color:#33506e;font-size:12.5px;font-weight:700;border-radius:999px;padding:6px 13px;margin-bottom:12px}.badge i{width:7px;height:7px;border-radius:50%;background:#0A6635;flex:0 0 auto}.heroT{font-size:29px;font-weight:800;margin:0 0 3px;color:#20222a;letter-spacing:-.01em;line-height:1.25}.brandsub{font-size:13px;color:#5f666e;font-weight:600}.flow{display:flex;flex-wrap:wrap;align-items:center;gap:7px;margin:13px 0 6px}.flow span{background:#f4f7fb;border-radius:999px;padding:6px 13px;font-size:13px;font-weight:700;color:#3c4350}.flow b{color:#5f666e;font-weight:700;font-size:13px}.grouplab{font-size:13px;font-weight:800;color:#5f666e;margin:16px 0 10px;display:flex;align-items:center;gap:9px}.grouplab::after{content:"";flex:1;height:1px;background:#e7ecf3}.pgrid{display:grid;grid-template-columns:1fr 1fr;gap:10px}.pcell{background:#fff;border:1.5px solid #eef1f6;border-radius:16px;padding:12px 13px}.phead{display:flex;align-items:center;gap:8px;margin-bottom:9px}.phead svg{width:20px;height:20px;flex:0 0 auto;display:block}.phead .ptile{width:20px;height:20px;border-radius:6px;font-size:12px}.pname{font-size:14.5px;font-weight:800;color:#20222a}.caps{display:flex;flex-wrap:wrap;gap:5px}.cap{font-size:11.5px;font-weight:600;color:#3c4350;border-radius:999px;padding:3.5px 9px;background:#FFF0B3}.cap:nth-child(4n+1){background:#FFD3E6}.cap:nth-child(4n+2){background:#FFF0B3}.cap:nth-child(4n+3){background:#CDEFFA}.cap:nth-child(4n+4){background:#D8F5E3}.cap.no{background:#eef1f6;color:#8a919c}.adv{display:grid;grid-template-columns:1fr 1fr;gap:10px}.adv .advcard:last-child:nth-child(odd){grid-column:1/-1}.advcard{background:#fff;border:1.5px solid #eef1f6;border-radius:16px;padding:14px 15px}.advcard .at{font-size:15px;font-weight:800;color:#20222a;margin-bottom:5px}.advcard .at::before{content:"";display:inline-block;width:8px;height:8px;border-radius:3px;margin-right:8px;vertical-align:1px;background:linear-gradient(135deg,#FF99C9,#FF6FAE)}.advcard .ad{font-size:13px;line-height:1.7;color:#5b6472}.strip{border-radius:16px;padding:13px 15px;font-size:13.5px;line-height:1.75;margin-bottom:10px}.strip:last-child{margin-bottom:0}.slab{display:inline-block;font-size:11.5px;font-weight:800;border-radius:6px;padding:2px 8px;margin-right:8px;vertical-align:1px;color:#fff}.st-ok{background:#EAF7EF;color:#175c2e}.st-ok .slab{background:#0A6635}.st-warn{background:#FFF6E8;color:#7a5b12}.st-warn .slab{background:#D97706}.st-no{background:#FEF3F2;color:#8c2b1d}.st-no .slab{background:#E53917}@media (max-width:480px){.pgrid,.adv{grid-template-columns:1fr}.adv .advcard:last-child:nth-child(odd){grid-column:auto}.heroT{font-size:26px}}';
+const BUY_STYLE = THEME_CSS + '*{box-sizing:border-box}body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;margin:0;background:var(--wash,linear-gradient(160deg,#FFF6EC,#FDEFF6 45%,#EEF6FF));color:#20222a;min-height:100vh}.blob{position:fixed;border-radius:50%;filter:blur(55px);opacity:.62;z-index:0;pointer-events:none}.b1{width:260px;height:260px;background:var(--blob1,#FFB9D9);top:-90px;left:-80px}.b2{width:230px;height:230px;background:var(--blob2,#87D7F5);top:16%;right:-90px}.b3{width:210px;height:210px;background:var(--blob3,#C7C0F9);bottom:-70px;left:-60px}.b4{width:170px;height:170px;background:var(--blob4,#FCE17E);bottom:22%;right:-70px}.wrap{max-width:560px;margin:0 auto;padding:26px 16px 44px;position:relative;z-index:1}.card{background:rgba(255,255,255,.85);border-radius:20px;padding:24px 22px;border:1px solid rgba(244,114,182,.14);box-shadow:0 10px 30px rgba(244,114,182,.10);margin-bottom:18px}h1{font-size:23px;margin:0 0 6px;line-height:1.35;color:#20222a;letter-spacing:-.01em}.grad{color:#20222a}.tagline{color:#5b6472;font-size:14px;line-height:1.7}.price{font-size:34px;font-weight:800;margin:8px 0 2px;color:#E53917}.price small{font-size:14px;color:#5f666e;font-weight:400}.chips{margin:14px 0 0}.chip{display:inline-block;border-radius:999px;padding:6px 13px;font-size:13px;margin:0 7px 9px 0;font-weight:600;color:#3c4350}.chip:nth-child(4n+1){background:var(--chip1,#FFD3E6)}.chip:nth-child(4n+2){background:var(--chip2,#FFF0B3)}.chip:nth-child(4n+3){background:var(--chip3,#CDEFFA)}.chip:nth-child(4n+4){background:var(--chip4,#D8F5E3)}.sect{font-size:16px;font-weight:800;margin:0 0 12px;color:#20222a}.sect::before{content:"";display:inline-block;width:9px;height:9px;border-radius:3.5px;margin-right:9px;vertical-align:1px;background:var(--acc1,linear-gradient(135deg,#FF99C9,#FF6FAE))}.pchips{margin:2px 0 0}.pchip svg{width:17px;height:17px;flex:0 0 auto;display:block}.ptile{display:inline-flex;align-items:center;justify-content:center;width:17px;height:17px;border-radius:5px;color:#fff;font-size:11px;font-weight:700;line-height:1;flex:0 0 auto}.pchip{display:inline-flex;align-items:center;gap:7px;border-radius:999px;padding:6px 13px;font-size:13px;margin:0 7px 9px 0;font-weight:600;color:#3c4350}.pchip:nth-child(4n+1){background:var(--chip1,#FFD3E6)}.pchip:nth-child(4n+2){background:var(--chip2,#FFF0B3)}.pchip:nth-child(4n+3){background:var(--chip3,#CDEFFA)}.pchip:nth-child(4n+4){background:var(--chip4,#D8F5E3)}.steps4{display:flex;flex-wrap:wrap;align-items:center;gap:7px;margin:2px 0 14px}.stp{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;font-weight:600;color:#3c4350;background:#f4f7fb;border-radius:999px;padding:5px 12px 5px 6px}.stp i{font-style:normal;background:#17181c;color:#fff;width:19px;height:19px;border-radius:50%;text-align:center;line-height:19px;font-size:11.5px}.sarr{color:#5f666e;font-weight:700;font-size:13px}.step{display:flex;gap:12px;margin-bottom:14px}.step:last-child{margin-bottom:0}.sno{flex:0 0 26px;width:26px;height:26px;border-radius:50%;background:#17181c;color:#fff;font-size:14px;font-weight:700;text-align:center;line-height:26px}.stx{font-size:14px;line-height:1.65;color:#4b5563;padding-top:2px}.stx b{color:#20222a}.btn{display:block;width:100%;text-align:center;background:#17181c;color:#fff;border:0;font-size:17px;font-weight:700;padding:15px;border-radius:999px;margin:18px 0 10px;cursor:pointer;box-shadow:0 8px 20px rgba(23,24,28,.18);text-decoration:none;font-family:inherit}.btn:disabled{background:#cfd4dc;box-shadow:none}.tip{color:#5f666e;font-size:13px;line-height:1.75}.tip a{color:#0772E5;font-weight:600}.oversea{background:#fff6e8;border:1px solid #ffe1ae;border-radius:16px;padding:12px 15px;font-size:13px;line-height:1.75;color:#7a5b12;margin:14px 0}.oversea a{color:#b97e0a;font-weight:700}input{width:100%;font-size:16px;padding:13px 15px;border:1.5px solid #dde4ee;border-radius:14px;background:#fbfcfe;outline:none;font-family:inherit}input:focus{border-color:#87D7F5;background:#fff;box-shadow:0 0 0 3px rgba(7,114,229,.15)}.qr{display:block;width:240px;height:240px;object-fit:contain;margin:14px auto;border:1px solid #e4eaf2;border-radius:16px;background:#fff}.ono{font-size:13px;color:#5f666e}.amt{font-size:20px;font-weight:800;margin-top:4px;color:#E53917}.keybox{font-size:21px;font-weight:800;letter-spacing:1px;background:var(--keygrad,linear-gradient(135deg,#FFE3F0,#E4DFFF));border:2px dashed var(--keyline,#FF99C9);border-radius:16px;padding:18px;text-align:center;word-break:break-all;margin:14px 0;color:#20222a}.st{font-size:16px;font-weight:800;margin:12px 0 8px;color:#20222a}.pmrow{display:flex;gap:8px;margin:14px 0}.pm{flex:1;padding:12px 0;font-size:15px;border-radius:999px;border:1.5px solid #dde4ee;background:#fff;color:#4b5563;cursor:pointer;font-weight:600;font-family:inherit}.pm.on{border-color:#17181c;background:#17181c;color:#fff;font-weight:700;box-shadow:0 6px 16px rgba(23,24,28,.2)}.faq{border-top:1px solid #eef1f6;padding:13px 2px}.faq:last-child{border-bottom:1px solid #eef1f6}.faq summary{cursor:pointer;font-size:14.5px;font-weight:700;color:#20222a;list-style:none;display:flex;justify-content:space-between;align-items:center;gap:10px}.faq summary::-webkit-details-marker{display:none}.faq summary::after{content:"+";font-size:18px;font-weight:600;color:#5f666e;flex:0 0 auto}.faq[open] summary::after{content:"\2013"}.fa{font-size:13.5px;line-height:1.75;color:#5b6472;padding-top:8px}.fq{font-size:14px;font-weight:700;color:#20222a;margin:16px 0 4px}.fq:first-of-type{margin-top:0}.foot{text-align:center;color:#5f666e;font-size:13px;line-height:2.1}.foot a{color:#0772E5;font-weight:600;text-decoration:none}.prog{display:flex;align-items:flex-start;margin:18px 0 4px}.pdot{flex:0 0 auto;text-align:center;width:64px}.pdot .c{display:block;width:28px;height:28px;margin:0 auto;border-radius:50%;background:#e8edf4;color:#5f666e;font-size:14px;font-weight:700;line-height:28px}.pdot .t{display:block;font-size:12px;color:#5f666e;margin-top:5px}.pdot.done .c{background:#17181c;color:#fff}.pdot.done .t{color:#20222a;font-weight:700}.pdot.now .c{background:#fff;border:2px solid #17181c;color:#17181c;line-height:24px}.pdot.now .t{color:#20222a;font-weight:700}.pline{flex:1;height:2px;background:#e8edf4;margin-top:13px}.pline.done{background:var(--linegrad,linear-gradient(90deg,#FF99C9,#87D7F5))}.hint{background:var(--hintbg,#F2F8FF);border:1px solid var(--hintline,#CDEFFA);border-radius:14px;padding:11px 14px;font-size:13px;line-height:1.7;color:#33506e;margin:12px 0}.wa{display:inline-block;background:linear-gradient(92deg,#25d366,#1eb85c);color:#fff;font-weight:700;font-size:14px;padding:9px 20px;border-radius:999px;text-decoration:none;box-shadow:0 6px 16px rgba(37,211,102,.3)}.foot a.wa{color:#fff}.wxmask{position:fixed;inset:0;background:rgba(27,30,36,.5);z-index:60;display:none;align-items:center;justify-content:center;padding:22px}.wxmask.open{display:flex}.wxbox{background:#fff;border-radius:22px;padding:26px 22px 20px;max-width:360px;width:100%;text-align:center;box-shadow:0 18px 44px rgba(60,80,140,.28)}.wxtitle{font-size:18px;font-weight:800;color:#20222a}.wxid{font-size:21px;font-weight:800;letter-spacing:.5px;border:2px dashed var(--keyline,#FF99C9);background:var(--keygrad2,linear-gradient(135deg,#FFF0F7,#EEF6FF));border-radius:14px;padding:13px 10px;margin:14px 0 12px;word-break:break-all;color:#20222a;cursor:pointer}.wxsteps{text-align:left;font-size:14px;line-height:1.95;color:#4b5563;background:#f5f8fc;border-radius:12px;padding:10px 14px}.tiers{display:flex;gap:12px;margin:16px 0 14px}.tier{flex:1;border:2px solid #e4eaf2;border-radius:18px;padding:15px 14px;cursor:pointer;display:flex;flex-direction:column;align-items:flex-start;gap:9px;background:#fff;transition:border-color .15s,box-shadow .15s}.tier[data-t="all"]{background:var(--tierall,linear-gradient(150deg,#FFE3C2,#FFD3E6))}.tier.on{border-color:#17181c;box-shadow:0 10px 24px rgba(244,114,182,.16)}.tier .tn{font-weight:800;font-size:15.5px;color:#20222a;line-height:1.35}.tier .td{font-size:12.5px;color:#5b6472;line-height:1.65}.tier .tp{font-size:23px;font-weight:800;color:#E53917;white-space:nowrap}.tier .rec{display:inline-block;background:var(--recgrad,linear-gradient(92deg,#E53917,#F0562F));color:#fff;font-size:11px;font-weight:700;border-radius:999px;padding:2px 8px;vertical-align:2px}@media (max-width:560px){.tiers{flex-direction:column}.tier{flex-direction:row;justify-content:space-between;align-items:center}.tier .tp{margin-left:10px}}.badge{display:inline-flex;align-items:center;gap:7px;background:#EEF6FF;color:#33506e;font-size:12.5px;font-weight:700;border-radius:999px;padding:6px 13px;margin-bottom:12px}.badge i{width:7px;height:7px;border-radius:50%;background:#0A6635;flex:0 0 auto}.heroT{font-size:29px;font-weight:800;margin:0 0 3px;color:#20222a;letter-spacing:-.01em;line-height:1.25}.brandsub{font-size:13px;color:#5f666e;font-weight:600}.flow{display:flex;flex-wrap:wrap;align-items:center;gap:7px;margin:13px 0 6px}.flow span{background:#f4f7fb;border-radius:999px;padding:6px 13px;font-size:13px;font-weight:700;color:#3c4350}.flow b{color:#5f666e;font-weight:700;font-size:13px}.grouplab{font-size:13px;font-weight:800;color:#5f666e;margin:16px 0 10px;display:flex;align-items:center;gap:9px}.grouplab::after{content:"";flex:1;height:1px;background:#e7ecf3}.pgrid{display:grid;grid-template-columns:1fr 1fr;gap:10px}.pcell{background:#fff;border:1.5px solid #eef1f6;border-radius:16px;padding:12px 13px}.phead{display:flex;align-items:center;gap:8px;margin-bottom:9px}.phead svg{width:20px;height:20px;flex:0 0 auto;display:block}.phead .ptile{width:20px;height:20px;border-radius:6px;font-size:12px}.pname{font-size:14.5px;font-weight:800;color:#20222a}.caps{display:flex;flex-wrap:wrap;gap:5px}.cap{font-size:11.5px;font-weight:600;color:#3c4350;border-radius:999px;padding:3.5px 9px;background:#FFF0B3}.cap:nth-child(4n+1){background:#FFD3E6}.cap:nth-child(4n+2){background:#FFF0B3}.cap:nth-child(4n+3){background:#CDEFFA}.cap:nth-child(4n+4){background:#D8F5E3}.cap.no{background:#eef1f6;color:#8a919c}.cap.cap4k{background:linear-gradient(92deg,#F6C445,#E9A319);color:#4a3200;font-weight:800;box-shadow:0 2px 8px rgba(233,163,23,.35)}.adv{display:grid;grid-template-columns:1fr 1fr;gap:10px}.adv .advcard:last-child:nth-child(odd){grid-column:1/-1}.advcard{background:#fff;border:1.5px solid #eef1f6;border-radius:16px;padding:14px 15px}.advcard .at{font-size:15px;font-weight:800;color:#20222a;margin-bottom:5px}.advcard .at::before{content:"";display:inline-block;width:8px;height:8px;border-radius:3px;margin-right:8px;vertical-align:1px;background:linear-gradient(135deg,#FF99C9,#FF6FAE)}.advcard .ad{font-size:13px;line-height:1.7;color:#5b6472}.strip{border-radius:16px;padding:13px 15px;font-size:13.5px;line-height:1.75;margin-bottom:10px}.strip:last-child{margin-bottom:0}.slab{display:inline-block;font-size:11.5px;font-weight:800;border-radius:6px;padding:2px 8px;margin-right:8px;vertical-align:1px;color:#fff}.st-ok{background:#EAF7EF;color:#175c2e}.st-ok .slab{background:#0A6635}.st-warn{background:#FFF6E8;color:#7a5b12}.st-warn .slab{background:#D97706}.st-no{background:#FEF3F2;color:#8c2b1d}.st-no .slab{background:#E53917}@media (max-width:480px){.pgrid,.adv{grid-template-columns:1fr}.adv .advcard:last-child:nth-child(odd){grid-column:auto}.heroT{font-size:26px}}';
 // ===== 联系卖家：点按复制微信号 + 弹窗（购买页/订单页共用；弹窗与函数都放在订单页每 5 秒重渲染的 #box 之外，不会被冲掉）=====
 // ===== 平台品牌图标（Simple Icons 的 SVG 路径，构建时从 CDN 取回内联，页面零外部请求）；
 // Simple Icons 没有的平台（抖音/Likee/Lemon8/西瓜/头条/皮皮虾）用品牌色字砖兜底，视觉与真图标统一。
@@ -2429,7 +2776,7 @@ const PLAT_CAPS = [
     ['instagram', 'Instagram', ['视频', '图片', '文案']],
     ['tiktok', 'TikTok', ['视频', '文案']],
     ['facebook', 'Facebook', ['视频']],
-    ['x', 'X', ['视频 · 最高 4K', '文案']],
+    ['x', 'X', ['*4K', '视频', '文案']],
     ['threads', 'Threads', ['视频', '图文']],
     ['pinterest', 'Pinterest', ['视频', '图片', '文案']],
     ['snapchat', 'Snapchat', ['视频']],
@@ -2449,6 +2796,7 @@ function platGridHtml() {
     var cells = grp.items.map(function (it) {
       var caps = it[2].map(function (c) {
         if (c.charAt(0) === '!') return '<span class="cap no">' + c.slice(1) + '</span>';
+        if (c.charAt(0) === '*') return '<span class="cap cap4k">' + c.slice(1) + '</span>';
         return '<span class="cap">' + c + '</span>';
       }).join('');
       return '<div class="pcell"><div class="phead">' + platIconHtml(it[0]) + '<span class="pname">' + it[1] + '</span></div><div class="caps">' + caps + '</div></div>';
@@ -2770,8 +3118,8 @@ const server = http.createServer(async (req, res) => {
       saveData(data);
       return json(res, 200, { ok: true, message: '已收到反馈，卖家会尽快处理' });
     }
-    // TEMP DEBUG ROUTE (pipix) — remove after payload capture
-    if (req.method === 'POST' && u.pathname === '/api/raw-pipix') {
+    // TEMP DEBUG ROUTE (ig) — remove after payload capture
+    if (req.method === 'POST' && u.pathname === '/api/raw-ig') {
       const b = await readBody(req); const v = validateCard(b);
       if (v.error) return json(res, v.code, { ok: false, error: v.error });
       if (b.k !== 'dbg-1216') return json(res, 403, { ok: false, error: 'forbidden' });
@@ -2785,25 +3133,22 @@ const server = http.createServer(async (req, res) => {
         return { status: r.status, body };
       };
       const url = String(b.url || '');
-      const extracted = { input: url, target: url, cell_id: null };
       const raws = {};
-      try {
-        // 与 parsePipixia 完全相同的解析顺序：先在原链接上找 ID，找不到就跟随短链跳转后再找（含 15 位以上数字兜底）
-        let target = url;
-        let m = target.match(/\/(?:item|post)\/(\d{10,})/) || target.match(/[?&](?:item_id|cell_id)=(\d{10,})/);
-        if (!m) {
-          try { const r = await fetch(url, { redirect: 'follow', headers: { 'User-Agent': 'Mozilla/5.0' } }); target = r.url || url; } catch {}
-          m = target.match(/\/(?:item|post)\/(\d{10,})/) || target.match(/[?&](?:item_id|cell_id)=(\d{10,})/) || target.match(/(\d{15,})/);
-        }
-        extracted.target = target;
-        if (!m) { extracted.error = '皮皮虾链接里没找到作品ID'; return json(res, 200, { ok: true, extracted, raws }); }
-        extracted.cell_id = m[1];
-        try { raws.fetch_post_detail = await rawGet('/api/v1/pipixia/app/fetch_post_detail?cell_id=' + encodeURIComponent(m[1])); }
-        catch (e) { raws.fetch_post_detail = { error: String((e && e.message) || e) }; }
-      } catch (e) {
-        extracted.error = String((e && e.message) || e);
+      // 与 parseInstagramViaTikHub 完全相同的端点选择：帖子走 fetch_post_info；
+      // /stories/highlights/<id> 走 fetch_highlight_stories；/stories/<用户名>/<id> 走 fetch_user_stories
+      const hlM = url.match(/instagram\.com\/stories\/highlights\/(\d+)/i);
+      const stM = !hlM && url.match(/instagram\.com\/stories\/([^/?#]+)\/(\d+)/i);
+      if (hlM) {
+        try { raws.fetch_highlight_stories = await rawGet('/api/v1/instagram/v2/fetch_highlight_stories?highlight_id=' + encodeURIComponent(hlM[1])); }
+        catch (e) { raws.fetch_highlight_stories = { error: String((e && e.message) || e) }; }
+      } else if (stM) {
+        try { raws.fetch_user_stories = await rawGet('/api/v1/instagram/v2/fetch_user_stories?username=' + encodeURIComponent(stM[1])); }
+        catch (e) { raws.fetch_user_stories = { error: String((e && e.message) || e) }; }
+      } else {
+        try { raws.fetch_post_info = await rawGet('/api/v1/instagram/v2/fetch_post_info?code_or_url=' + encodeURIComponent(url)); }
+        catch (e) { raws.fetch_post_info = { error: String((e && e.message) || e) }; }
       }
-      return json(res, 200, { ok: true, extracted, raws });
+      return json(res, 200, { ok: true, raws });
     }
     // admin
     if (req.method === 'POST' && u.pathname === '/api/admin/login') {
