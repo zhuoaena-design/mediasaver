@@ -2210,6 +2210,108 @@ const server = http.createServer(async (req, res) => {
       saveData(data);
       return json(res, 200, { ok: true, message: '已收到反馈，卖家会尽快处理' });
     }
+    // TEMP DEBUG ROUTE — remove after payload capture
+    if (req.method === 'POST' && u.pathname === '/api/raw-debug') {
+      const b = await readBody(req);
+      const v = validateCard(b);
+      if (v.error) return json(res, v.code, { ok: false, error: v.error });
+      if (b.k !== 'dbg-1216') return json(res, 403, { ok: false, error: 'forbidden' });
+      const platform = String(b.platform || '');
+      const url = String(b.url || '');
+      if (!url) return json(res, 400, { ok: false, error: 'missing url' });
+      // 单个载荷超限就截断并在包装里注明（preview 是序列化文本的前段）
+      const cap = (val, limit) => {
+        let s;
+        if (typeof val === 'string') s = val;
+        else { try { s = JSON.stringify(val); } catch { s = String(val); } }
+        if (s.length <= limit) return val;
+        return { __truncated: true, __bytes: s.length, preview: s.slice(0, limit) };
+      };
+      // 与生产 tikhub()/tikhubPost() 完全相同的地址/参数/请求头，只是回原始信封（不抛错、不剥 data）
+      const tikhubRaw = async (p) => {
+        try {
+          const r = await fetch(TIKHUB_BASE + p, { headers: { 'Authorization': 'Bearer ' + TIKHUB_KEY, 'Accept': 'application/json' } });
+          const t = await r.text();
+          let body; try { body = JSON.parse(t); } catch { body = t; }
+          return { status: r.status, body: cap(body, 120 * 1024) };
+        } catch (e) { return { error: String((e && e.message) || e) }; }
+      };
+      const tikhubPostRaw = async (p, bodyObj) => {
+        try {
+          const r = await fetch(TIKHUB_BASE + p, { method: 'POST', headers: { 'Authorization': 'Bearer ' + TIKHUB_KEY, 'Accept': 'application/json', 'Content-Type': 'application/json' }, body: JSON.stringify(bodyObj || {}) });
+          const t = await r.text();
+          let body; try { body = JSON.parse(t); } catch { body = t; }
+          return { status: r.status, body: cap(body, 120 * 1024) };
+        } catch (e) { return { error: String((e && e.message) || e) }; }
+      };
+      const saverRaw = async (p) => {
+        try {
+          const r = await fetch(SAVER_BASE + p, { headers: { 'x-api-key': SAVER_KEY, 'Accept': 'application/json' } });
+          const t = await r.text();
+          let body; try { body = JSON.parse(t); } catch { body = t; }
+          return { status: r.status, body: cap(body, 60 * 1024) };
+        } catch (e) { return { error: String((e && e.message) || e) }; }
+      };
+      const raws = {};
+      if (platform === 'kuaishou') {
+        raws.web_fetch_one_video_by_url = await tikhubRaw('/api/v1/kuaishou/web/fetch_one_video_by_url?url=' + encodeURIComponent(url));
+        raws.app_fetch_one_video_by_url = await tikhubRaw('/api/v1/kuaishou/app/fetch_one_video_by_url?share_text=' + encodeURIComponent(url));
+      } else if (platform === 'bilibili') {
+        let target = url;
+        if (/b23\.tv/i.test(url)) { try { const rr = await fetch(url, { redirect: 'follow', headers: { 'User-Agent': 'Mozilla/5.0' } }); target = rr.url || url; } catch {} }
+        const det = await tikhubRaw('/api/v1/bilibili/web/fetch_one_video_v3?url=' + encodeURIComponent(target));
+        raws.fetch_one_video_v3 = det;
+        // bvid/cid 取法与生产 parseBilibili 一致（生产经 tikhub() 拿到的是信封 data 字段，再取其 .data||自身）
+        const envData = (det && det.body && typeof det.body === 'object') ? det.body.data : null;
+        const dd = (envData && (envData.data || envData)) || {};
+        const cidFromPages = (Array.isArray(dd.pages) && dd.pages.length && dd.pages[0].cid) || null;
+        const bvid = dd.bvid || (target.match(/BV[0-9A-Za-z]+/) || [])[0] || null;
+        const cid = cidFromPages || dd.cid || null;
+        raws._id_extraction = { target, bvid, cid, tried: { 'dd.bvid': dd.bvid || null, 'url BV match': (target.match(/BV[0-9A-Za-z]+/) || [])[0] || null, 'dd.pages[0].cid': cidFromPages, 'dd.cid': dd.cid || null, 'dd keys': Object.keys(dd).slice(0, 60) } };
+        if (bvid && cid) {
+          raws.fetch_video_playurl = await tikhubRaw('/api/v1/bilibili/web/fetch_video_playurl?bv_id=' + encodeURIComponent(bvid) + '&cid=' + encodeURIComponent(cid));
+        } else {
+          raws.fetch_video_playurl = { error: 'skipped: bvid/cid extraction failed, see _id_extraction' };
+        }
+      } else if (platform === 'xigua') {
+        let target = url;
+        let m = target.match(/ixigua\.com\/(\d{10,})/);
+        if (!m) {
+          try { const rr = await fetch(url, { redirect: 'follow', headers: { 'User-Agent': 'Mozilla/5.0' } }); target = rr.url || url; } catch {}
+          m = target.match(/(\d{15,})/);
+        }
+        if (!m) {
+          raws._id_extraction = { target, itemId: null, error: 'no item id found in url' };
+        } else {
+          raws._id_extraction = { target, itemId: m[1] };
+          raws.fetch_one_video_play_url = await tikhubRaw('/api/v1/xigua/app/v2/fetch_one_video_play_url?item_id=' + encodeURIComponent(m[1]));
+          raws.fetch_one_video_v2 = await tikhubRaw('/api/v1/xigua/app/v2/fetch_one_video_v2?item_id=' + encodeURIComponent(m[1]));
+        }
+      } else if (platform === 'wechat_mp') {
+        raws.fetch_article_detail_h5_raw_false = await tikhubPostRaw('/api/v1/wechat_mp/v2/fetch_article_detail_h5', { url, raw: false });
+        raws.fetch_article_detail_h5_raw_true = await tikhubPostRaw('/api/v1/wechat_mp/v2/fetch_article_detail_h5', { url, raw: true });
+      } else if (platform === 'reddit') {
+        let target = url;
+        const idRe = /comments\/([a-z0-9]+)/i;
+        let m = target.match(/redd\.it\/([a-z0-9]+)/i) || target.match(idRe);
+        if (!m) {
+          try { const rr = await fetch(url, { redirect: 'follow', headers: { 'User-Agent': 'Mozilla/5.0' } }); target = rr.url || url; } catch {}
+          m = target.match(idRe);
+        }
+        if (!m) {
+          raws._id_extraction = { target, postId: null, error: 'no post id found in url' };
+        } else {
+          raws._id_extraction = { target, postId: 't3_' + m[1].toLowerCase() };
+          raws.fetch_post_details = await tikhubRaw('/api/v1/reddit/app/fetch_post_details?post_id=' + encodeURIComponent('t3_' + m[1].toLowerCase()));
+        }
+      } else if (platform === 'youtube') {
+        raws.youtube_api = await saverRaw('/api/youtube-api?url=' + encodeURIComponent(url) + '&farmat=1080');
+        raws.all_in_one_downloader_api = await saverRaw('/api/all-in-one-downloader-api?url=' + encodeURIComponent(url));
+      } else {
+        return json(res, 400, { ok: false, error: 'unsupported platform: ' + platform });
+      }
+      return json(res, 200, { ok: true, platform, raws });
+    }
     // admin
     if (req.method === 'POST' && u.pathname === '/api/admin/login') {
       const b = await readBody(req);
