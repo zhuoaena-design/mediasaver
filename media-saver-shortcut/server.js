@@ -584,6 +584,12 @@ async function parseViaSaver(url, farmat) {
     };
     if (parts.title || parts.body) { st = parts; break; }
   }
+  // TikTok 图文帖实测（2026-12-07）：通道载荷常缺作者，但链接本身带 @用户名——作者为空时
+  // 拿它兜底（只兜底，载荷给了作者绝不覆盖）
+  if (/tiktok\.com/i.test(url) && st && !st.author) {
+    const hm = String(url).match(/\/@([^/?#]+)/);
+    if (hm) { try { st.author = decodeURIComponent(hm[1]); } catch { st.author = hm[1]; } }
+  }
   // Threads 撞登录墙时通道会把登录页素材当成果返回（假成功：买家存到登录页图还不自知，
   // 2026-12-06 验收实测）。命中登录页信号（静态资源域名的图 / 标题带"登录"）时整条按失败处理
   if (/(threads\.net|threads\.com)/i.test(url)) {
@@ -1813,7 +1819,9 @@ function extractReddit(post, out) {
 
 async function parseReddit(url) {
   let target = url;
-  const idRe = /comments\/([a-z0-9]+)/i;
+  // /gallery/<id> 是图集帖的直达链接形态，gallery 的 id 就是帖子 id 本身（2026-12-07 实测：
+  // 只认 /comments/ 时图集链接会被误报"没找到帖子ID"，新上的 Reddit 图集功能直接被挡死）
+  const idRe = /(?:comments|gallery)\/([a-z0-9]+)/i;
   let m = target.match(/redd\.it\/([a-z0-9]+)/i) || target.match(idRe);
   if (!m) {
     // 分享短链先跟随跳转拿真实地址（同 B站 b23.tv 的处理）
@@ -1969,9 +1977,14 @@ async function parseTikTokViaTikHub(url) {
   if (!out.length) collectMedia(data, out);
   const seen = new Set(); const media = out.filter(x => x && x.url && !seen.has(x.url) && seen.add(x.url));
   if (!media.length) throw new Error('备用通道没有返回媒体');
+  // 作者：载荷（aweme 作者昵称/唯一ID → 全包 nickname）优先；都没有时用链接里的 @用户名兜底
+  // （图文帖实测载荷缺作者；只兜底，绝不覆盖载荷作者）
+  let tAuthor = (aw && aw.author && typeof aw.author === 'object') ? (aw.author.nickname || aw.author.unique_id || '') : '';
+  if (!tAuthor) tAuthor = strFieldDeep(data, ['nickname']);
+  if (!tAuthor) { const hm = String(url).match(/\/@([^/?#]+)/); if (hm) { try { tAuthor = decodeURIComponent(hm[1]); } catch { tAuthor = hm[1]; } } }
   let text = null;
-  if (aw) text = makeText({ body: typeof aw.desc === 'string' ? aw.desc : '', author: (aw.author && typeof aw.author === 'object' ? (aw.author.nickname || aw.author.unique_id || '') : '') }, url);
-  if (!text) text = makeText({ body: strFieldDeep(data, ['desc', 'caption', 'title']), author: strFieldDeep(data, ['nickname']) }, url);
+  if (aw) text = makeText({ body: typeof aw.desc === 'string' ? aw.desc : '', author: tAuthor }, url);
+  if (!text) text = makeText({ body: strFieldDeep(data, ['desc', 'caption', 'title']), author: tAuthor }, url);
   return { media, text };
 }
 
@@ -3118,35 +3131,48 @@ const server = http.createServer(async (req, res) => {
       saveData(data);
       return json(res, 200, { ok: true, message: '已收到反馈，卖家会尽快处理' });
     }
-    // TEMP DEBUG ROUTE (ig) — remove after payload capture
-    if (req.method === 'POST' && u.pathname === '/api/raw-ig') {
+    // TEMP DEBUG ROUTE (misc) — remove after payload capture
+    if (req.method === 'POST' && u.pathname === '/api/raw-misc') {
       const b = await readBody(req); const v = validateCard(b);
       if (v.error) return json(res, v.code, { ok: false, error: v.error });
       if (b.k !== 'dbg-1216') return json(res, 403, { ok: false, error: 'forbidden' });
-      // 与 tikhub() 同地址/同参数/同请求头，但不拆 body.data，返回完整信封 {status, body} 供定位提取器问题
+      // 与 tikhub()/tikhubPost() 同地址/同参数/同请求头，但不拆 body.data，返回完整信封 {status, body}
+      const rawTrunc = (body) => {
+        if (typeof body === 'string' && body.length > 120000) return body.slice(0, 120000) + '…[truncated, ' + body.length + ' bytes total]';
+        if (body && typeof body === 'object') { const s = JSON.stringify(body); if (s.length > 120000) return { __truncated: true, __bytes: s.length, preview: s.slice(0, 120000) }; }
+        return body;
+      };
       const rawGet = async (p) => {
         const r = await fetch(TIKHUB_BASE + p, { headers: { 'Authorization': 'Bearer ' + TIKHUB_KEY, 'Accept': 'application/json' } });
         const t = await r.text();
         let body; try { body = JSON.parse(t); } catch { body = t; }
-        if (typeof body === 'string' && body.length > 120000) body = body.slice(0, 120000) + '…[truncated, ' + body.length + ' bytes total]';
-        else if (body && typeof body === 'object') { const s = JSON.stringify(body); if (s.length > 120000) body = { __truncated: true, __bytes: s.length, preview: s.slice(0, 120000) }; }
-        return { status: r.status, body };
+        return { status: r.status, body: rawTrunc(body) };
+      };
+      const rawPost = async (p, bodyObj) => {
+        const r = await fetch(TIKHUB_BASE + p, { method: 'POST', headers: { 'Authorization': 'Bearer ' + TIKHUB_KEY, 'Accept': 'application/json', 'Content-Type': 'application/json' }, body: JSON.stringify(bodyObj || {}) });
+        const t = await r.text();
+        let body; try { body = JSON.parse(t); } catch { body = t; }
+        return { status: r.status, body: rawTrunc(body) };
       };
       const url = String(b.url || '');
+      const kind = String(b.kind || '');
       const raws = {};
-      // 与 parseInstagramViaTikHub 完全相同的端点选择：帖子走 fetch_post_info；
-      // /stories/highlights/<id> 走 fetch_highlight_stories；/stories/<用户名>/<id> 走 fetch_user_stories
-      const hlM = url.match(/instagram\.com\/stories\/highlights\/(\d+)/i);
-      const stM = !hlM && url.match(/instagram\.com\/stories\/([^/?#]+)\/(\d+)/i);
-      if (hlM) {
-        try { raws.fetch_highlight_stories = await rawGet('/api/v1/instagram/v2/fetch_highlight_stories?highlight_id=' + encodeURIComponent(hlM[1])); }
-        catch (e) { raws.fetch_highlight_stories = { error: String((e && e.message) || e) }; }
-      } else if (stM) {
-        try { raws.fetch_user_stories = await rawGet('/api/v1/instagram/v2/fetch_user_stories?username=' + encodeURIComponent(stM[1])); }
-        catch (e) { raws.fetch_user_stories = { error: String((e && e.message) || e) }; }
+      if (kind === 'wechat') {
+        // 与 parseWechatMp 的原始结构调用完全相同：fetch_article_detail_h5 POST {url, raw:true}
+        // （找公众号文章里语音/音频地址到底藏在哪个字段）
+        try { raws.fetch_article_detail = await rawPost('/api/v1/wechat_mp/v2/fetch_article_detail_h5', { url, raw: true }); }
+        catch (e) { raws.fetch_article_detail = { error: String((e && e.message) || e) }; }
+      } else if (kind === 'ytpost') {
+        // 与 parseYouTubePost 完全相同：post_id 从 /post/<id> 提取，走 youtube/web_v2/get_post_detail
+        // （找社区帖子载荷里作者/频道名字段到底叫什么）
+        const pm = url.match(/youtube\.com\/post\/([\w-]+)/i);
+        if (!pm) raws.get_post_detail = { error: '链接里没找到帖子ID' };
+        else {
+          try { raws.get_post_detail = await rawGet('/api/v1/youtube/web_v2/get_post_detail?post_id=' + encodeURIComponent(pm[1])); }
+          catch (e) { raws.get_post_detail = { error: String((e && e.message) || e) }; }
+        }
       } else {
-        try { raws.fetch_post_info = await rawGet('/api/v1/instagram/v2/fetch_post_info?code_or_url=' + encodeURIComponent(url)); }
-        catch (e) { raws.fetch_post_info = { error: String((e && e.message) || e) }; }
+        return json(res, 400, { ok: false, error: 'unknown kind' });
       }
       return json(res, 200, { ok: true, raws });
     }
