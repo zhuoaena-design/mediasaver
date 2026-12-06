@@ -1403,9 +1403,22 @@ async function parseViaTikHub(url) {
     const r = await parseXiaohongshu(url);
     out = r.media; text = r.text;
   } else if (/(kuaishou\.com|gifshow\.com)/i.test(url)) {
-    const data = await tikhub('/api/v1/kuaishou/app/fetch_one_video_by_url?url=' + encodeURIComponent(url));
-    out = extractKuaishou(data);
-    if (!out.length) collectMedia(data, out);
+    // 2026-12-06 修：app 版 fetch_one_video_by_url 的必填参数是 share_text 不是 url——旧代码传 url，
+    // TikHub 直接回 HTTP 422，快手从来没通过（此前未拿真链接验过）。改走 web 版（参数就叫 url），
+    // 取不到媒体再回落 app 版（share_text 传链接本身）。
+    let data = null;
+    try { data = await tikhub('/api/v1/kuaishou/web/fetch_one_video_by_url?url=' + encodeURIComponent(url)); } catch {}
+    out = data ? extractKuaishou(data) : [];
+    if (!out.length && data) collectMedia(data, out);
+    if (!out.length) {
+      let data2 = null;
+      try { data2 = await tikhub('/api/v1/kuaishou/app/fetch_one_video_by_url?share_text=' + encodeURIComponent(url)); } catch {}
+      if (data2) {
+        const out2 = extractKuaishou(data2);
+        if (!out2.length) collectMedia(data2, out2);
+        if (out2.length) { out = out2; data = data2; }
+      }
+    }
     text = makeText({ body: strField(data, ['caption', 'description', 'desc']), author: strField(data, ['userName', 'nickname', 'author_name']) }, url);
   } else if (/(bilibili\.com|b23\.tv)/i.test(url)) {
     const r = await parseBilibili(url);
