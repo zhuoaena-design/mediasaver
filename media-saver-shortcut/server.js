@@ -1976,6 +1976,16 @@ const server = http.createServer(async (req, res) => {
           for (const k of Object.keys(ph)) { const val = ph[k]; if (val === null || typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean') out.photoScalars[k] = typeof val === 'string' ? val.slice(0, 90) : val; }
         }
       } catch (e) { out.photoKeysErr = String(e.message || e).slice(0, 120); }
+      try {
+        const d = await tikhub('/api/v1/kuaishou/app/fetch_one_video_by_url?share_text=' + encodeURIComponent(url));
+        const ph = d && Array.isArray(d.photos) && d.photos[0];
+        if (ph) {
+          out.extParams = typeof ph.ext_params === 'string' ? ph.ext_params.slice(0, 1600) : JSON.stringify(ph.ext_params || null).slice(0, 1600);
+          const longStrs = {};
+          for (const k of Object.keys(ph)) { const val = ph[k]; if (typeof val === 'string' && val.length > 120) longStrs[k] = val.slice(0, 400); }
+          out.longStrings = longStrs;
+        }
+      } catch (e) { out.extErr = String(e.message || e).slice(0, 120); }
       const pid = (resolved.match(/photo\/([A-Za-z0-9]+)/) || resolved.match(/photoId=([A-Za-z0-9]+)/) || [])[1] || '';
       out.photoId = pid;
       if (pid) {
