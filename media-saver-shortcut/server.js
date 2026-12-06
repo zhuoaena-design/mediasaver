@@ -771,6 +771,22 @@ function extractKuaishou(data) {
     }
     if (cov && !out.find(x => x.url === cov)) out.push({ url: cov, type: 'image', role: 'cover' });
   }
+  // 图文/实况帖（2026-12-06 实测 app 接口结构）：返回 photos[]，帖子对象里没有 mainMvUrls，
+  // 只有 cover_urls（静图）和 music。没有视频时把每张图的静图作为 image 条目返回，不再整条失败；
+  // 实况的动图部分 TikHub 不给直链——ext_params 里若藏有 mp4 地址顺手取出（未验，充值后实测确认）。
+  if (!out.length && data && Array.isArray(data.photos)) {
+    for (const ph of data.photos) {
+      const covs = (ph && Array.isArray(ph.cover_urls)) ? ph.cover_urls : [];
+      const u = covs.map(c => c && c.url).find(x => typeof x === 'string' && /^https?:\/\//i.test(x));
+      if (u && !out.find(x => x.url === u)) out.push({ url: u, type: 'image' });
+      const ep = ph && ph.ext_params;
+      if (ep) {
+        const s = typeof ep === 'string' ? ep : JSON.stringify(ep);
+        const m = s && s.match(/https?:\/\/[^\s"'\\]+\.mp4[^\s"'\\]*/i);
+        if (m && !out.find(x => x.url === m[0])) out.push({ url: m[0], type: 'video' });
+      }
+    }
+  }
   return out;
 }
 
@@ -1419,7 +1435,7 @@ async function parseViaTikHub(url) {
         if (out2.length) { out = out2; data = data2; }
       }
     }
-    text = makeText({ body: strField(data, ['caption', 'description', 'desc']), author: strField(data, ['userName', 'nickname', 'author_name']) }, url);
+    text = makeText({ body: strField(data, ['caption', 'description', 'desc']), author: strField(data, ['userName', 'user_name', 'nickname', 'author_name']) }, url);
   } else if (/(bilibili\.com|b23\.tv)/i.test(url)) {
     const r = await parseBilibili(url);
     out = r.media; text = r.text;
@@ -1939,62 +1955,6 @@ const server = http.createServer(async (req, res) => {
       touchCardMeta(v.card, { ip: cIp, model: cModel, os: cOs });
       recordUsage({ kind: 'check', card: v.card.key, deviceId: b.deviceId || v.card.deviceId, ok: true, ip: cIp, model: cModel, os: cOs });
       return json(res, 200, out);
-    }
-    if (req.method === 'POST' && u.pathname === '/api/raw-kuaishou') {
-      // 临时诊断（2026-12-06：快手实况帖解析为空，查原始结构，定位后随修复包删除）：需有效卡 + 临时口令
-      const b = await readBody(req); const v = validateCard(b);
-      if (v.error) return json(res, v.code, { ok: false, error: v.error });
-      if (String(b.k || '') !== 'dbg-1216') return json(res, 403, { ok: false, error: 'forbidden' });
-      const url = String(b.url || '');
-      let resolved = '';
-      try { const r = await fetch(url, { redirect: 'follow', headers: { 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)' } }); resolved = r.url || ''; } catch (e) { resolved = 'ERR:' + String(e.message || e).slice(0, 80); }
-      const urlsFound = [];
-      const walk = (o, path, depth) => {
-        if (urlsFound.length > 60 || depth > 8 || o === null || o === undefined) return;
-        if (typeof o === 'string') {
-          if (/^https?:\/\//i.test(o)) { let hh = o; try { const x = new URL(o); hh = x.host + x.pathname.slice(0, 60); } catch {} urlsFound.push(path + ' = ' + hh); }
-          return;
-        }
-        if (Array.isArray(o)) { o.slice(0, 4).forEach((e, i) => walk(e, path + '[' + i + ']', depth + 1)); return; }
-        if (typeof o === 'object') { for (const k of Object.keys(o)) walk(o[k], path ? path + '.' + k : k, depth + 1); }
-      };
-      const probe = async (label, ep) => {
-        try { const d = await tikhub(ep); const o = { label, topKeys: d && typeof d === 'object' ? Object.keys(d) : typeof d, code: d && (d.code ?? d.status ?? d.message ?? '') }; urlsFound.length = 0; walk(d, '', 0); o.urls = urlsFound.slice(); return o; }
-        catch (e) { return { label, err: String(e.message || e).slice(0, 160) }; }
-      };
-      const out = { input: url, resolved };
-      out.webShort = await probe('web+shortlink', '/api/v1/kuaishou/web/fetch_one_video_by_url?url=' + encodeURIComponent(url));
-      if (resolved && resolved.startsWith('http') && resolved !== url) out.webResolved = await probe('web+resolved', '/api/v1/kuaishou/web/fetch_one_video_by_url?url=' + encodeURIComponent(resolved));
-      out.appShort = await probe('app+share_text', '/api/v1/kuaishou/app/fetch_one_video_by_url?share_text=' + encodeURIComponent(url));
-      // 追加：把能用的那个响应里 photos[0] 的字段名摊开看（找动图字段），再按 photoId 试三个详情接口
-      try {
-        const d = await tikhub('/api/v1/kuaishou/app/fetch_one_video_by_url?share_text=' + encodeURIComponent(url));
-        const ph = d && Array.isArray(d.photos) && d.photos[0];
-        if (ph) {
-          out.photoKeys = Object.keys(ph);
-          out.photoScalars = {};
-          for (const k of Object.keys(ph)) { const val = ph[k]; if (val === null || typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean') out.photoScalars[k] = typeof val === 'string' ? val.slice(0, 90) : val; }
-        }
-      } catch (e) { out.photoKeysErr = String(e.message || e).slice(0, 120); }
-      try {
-        const d = await tikhub('/api/v1/kuaishou/app/fetch_one_video_by_url?share_text=' + encodeURIComponent(url));
-        const ph = d && Array.isArray(d.photos) && d.photos[0];
-        if (ph) {
-          out.extParams = typeof ph.ext_params === 'string' ? ph.ext_params.slice(0, 1600) : JSON.stringify(ph.ext_params || null).slice(0, 1600);
-          const longStrs = {};
-          for (const k of Object.keys(ph)) { const val = ph[k]; if (typeof val === 'string' && val.length > 120) longStrs[k] = val.slice(0, 400); }
-          out.longStrings = longStrs;
-        }
-      } catch (e) { out.extErr = String(e.message || e).slice(0, 120); }
-      const pid = (resolved.match(/photo\/([A-Za-z0-9]+)/) || resolved.match(/photoId=([A-Za-z0-9]+)/) || [])[1] || '';
-      out.photoId = pid;
-      if (pid) {
-        out.appById = await probe('app/fetch_one_video?photo_id', '/api/v1/kuaishou/app/fetch_one_video?photo_id=' + encodeURIComponent(pid));
-        out.webV2ById = await probe('web/fetch_one_video_v2?photo_id', '/api/v1/kuaishou/web/fetch_one_video_v2?photo_id=' + encodeURIComponent(pid));
-        out.batch = await probe('app/fetch_videos_batch?photo_ids', '/api/v1/kuaishou/app/fetch_videos_batch?photo_ids=' + encodeURIComponent(pid));
-      }
-      out.webShareText = await probe('web/fetch_one_video?share_text', '/api/v1/kuaishou/web/fetch_one_video?share_text=' + encodeURIComponent(url));
-      return json(res, 200, { ok: true, out });
     }
     if (req.method === 'POST' && u.pathname === '/api/parse') {
       const parseT0 = Date.now();
