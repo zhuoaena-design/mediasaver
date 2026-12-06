@@ -1940,6 +1940,34 @@ const server = http.createServer(async (req, res) => {
       recordUsage({ kind: 'check', card: v.card.key, deviceId: b.deviceId || v.card.deviceId, ok: true, ip: cIp, model: cModel, os: cOs });
       return json(res, 200, out);
     }
+    if (req.method === 'POST' && u.pathname === '/api/raw-kuaishou') {
+      // 临时诊断（2026-12-06：快手实况帖解析为空，查原始结构，定位后随修复包删除）：需有效卡 + 临时口令
+      const b = await readBody(req); const v = validateCard(b);
+      if (v.error) return json(res, v.code, { ok: false, error: v.error });
+      if (String(b.k || '') !== 'dbg-1216') return json(res, 403, { ok: false, error: 'forbidden' });
+      const url = String(b.url || '');
+      let resolved = '';
+      try { const r = await fetch(url, { redirect: 'follow', headers: { 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)' } }); resolved = r.url || ''; } catch (e) { resolved = 'ERR:' + String(e.message || e).slice(0, 80); }
+      const urlsFound = [];
+      const walk = (o, path, depth) => {
+        if (urlsFound.length > 60 || depth > 8 || o === null || o === undefined) return;
+        if (typeof o === 'string') {
+          if (/^https?:\/\//i.test(o)) { let hh = o; try { const x = new URL(o); hh = x.host + x.pathname.slice(0, 60); } catch {} urlsFound.push(path + ' = ' + hh); }
+          return;
+        }
+        if (Array.isArray(o)) { o.slice(0, 4).forEach((e, i) => walk(e, path + '[' + i + ']', depth + 1)); return; }
+        if (typeof o === 'object') { for (const k of Object.keys(o)) walk(o[k], path ? path + '.' + k : k, depth + 1); }
+      };
+      const probe = async (label, ep) => {
+        try { const d = await tikhub(ep); const o = { label, topKeys: d && typeof d === 'object' ? Object.keys(d) : typeof d, code: d && (d.code ?? d.status ?? d.message ?? '') }; urlsFound.length = 0; walk(d, '', 0); o.urls = urlsFound.slice(); return o; }
+        catch (e) { return { label, err: String(e.message || e).slice(0, 160) }; }
+      };
+      const out = { input: url, resolved };
+      out.webShort = await probe('web+shortlink', '/api/v1/kuaishou/web/fetch_one_video_by_url?url=' + encodeURIComponent(url));
+      if (resolved && resolved.startsWith('http') && resolved !== url) out.webResolved = await probe('web+resolved', '/api/v1/kuaishou/web/fetch_one_video_by_url?url=' + encodeURIComponent(resolved));
+      out.appShort = await probe('app+share_text', '/api/v1/kuaishou/app/fetch_one_video_by_url?share_text=' + encodeURIComponent(url));
+      return json(res, 200, { ok: true, out });
+    }
     if (req.method === 'POST' && u.pathname === '/api/parse') {
       const parseT0 = Date.now();
       const b = await readBody(req); const v = validateCard(b);
