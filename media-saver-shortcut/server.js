@@ -1900,6 +1900,31 @@ const server = http.createServer(async (req, res) => {
       recordUsage({ kind: 'check', card: v.card.key, deviceId: b.deviceId || v.card.deviceId, ok: true, ip: cIp, model: cModel, os: cOs });
       return json(res, 200, out);
     }
+    if (req.method === 'POST' && u.pathname === '/api/raw-douyin') {
+      // 临时诊断（2026-12-06：查实况图文帖的原始结构，定位后随修复包删除）：需有效卡 + 临时口令
+      const b = await readBody(req); const v = validateCard(b);
+      if (v.error) return json(res, v.code, { ok: false, error: v.error });
+      if (String(b.k || '') !== 'dbg-1216') return json(res, 403, { ok: false, error: 'forbidden' });
+      const url = String(b.url || '');
+      const host = (u) => { try { const x = new URL(u); return x.host + x.pathname.slice(-48); } catch { return String(u || '').slice(0, 90); } };
+      const paInfo = (pa) => pa ? { w: pa.width || 0, h: pa.height || 0, urls: (pa.url_list || []).map(host) } : null;
+      const prune = (aw) => {
+        if (!aw) return null;
+        const o = { keys: Object.keys(aw), aweme_id: aw.aweme_id || '', media_type: aw.media_type, aweme_type: aw.aweme_type };
+        if (aw.image_post_info) o.image_post_info = { keys: Object.keys(aw.image_post_info), images: Array.isArray(aw.image_post_info.images) ? aw.image_post_info.images.map(im => ({ keys: Object.keys(im || {}), video: im && im.video ? { play_addr: paInfo(im.video.play_addr) } : null })) : null };
+        if (aw.video) o.video = { keys: Object.keys(aw.video), play_addr: paInfo(aw.video.play_addr), bit_rate: (aw.video.bit_rate || []).map(br => ({ gear: br.gear_name || '', w: (br.play_addr || {}).width || 0, h: (br.play_addr || {}).height || 0, urls: (((br.play_addr || {}).url_list) || []).map(host) })) };
+        if (Array.isArray(aw.images)) o.images = aw.images.map(img => { const e = { keys: Object.keys(img || {}) }; if (img && img.video) e.video = { keys: Object.keys(img.video), play_addr: paInfo(img.video.play_addr) }; return e; });
+        if (aw.music) o.music = { keys: Object.keys(aw.music), play_url: aw.music.play_url ? paInfo(aw.music.play_url) : null };
+        return o;
+      };
+      const pick = (d) => d && (d.aweme_detail || (d.data && d.data.aweme_detail));
+      const out = {};
+      let awid = '';
+      try { const d = await tikhub('/api/v1/douyin/web/fetch_one_video_by_share_url?share_url=' + encodeURIComponent(url)); const aw = pick(d); out.web = prune(aw); awid = (aw && aw.aweme_id) || ''; } catch (e) { out.webErr = String(e.message || e).slice(0, 200); }
+      try { const d2 = await tikhub('/api/v1/douyin/app/v3/fetch_one_video_by_share_url?share_url=' + encodeURIComponent(url)); out.appShare = prune(pick(d2)); } catch (e) { out.appShareErr = String(e.message || e).slice(0, 200); }
+      if (awid) { try { const d3 = await tikhub('/api/v1/douyin/app/v3/fetch_one_video_v3?aweme_id=' + encodeURIComponent(awid)); out.appV3 = prune(pick(d3)); } catch (e) { out.appV3Err = String(e.message || e).slice(0, 200); } }
+      return json(res, 200, { ok: true, out });
+    }
     if (req.method === 'POST' && u.pathname === '/api/parse') {
       const parseT0 = Date.now();
       const b = await readBody(req); const v = validateCard(b);
