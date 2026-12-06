@@ -609,6 +609,19 @@ function strField(node, keys) {
   return '';
 }
 
+// 深版 strField：deepFind 命中第一个同名键就停——那个值可能是对象/空串（载荷里同名键不止一个时就漏了），
+// 且默认深度只有 6。这里继续找，直到找到非空字符串为止，深度放宽到 10；keys 的顺序即优先级。
+// 只给新修的几个提取器用，其他平台保持旧 strField 行为不变。
+function strFieldDeep(node, keys, depth) {
+  if (!node || (depth || 0) > 10) return '';
+  if (Array.isArray(node)) { for (const n of node) { const r = strFieldDeep(n, keys, (depth || 0) + 1); if (r) return r; } return ''; }
+  if (typeof node === 'object') {
+    for (const k of keys) { const v = node[k]; if (typeof v === 'string' && v.trim()) return v; }
+    for (const v of Object.values(node)) { const r = strFieldDeep(v, keys, (depth || 0) + 1); if (r) return r; }
+  }
+  return '';
+}
+
 // 字节系作者：user_info.name（西瓜/头条）
 function bytedanceAuthor(data) {
   const ui = deepFind(data, 'user_info');
@@ -805,16 +818,14 @@ async function parseBilibili(url) {
     if (Array.isArray(pd.durl) && pd.durl.length && pd.durl[0].url) out.push({ url: pd.durl[0].url, type: 'video' });
   }
   if (out.length && (dd.pic || dd.cover)) out.push({ url: dd.pic || dd.cover, type: 'image', role: 'cover' });
-  return { media: out, text: makeText({ title: typeof dd.title === 'string' ? dd.title : '', body: typeof dd.desc === 'string' ? dd.desc : '', author: (dd.owner && dd.owner.name) || '' }, url) };
+  // 作者：v3 载荷的 owner 嵌套位置不稳定（实测 dd.owner.name 取不到、作者为空），多条路径防御式取
+  const ownerObj = (dd.owner && typeof dd.owner === 'object') ? dd.owner : (deepFind(dd, 'owner') || deepFind(dd, 'up_info'));
+  const biliAuthor = (ownerObj && typeof ownerObj === 'object' ? (ownerObj.name || ownerObj.uname || ownerObj.nickname || '') : '')
+    || strFieldDeep(dd, ['up_name', 'author_name']);
+  return { media: out, text: makeText({ title: typeof dd.title === 'string' ? dd.title : '', body: typeof dd.desc === 'string' ? dd.desc : '', author: biliAuthor }, url) };
 }
 
-async function parseWeibo(url) {
-  let target = url;
-  if (/t\.cn/i.test(url)) { try { const r = await fetch(url, { redirect: 'follow', headers: { 'User-Agent': 'Mozilla/5.0' } }); target = r.url || url; } catch {} }
-  const m = target.match(/status(?:es)?\/([0-9A-Za-z]+)/) || target.match(/weibo\.(?:com|cn)\/\d+\/([0-9A-Za-z]+)/);
-  if (!m) throw new Error('微博链接里没找到帖子ID');
-  const data = await tikhub('/api/v1/weibo/app/fetch_status_detail?status_id=' + encodeURIComponent(m[1]));
-  const out = [];
+function extractWeibo(data, out) {
   const picInfos = deepFind(data, 'pic_infos');
   const picIds = deepFind(data, 'pic_ids');
   if (picInfos) {
@@ -850,9 +861,37 @@ async function parseWeibo(url) {
       if (typeof pp === 'string' && isImageUrl(pp) && !out.find(x => x.url === pp)) out.push({ url: pp, type: 'image', role: 'cover' });
     }
   }
-  if (!out.length) collectMedia(data, out);
-  const rawText = deepFind(data, 'text');
-  return { media: out, text: makeText({ body: typeof rawText === 'string' ? rawText : '', bodyIsHtml: true, author: strField(data, ['screen_name']) }, url) };
+}
+
+async function parseWeibo(url) {
+  let target = url;
+  if (/t\.cn/i.test(url)) { try { const r = await fetch(url, { redirect: 'follow', headers: { 'User-Agent': 'Mozilla/5.0' } }); target = r.url || url; } catch {} }
+  // 2026-12-06 修：旧版第二式 weibo.com/\d+/([0-9A-Za-z]+) 会把新版详情页 /2/detail/<id> 里的
+  // 字面量 "detail" 误当帖子 ID 传给 TikHub（回 HTTP 400）。detail 形态并入第一式先行匹配；
+  // 第二式命中保留词时不算数。
+  let m = target.match(/\/(?:status|statuses|detail)\/([0-9A-Za-z]+)/) || target.match(/weibo\.(?:com|cn)\/\d+\/([0-9A-Za-z]+)/);
+  if (m && /^(detail|status|statuses|video|tv|hot|search|discover|home)$/i.test(m[1])) m = null;
+  if (!m) throw new Error('微博链接里没找到帖子ID');
+  const out = [];
+  let data = null, firstErr = null;
+  try {
+    data = await tikhub('/api/v1/weibo/app/fetch_status_detail?status_id=' + encodeURIComponent(m[1]));
+    extractWeibo(data, out);
+    if (!out.length) collectMedia(data, out);
+  } catch (e) { firstErr = e; }
+  if (!out.length) {
+    // app 接口拿不到媒体时，用 web_v2 帖子详情兜底（参数名是 id，不是 status_id）
+    try {
+      const d2 = await tikhub('/api/v1/weibo/web_v2/fetch_post_detail?id=' + encodeURIComponent(m[1]));
+      extractWeibo(d2, out);
+      if (!out.length) collectMedia(d2, out);
+      if (!data) data = d2;
+    } catch (e) { if (!firstErr) firstErr = e; }
+  }
+  if (!out.length && firstErr) throw firstErr;
+  const textSrc = data || {};
+  const rawText = deepFind(textSrc, 'text');
+  return { media: out, text: makeText({ body: typeof rawText === 'string' ? rawText : '', bodyIsHtml: true, author: strField(textSrc, ['screen_name']) }, url) };
 }
 
 // ===== 字节系（西瓜/头条/皮皮虾）共用提取工具 =====
@@ -941,16 +980,24 @@ async function parseXigua(url) {
   const out = [];
   let firstErr = null;
   let textParts = null;
+  let pdObj = null;
+  // 正文取法（2026-12-06 修）：实测整段 text 缺失——旧 strField 靠 deepFind 命中第一个同名键就停，
+  // 值是对象/空串或嵌套超过 6 层就漏掉。改用 strFieldDeep 继续找非空字符串，并多备几个候选键。
+  const partsOf = d => d ? {
+    title: strFieldDeep(d, ['title', 'video_title', 'name']),
+    body: strFieldDeep(d, ['abstract', 'description', 'desc']),
+    author: bytedanceAuthor(d) || strFieldDeep(d, ['author_name', 'user_name']),
+  } : null;
   // 播放链接接口直接返回明文直链，优先用它（详情接口里的地址是 Base64 编码的）
   try {
     const pd = await tikhub('/api/v1/xigua/app/v2/fetch_one_video_play_url?item_id=' + encodeURIComponent(itemId));
     if (typeof pd === 'string') { const u = decodeMaybeB64(pd); if (u) out.push({ url: u, type: 'video' }); }
-    else { extractByteDance(pd, out); if (!out.length) collectMedia(pd, out); }
+    else { pdObj = pd; extractByteDance(pd, out); if (!out.length) collectMedia(pd, out); }
   } catch (e) { firstErr = e; }
   // 详情 V2 补封面；播放接口失败时详情里的 Base64 地址也能兜底解出视频（已拿到视频就不重复加，避免存两份）
   try {
     const dd = await tikhub('/api/v1/xigua/app/v2/fetch_one_video_v2?item_id=' + encodeURIComponent(itemId));
-    textParts = { title: strField(dd, ['title']), body: strField(dd, ['abstract', 'description', 'desc']), author: bytedanceAuthor(dd) };
+    textParts = partsOf(dd);
     const tmp = [];
     extractByteDance(dd, tmp);
     if (!tmp.length) collectMedia(dd, tmp);
@@ -965,6 +1012,11 @@ async function parseXigua(url) {
     }
   } catch (e) { if (!firstErr) firstErr = e; }
   if (!out.length) throw firstErr || new Error('西瓜解析没有返回媒体');
+  // 详情没给出正文时，播放接口的载荷里若带了标题/作者就用它兜底（不额外花调用）
+  if (textParts && !textParts.title && !textParts.body && pdObj) {
+    const p2 = partsOf(pdObj);
+    if (p2 && (p2.title || p2.body)) textParts = p2;
+  }
   return { media: out, text: makeText(textParts || {}, url) };
 }
 
@@ -1027,6 +1079,27 @@ async function parseToutiao(url) {
   for (const fn of seq) {
     try { await fn(); } catch (e) { if (!firstErr) firstErr = e; }
     if (out.length) break;
+  }
+  if (!out.length) {
+    // 2026-12-06 补：app 两个接口对真实视频链接都返回空（真链验收实测），再试 web 版接口
+    // （参数名是 aweme_id 不是 group_id）。只在 app 全空时才花这两次调用。
+    const tryWebVideo = async () => {
+      const d = await tikhub('/api/v1/toutiao/web/get_video_info?aweme_id=' + encodeURIComponent(id));
+      grabText(d);
+      extractByteDance(d, out);
+      if (!out.length) collectMedia(d, out);
+    };
+    const tryWebArticle = async () => {
+      const d = await tikhub('/api/v1/toutiao/web/get_article_info?aweme_id=' + encodeURIComponent(id));
+      grabText(d);
+      extractToutiaoImages(d, out);
+      if (!out.length) { extractByteDance(d, out); if (!out.length) collectMedia(d, out); }
+    };
+    const wseq = /\/video\//.test(target) ? [tryWebVideo, tryWebArticle] : [tryWebArticle, tryWebVideo];
+    for (const fn of wseq) {
+      try { await fn(); } catch (e) { if (!firstErr) firstErr = e; }
+      if (out.length) break;
+    }
   }
   if (!out.length) throw firstErr || new Error('头条解析没有返回媒体');
   let bestParts = null;
@@ -1125,6 +1198,13 @@ function zhihuRenditions(data) {
   };
   if (Array.isArray(pl)) pl.forEach(p => add(p, ''));
   else if (pl && typeof pl === 'object') Object.entries(pl).forEach(([k, p]) => add(p, k));
+  // 回答里内嵌的视频有时单独挂在一个 video 对象里（自带 play_url 或内嵌 playlist），一并收
+  const vobj = deepFind(data, 'video');
+  if (vobj && typeof vobj === 'object') {
+    add(vobj, '');
+    if (Array.isArray(vobj.playlist)) vobj.playlist.forEach(p => add(p, ''));
+    else if (vobj.playlist && typeof vobj.playlist === 'object') Object.entries(vobj.playlist).forEach(([k, p]) => add(p, k));
+  }
   return rends;
 }
 
@@ -1188,7 +1268,9 @@ async function parseZhihu(url) {
   let target = url;
   let kind = null, id = null;
   const tryMatch = () => {
-    let m = target.match(/\/answer\/(\d+)/) || target.match(/zhihu\.com\/answer\/(\d+)/);
+    let m = target.match(/zhihu\.com\/zvideo\/(\d+)/);
+    if (m) { kind = 'zvideo'; id = m[1]; return; }
+    m = target.match(/\/answer\/(\d+)/) || target.match(/zhihu\.com\/answer\/(\d+)/);
     if (m) { kind = 'answer'; id = m[1]; return; }
     m = target.match(/zhuanlan\.zhihu\.com\/p\/(\d+)/) || target.match(/zhihu\.com\/p\/(\d+)/);
     if (m) { kind = 'article'; id = m[1]; return; }
@@ -1202,6 +1284,7 @@ async function parseZhihu(url) {
     tryMatch();
   }
   if (!id) throw new Error('知乎链接里没找到回答/文章/想法ID');
+  if (kind === 'zvideo') return parseZhihuZvideo(url, id);
   let data;
   if (kind === 'answer') data = await tikhub('/api/v1/zhihu/web/fetch_answer_detail?answer_id=' + encodeURIComponent(id));
   else if (kind === 'article') data = await tikhub('/api/v1/zhihu/web/fetch_column_article_detail?article_id=' + encodeURIComponent(id));
@@ -1220,7 +1303,45 @@ async function parseZhihu(url) {
   }
   const authorObj = deepFind(data, 'author');
   const author = authorObj && typeof authorObj === 'object' ? (authorObj.name || '') : (typeof authorObj === 'string' ? authorObj : '');
-  return { media: out, text: makeText({ title: strField(data, ['title']), body, bodyIsHtml, author }, url) };
+  // 标题：回答的标题是它所属问题的 title（question 对象里）。旧版 strField 全局搜 'title'，
+  // 会先命中作者资料里的同名键——实测把作者头衔（如"中国农业大学 工商管理硕士"）当成了标题。
+  const qObj = deepFind(data, 'question');
+  let zhTitle = (qObj && typeof qObj === 'object' && typeof qObj.title === 'string') ? qObj.title : '';
+  if (!zhTitle) zhTitle = strField(data, ['title']);
+  const headline = authorObj && typeof authorObj === 'object' ? (authorObj.headline || '') : '';
+  if (zhTitle && headline && zhTitle === headline) zhTitle = '';
+  return { media: out, text: makeText({ title: zhTitle, body, bodyIsHtml, author }, url) };
+}
+
+// 知乎视频（zvideo）：TikHub 的知乎接口没有 zvideo 详情端点（2026-12-06 对照 OpenAPI 全表确认，
+// zvideo 只作为搜索的 vertical 出现）。只能抓 zvideo 页面本身：页面初始数据/HTML 里带 mp4 直链，
+// 扫出来即用；抓不到就明确报错，不再误报"没找到ID"。
+async function parseZhihuZvideo(url, id) {
+  let html = '';
+  try {
+    const r = await fetch('https://www.zhihu.com/zvideo/' + encodeURIComponent(id), {
+      redirect: 'follow',
+      headers: { 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15', 'Accept-Language': 'zh-CN,zh;q=0.9' },
+    });
+    html = await r.text();
+  } catch {}
+  const out = [];
+  if (html) {
+    const seen = new Set();
+    for (const mm of html.matchAll(/https?:\\?\/\\?\/[^"'\s<>]+?\.mp4(?:\?[^"'\s<>]*)?/gi)) {
+      const u = mm[0].replace(/\\\//g, '/').replace(/&amp;/g, '&');
+      if (!seen.has(u)) { seen.add(u); out.push({ url: u, type: 'video' }); }
+      if (out.length >= 5) break;
+    }
+    if (out.length) {
+      const ogImg = (html.match(/property="og:image"[^>]*content="([^"]+)"/i) || [])[1];
+      if (ogImg && !out.find(x => x.url === ogImg)) out.push({ url: ogImg.replace(/&amp;/g, '&'), type: 'image', role: 'cover' });
+    }
+  }
+  if (!out.length) throw new Error('知乎视频（zvideo）暂时没解析到媒体');
+  const titleM = html.match(/property="og:title"[^>]*content="([^"]+)"/i) || html.match(/<title>([^<]+)<\/title>/i);
+  const title = titleM ? titleM[1].replace(/\s*-\s*知乎\s*$/, '').trim() : '';
+  return { media: out, text: makeText({ title }, url) };
 }
 
 // ===== 微信公众号：fetch_article_detail_h5（POST，文章链接直接传）=====
@@ -1260,6 +1381,16 @@ function extractWechatMp(data, out) {
       push(upgradeWxImg(u), 'image');
     }
   }
+  // 正文里的自上传视频（2026-12-06 补：旧版只收图片，含视频的文章只回封面）：
+  // HTML 的 <video src>、正文里直写的 mp4 地址、载荷里的 video_url 类字段都收
+  for (const h of htmls) {
+    for (const u of videoUrlsFromHtml(h)) push(u, 'video');
+    for (const mm of h.matchAll(/https?:\/\/[^"'\\\s<>]+\.mp4[^"'\\\s<>]*/gi)) push(mm[0].replace(/&amp;/g, '&'), 'video');
+  }
+  for (const k of ['video_url', 'mp4_url', 'videoUrl', 'play_url']) {
+    const v = deepFind(data, k);
+    if (typeof v === 'string' && isVideoUrl(v)) { push(v, 'video'); break; }
+  }
   // 封面排第一并标 role=cover（已被正文收录的就地标记，不重复加）
   if (cover) {
     const ex = out.find(x => x.url === cover);
@@ -1274,7 +1405,10 @@ async function parseWechatMp(url) {
   // 先用精简结构（raw=false）；拿不到媒体再用原始结构（raw=true）兜底——第二次调用只在第一次为空时发生（同头条的省钱逻辑）
   try { data = await tikhubPost('/api/v1/wechat_mp/v2/fetch_article_detail_h5', { url, raw: false }); extractWechatMp(data, out); }
   catch (e) { firstErr = e; }
-  if (!out.length) {
+  // 2026-12-06 补：第一次只拿到一张封面时也要走原始结构——正文图片清单（itemPictureUrls）和
+  // 自上传视频都在原始载荷里，旧版"有封面就不重试"会把它们全漏掉（真链验收实测）。
+  const onlyCover = out.length > 0 && out.every(x => x.role === 'cover');
+  if (!out.length || onlyCover) {
     try {
       const d2 = await tikhubPost('/api/v1/wechat_mp/v2/fetch_article_detail_h5', { url, raw: true });
       rawData = d2;
@@ -1317,6 +1451,20 @@ function extractReddit(post, out) {
     const u = muxed || (typeof rv.fallback_url === 'string' ? rv.fallback_url : null) || (typeof rv.dash_url === 'string' ? rv.dash_url : null);
     if (u) push(u, 'video');
   }
+  // TikHub app 载荷的视频表示不止 reddit_video 一种：再扫独立的 video 容器与裸的流地址字段
+  if (!out.some(x => x.type === 'video')) {
+    const vc = deepFind(post, 'video');
+    if (vc && typeof vc === 'object') {
+      const u = [vc.download_url, vc.muxed_url, vc.mp4_url, vc.fallback_url, vc.url, vc.dash_url, vc.hls_url].find(x => typeof x === 'string' && x);
+      if (u) push(u, 'video');
+    }
+  }
+  if (!out.some(x => x.type === 'video')) {
+    for (const k of ['fallback_url', 'dash_url', 'hls_url']) {
+      const u = deepFind(post, k);
+      if (typeof u === 'string' && u) { push(u, 'video'); break; }
+    }
+  }
   // 图集：gallery_data 定顺序，media_metadata[id].s.u 是原图（地址里的 &amp; 要还原）
   const gallery = deepFind(post, 'gallery_data');
   const mm = deepFind(post, 'media_metadata');
@@ -1352,8 +1500,10 @@ async function parseReddit(url) {
   const post = redditPost(data) || {};
   const out = [];
   extractReddit(post, out);
+  // 载荷结构与预期不同时（app 接口的格式化结构），对整包再扫一遍（提取全走 deepFind，不会重复添加）
+  if (!out.length) extractReddit(data, out);
   if (!out.length) collectMedia(data, out);
-  return { media: out, text: makeText({ title: typeof post.title === 'string' ? post.title : strField(post, ['title']), body: typeof post.selftext === 'string' ? post.selftext : '', author: typeof post.author === 'string' ? post.author : '' }, url) };
+  return { media: out, text: makeText({ title: typeof post.title === 'string' ? post.title : strField(post, ['title']), body: typeof post.selftext === 'string' ? post.selftext : '', author: (typeof post.author === 'string' ? post.author : '') || strField(data, ['author_name', 'username', 'user_name']) }, url) };
 }
 
 // ===== Lemon8（TikHub lemon8_app）：作品详情 → 图片 + 视频（字节系结构，防御式提取）
@@ -1368,11 +1518,14 @@ function extractLemon8(data, out) {
     const u2 = vd && typeof vd === 'object' ? (typeof vd.play_url === 'string' ? vd.play_url : (typeof vd.url === 'string' && isVideoUrl(vd.url) ? vd.url : null)) : null;
     if (u2) push(u2, 'video');
   }
-  // 图片：images 数组（字符串 / {url_list} / {url} 都吃）
-  const images = deepFind(data, 'images');
-  if (Array.isArray(images)) for (const im of images) {
-    if (!im) continue;
-    push(typeof im === 'string' ? im : (firstUrlListEntry(im.url_list) || im.url), 'image');
+  // 图片：图集字段名不止 images 一种（实测只回一张分享卡图，多图字段疑似没扫到），逐个候选都扫
+  for (const key of ['images', 'image_list', 'photo_list', 'photos']) {
+    const list = deepFind(data, key);
+    if (!Array.isArray(list)) continue;
+    for (const im of list) {
+      if (!im) continue;
+      push(typeof im === 'string' ? im : (firstUrlListEntry(im.url_list) || im.url || im.download_url), 'image');
+    }
   }
   // 视频封面：有视频且详情带封面时附带并标 role=cover
   if (out.some(x => x.type === 'video')) {
@@ -1402,9 +1555,12 @@ async function parseLemon8(url) {
   const out = [];
   extractLemon8(data, out);
   if (!out.length) collectMedia(data, out);
-  const authorObj = deepFind(data, 'author');
-  const author = authorObj && typeof authorObj === 'object' ? (authorObj.nickname || authorObj.name || '') : (typeof authorObj === 'string' ? authorObj : '');
-  return { media: out, text: makeText({ body: strField(data, ['desc', 'caption', 'title']), author }, url) };
+  // 作者：author 对象之外再试 author_info / user 容器与扁平 author_name（实测作者为空）
+  const authorObj = deepFind(data, 'author') || deepFind(data, 'author_info') || deepFind(data, 'user');
+  const author = (authorObj && typeof authorObj === 'object' ? (authorObj.nickname || authorObj.nick_name || authorObj.name || authorObj.unique_id || '') : (typeof authorObj === 'string' ? authorObj : ''))
+    || strFieldDeep(data, ['author_name']);
+  // 标题与正文分开取（旧版把 title 塞进 body，标题位反而是空的）
+  return { media: out, text: makeText({ title: strField(data, ['title']), body: strField(data, ['desc', 'caption']), author }, url) };
 }
 
 async function parseViaTikHub(url) {
@@ -1434,6 +1590,31 @@ async function parseViaTikHub(url) {
         if (!out2.length) collectMedia(data2, out2);
         if (out2.length) { out = out2; data = data2; }
       }
+    }
+    // 图集补全（2026-12-06 晚）：web 通道对图文帖常只给一张图，完整图集在 app 通道的
+    // photos[] 里；旧逻辑"拿到一张就不问 app"，导致图集只存一张。结果里没有视频时
+    // 再问一次 app：它的图片更多就以它为准（同图不同 CDN 域名，按文件名去重保序）。
+    if (!out.find(x => x.type === 'video')) {
+      try {
+        const data2 = await tikhub('/api/v1/kuaishou/app/fetch_one_video_by_url?share_text=' + encodeURIComponent(url));
+        if (data2) {
+          let out2 = extractKuaishou(data2);
+          if (!out2.length) collectMedia(data2, out2);
+          const fname = u => { const s = String(u || '').split('?')[0]; return s.slice(s.lastIndexOf('/') + 1); };
+          const appImgs = out2.filter(x => x.type === 'image');
+          if (appImgs.length > out.filter(x => x.type === 'image').length) {
+            const seen = new Set();
+            const merged = [];
+            for (const it of appImgs) { const k = fname(it.url); if (!seen.has(k)) { seen.add(k); merged.push(it); } }
+            const covers = out.filter(x => x.type === 'image' && x.role === 'cover' && !seen.has(fname(x.url)));
+            out = [...covers, ...merged, ...out.filter(x => x.type !== 'image')];
+          } else {
+            for (const it of out2) {
+              if (!out.find(x => fname(x.url) === fname(it.url))) out.push(it);
+            }
+          }
+        }
+      } catch {}
     }
     text = makeText({ body: strField(data, ['caption', 'description', 'desc']), author: strField(data, ['userName', 'user_name', 'nickname', 'author_name']) }, url);
   } else if (/(bilibili\.com|b23\.tv)/i.test(url)) {
@@ -1466,30 +1647,43 @@ async function parseViaTikHub(url) {
   }
   const seen = new Set();
   out = out.filter(x => x && x.url && !seen.has(x.url) && seen.add(x.url));
-  if (!out.length) throw new Error('国内解析通道没有返回媒体');
+  if (!out.length) throw new Error('解析通道没有返回媒体');
   return { media: out, text };
 }
 
 // ===== 链接质检：上游偶尔返回签名失效的坏链接，手机下载到的是 "Bad URL hash" 之类的错误文本。
-// 服务器先逐个验：凡是返回文本（text/*）而不是媒体的，确定是坏链接，直接剔除；
-// 网络超时等不确定的情况一律保留，避免误杀好链接。
+// 服务器先逐个验：探测拿到 2xx 且内容确实是文本/JSON 的，确定是坏链接（通道把错误页当媒体返回），剔除；
+// 其余情况一律保留，避免误杀好链接。
+// 2026-12-06 修：旧版不看状态码只看 content-type——B站 bilivideo、YouTube googlevideo 这类 CDN
+// 拒绝裸探测时回的是 403 错误页（text/html），真视频被当成坏链误杀（实测 B站/YouTube 只剩封面）。
+// 新政策：只有 2xx + 文本/JSON 才剔除；非 2xx、超时、网络错误一律保留。
+// 另外给认来源的 CDN 补上 Referer，让探测尽量拿到真实结果（B站系、YouTube 系）。
+function probeReferer(u) {
+  if (/(bilivideo\.com|hdslb\.com)/i.test(u)) return 'https://www.bilibili.com/';
+  if (/googlevideo\.com/i.test(u)) return 'https://www.youtube.com/';
+  return '';
+}
+
 async function verifyMedia(media) {
   const check = async (m) => {
     try {
       const ctl = new AbortController();
       const to = setTimeout(() => ctl.abort(), 8000);
       let r;
+      const headers = { 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15', 'Range': 'bytes=0-0' };
+      const ref = probeReferer(m.url);
+      if (ref) headers.Referer = ref;
       try {
         r = await fetch(m.url, {
           redirect: 'follow',
           signal: ctl.signal,
-          headers: { 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15', 'Range': 'bytes=0-0' },
+          headers,
         });
       } finally { clearTimeout(to); }
       const ct = (r.headers.get('content-type') || '').toLowerCase();
       try { if (r.body) await r.body.cancel(); } catch {}
       if (/^(image|video|audio)\//.test(ct)) return true;
-      if (/^text\//.test(ct) || ct.includes('json')) return false;
+      if (r.status >= 200 && r.status < 300 && (/^text\//.test(ct) || ct.includes('json'))) return false;
       return true;
     } catch { return true; }
   };
@@ -1531,7 +1725,7 @@ async function parseMedia(url, farmat) {
     try {
       const r = await parseViaTikHub(url);
       const m = await verifyMedia(r.media);
-      if (!m.length) throw new Error('国内通道返回的链接已失效');
+      if (!m.length) throw new Error('返回的链接已失效');
       console.log('[parse] via=tikhub ok n=' + m.length, m.map(x => x.type + ':' + x.url.slice(0, 60)).join(' | '));
       return { media: m, text: r.text };
     }
@@ -1564,7 +1758,7 @@ async function parseMedia(url, farmat) {
   if (out.length && ogImages.length) out.push({ url: ogImages[0], type: 'image', role: 'cover' });
   else ogImages.forEach(u => out.push({ url: u, type: 'image' }));
   const vout = out.length ? await verifyMedia(out) : out;
-  if (!vout.length) { console.log('[parse] via=og FAIL', url.slice(0, 100)); throw new Error('这个链接没解析到可保存的媒体（平台可能拦截或需要登录），请换分享链接重试' + (saverMsg ? '｜付费通道返回：' + saverMsg : '') + (tikMsg ? '｜国内通道返回：' + tikMsg : '')); }
+  if (!vout.length) { console.log('[parse] via=og FAIL', url.slice(0, 100)); throw new Error('这个链接没解析到可保存的媒体（平台可能拦截或需要登录），请换分享链接重试' + (saverMsg ? '｜付费通道返回：' + saverMsg : '') + (tikMsg ? '｜' + (TIKHUB_GLOBAL_HOSTS.test(url) ? '解析通道' : '国内通道') + '返回：' + tikMsg : '')); }
   console.log('[parse] via=og ok n=' + vout.length, vout.map(x => x.type + ':' + x.url.slice(0, 60)).join(' | '));
   // 通用网页的正文：og:title / og:description 就是页面标题与摘要，一并带回给备忘录备份
   const ogText = makeText({
