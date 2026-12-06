@@ -916,6 +916,37 @@ function extractKuaishou(data) {
   return out;
 }
 
+// B站官方 playurl 接口（fnval=0）：返回 durl 直链 MP4（音画合一，可直接下载）。
+// 2026-12-07 实测确认：匿名即可拿到（最高 720P，qn=80）；TikHub 的 fetch_video_playurl
+// 只回 dash 分离流且无参数可调，故视频主通道改走官方接口，TikHub 那条只留作兜底。
+// 环境变量 BILI_COOKIE 设了就带上（登录态可解锁更高画质），不设就是匿名档。
+// 任何失败（接口报错/无 durl/超时/网络）都返回空串，绝不抛错——上层据此走旧兜底。
+// 注意：durl 可能有多段（老视频分段），这里只取第一段 durl[0]，多段视频只能存到第一段。
+// 拿到的 bilivideo.com 地址下载时必须带 Referer（手机端由指令侧的带头下载分支处理，
+// 服务器侧 verifyMedia 的 probeReferer 已覆盖 bilivideo/hdslb 域名）。
+async function biliOfficialVideoUrl(bvid, cid) {
+  const ctl = new AbortController();
+  const to = setTimeout(() => ctl.abort(), 10000);
+  try {
+    const headers = {
+      'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+      'Referer': 'https://www.bilibili.com/',
+      'Accept': 'application/json',
+    };
+    const cookie = process.env.BILI_COOKIE;
+    if (cookie) headers.Cookie = cookie;
+    const u = 'https://api.bilibili.com/x/player/playurl?bvid=' + encodeURIComponent(bvid) + '&cid=' + encodeURIComponent(cid) + '&fnval=0&qn=80';
+    const r = await fetch(u, { headers, signal: ctl.signal });
+    if (!r.ok) return '';
+    const d = await r.json().catch(() => null);
+    if (!d || d.code !== 0 || !d.data) return '';
+    const durl = d.data.durl;
+    if (Array.isArray(durl) && durl.length && durl[0] && typeof durl[0].url === 'string' && durl[0].url) return durl[0].url;
+    return '';
+  } catch { return ''; }
+  finally { clearTimeout(to); }
+}
+
 async function parseBilibili(url) {
   let target = url;
   if (/b23\.tv/i.test(url)) { try { const r = await fetch(url, { redirect: 'follow', headers: { 'User-Agent': 'Mozilla/5.0' } }); target = r.url || url; } catch {} }
@@ -925,6 +956,12 @@ async function parseBilibili(url) {
   const cid = (Array.isArray(dd.pages) && dd.pages.length && dd.pages[0].cid) || dd.cid;
   const out = [];
   if (bvid && cid) {
+    // 视频主通道：官方 playurl 接口（fnval=0 的 durl 直链 MP4）。成功就不再调 TikHub 的
+    // playurl（省一次计费调用）；失败返回空串，落到下面的旧兜底链，结果与旧版一致。
+    const vurl = await biliOfficialVideoUrl(bvid, cid);
+    if (vurl) out.push({ url: vurl, type: 'video' });
+  }
+  if (!out.length && bvid && cid) {
     const play = await tikhub('/api/v1/bilibili/web/fetch_video_playurl?bv_id=' + encodeURIComponent(bvid) + '&cid=' + encodeURIComponent(cid));
     const pd = (play && (play.data || play)) || {};
     // 只取 durl 直链 MP4（可直接下载）；高清是 dash 音画分离流，快捷指令无法合并，故不取
@@ -1761,6 +1798,217 @@ async function parseLemon8(url) {
   return { media: out, text: makeText({ title: strField(data, ['title']), body: strField(data, ['desc', 'caption']), author }, url) };
 }
 
+// ===== 海外三巨头备用通道（TikHub）：YouTube/Instagram/TikTok 平时走 SaverAPI（包月划算），
+// 它失败时先试这里、再回落 OG（见 parseMediaCore 的分流）。TikHub 按次计费，只在付费通道失败后才调用。
+// 三家的提取器都按 TikHub 已知载荷形态防御式写：字段路径对不上时退到 collectMedia 通用收集，
+// 还是空才报失败——绝不编造媒体。真实载荷要等上线后实测（2026-12-07 建，待部署验收）。
+const BIG3_HOSTS = /(youtube\.com|youtu\.be|instagram\.com|tiktok\.com)/i;
+
+// url_list 里挑第一个 https 地址（元素可能是字符串，也可能是 {url} 对象）
+function firstUrl(list) {
+  if (!Array.isArray(list)) return '';
+  for (const u of list) {
+    if (typeof u === 'string' && /^https?:\/\//i.test(u)) return u;
+    if (u && typeof u.url === 'string' && /^https?:\/\//i.test(u.url)) return u.url;
+  }
+  return '';
+}
+
+// 深找第一个满足 pred 的对象节点（深度上限 8）
+function deepFindWhere(node, pred, depth) {
+  if (!node || (depth || 0) > 8) return null;
+  if (Array.isArray(node)) { for (const n of node) { const r = deepFindWhere(n, pred, (depth || 0) + 1); if (r) return r; } return null; }
+  if (typeof node === 'object') {
+    if (pred(node)) return node;
+    for (const v of Object.values(node)) { const r = deepFindWhere(v, pred, (depth || 0) + 1); if (r) return r; }
+  }
+  return null;
+}
+
+// 深找第一个 https 地址字符串（优先 googlevideo 直链，用于 YouTube 签名接口的返回）
+function deepFindUrl(node, depth) {
+  if (!node || (depth || 0) > 8) return '';
+  if (typeof node === 'string') return /^https?:\/\//i.test(node) ? node : '';
+  let fb = '';
+  const vals = Array.isArray(node) ? node : (typeof node === 'object' ? Object.values(node) : []);
+  for (const v of vals) {
+    const r = deepFindUrl(v, (depth || 0) + 1);
+    if (r && /googlevideo\.com/i.test(r)) return r;
+    if (r && !fb) fb = r;
+  }
+  return fb;
+}
+
+// ---- TikTok（备用）：app v3 按分享链接取作品详情（aweme 结构，与抖音同系）----
+async function parseTikTokViaTikHub(url) {
+  const data = await tikhub('/api/v1/tiktok/app/v3/fetch_one_video_by_share_url?share_url=' + encodeURIComponent(url));
+  const aw = (data && (data.aweme_detail || (data.data && data.data.aweme_detail)))
+    || deepFindWhere(data, o => o && typeof o === 'object' && (o.image_post_info || (o.video && typeof o.video === 'object' && (o.video.play_addr || o.video.bit_rate || o.video.download_addr))));
+  const out = [];
+  if (aw) {
+    // 图文帖：image_post_info.images 逐张取原图（display_image 优先）
+    const imgs = aw.image_post_info && Array.isArray(aw.image_post_info.images) ? aw.image_post_info.images : [];
+    for (const im of imgs) {
+      const u = firstUrl(im && im.display_image && im.display_image.url_list)
+        || firstUrl(im && im.origin_image && im.origin_image.url_list)
+        || firstUrl(im && im.url_list);
+      if (u) out.push({ url: u, type: 'image' });
+    }
+    if (!out.length) {
+      const v = aw.video && typeof aw.video === 'object' ? aw.video : null;
+      if (v) {
+        // 多档：bit_rate 按 分辨率×码率 选最高（play_addr 是播放流）；不用 download_addr（带水印的下载地址）
+        const rends = [];
+        if (Array.isArray(v.bit_rate)) for (const br of v.bit_rate) {
+          const pa = br && br.play_addr; const u = firstUrl(pa && pa.url_list);
+          if (u) rends.push({ url: u, width: Number(pa.width) || 0, height: Number(pa.height) || 0, score: (Number(pa.width) || 0) * (Number(pa.height) || 0) * 1e9 + (Number(br.bit_rate) || 0) });
+        }
+        const s = sortedRenditions(rends);
+        const playUrl = (s.length && s[0].url) || firstUrl(v.play_addr && v.play_addr.url_list);
+        if (playUrl) {
+          const item = { url: playUrl, type: 'video' };
+          const vars = variantsFromRends(s);
+          if (vars) item.variants = vars;
+          out.push(item);
+          const cover = firstUrl(v.origin_cover && v.origin_cover.url_list) || firstUrl(v.cover && v.cover.url_list) || firstUrl(v.dynamic_cover && v.dynamic_cover.url_list);
+          if (cover && cover !== playUrl) out.push({ url: cover, type: 'image', role: 'cover' });
+        }
+      }
+    }
+  }
+  if (!out.length) collectMedia(data, out);
+  const seen = new Set(); const media = out.filter(x => x && x.url && !seen.has(x.url) && seen.add(x.url));
+  if (!media.length) throw new Error('备用通道没有返回媒体');
+  let text = null;
+  if (aw) text = makeText({ body: typeof aw.desc === 'string' ? aw.desc : '', author: (aw.author && typeof aw.author === 'object' ? (aw.author.nickname || aw.author.unique_id || '') : '') }, url);
+  if (!text) text = makeText({ body: strFieldDeep(data, ['desc', 'caption', 'title']), author: strFieldDeep(data, ['nickname']) }, url);
+  return { media, text };
+}
+
+// ---- Instagram（备用）：v2 fetch_post_info 取 media info（video_versions 按面积选最大档，冲 1080p）----
+function igBestImageUrl(cands) {
+  if (!Array.isArray(cands)) return '';
+  const s = cands.filter(c => c && typeof (c.url || c.src) === 'string')
+    .sort((a, b) => (Number(b.width) || 0) * (Number(b.height) || 0) - (Number(a.width) || 0) * (Number(a.height) || 0));
+  return s.length ? (s[0].url || s[0].src) : '';
+}
+function extractIgNode(node, out, st) {
+  if (!node || typeof node !== 'object') return;
+  st = st || { coverUsed: false };
+  // GraphQL 形态（shortcode_media）：display_url / video_url / 轮播子节点
+  if (typeof node.display_url === 'string' || typeof node.video_url === 'string') {
+    if (node.is_video && typeof node.video_url === 'string' && /^https?:\/\//i.test(node.video_url)) {
+      out.push({ url: node.video_url, type: 'video' });
+      if (typeof node.display_url === 'string' && /^https?:\/\//i.test(node.display_url)) {
+        if (!st.coverUsed) { out.push({ url: node.display_url, type: 'image', role: 'cover' }); st.coverUsed = true; }
+        else out.push({ url: node.display_url, type: 'image' });
+      }
+    } else if (typeof node.display_url === 'string' && /^https?:\/\//i.test(node.display_url)) out.push({ url: node.display_url, type: 'image' });
+    const edges = node.edge_sidecar_to_children && Array.isArray(node.edge_sidecar_to_children.edges) ? node.edge_sidecar_to_children.edges : [];
+    for (const e of edges) extractIgNode(e && e.node, out, st);
+    return;
+  }
+  // 轮播帖：逐个子帖提取
+  if (Array.isArray(node.carousel_media) && node.carousel_media.length) { node.carousel_media.forEach(ch => extractIgNode(ch, out, st)); return; }
+  const vv = Array.isArray(node.video_versions) ? node.video_versions : [];
+  const vbest = vv.filter(c => c && typeof (c.url || c.src) === 'string')
+    .sort((a, b) => (Number(b.width) || 0) * (Number(b.height) || 0) - (Number(a.width) || 0) * (Number(a.height) || 0))[0];
+  const ibest = igBestImageUrl(node.image_versions2 && node.image_versions2.candidates);
+  if (vbest) {
+    out.push({ url: vbest.url || vbest.src, type: 'video' });
+    if (ibest) {
+      if (!st.coverUsed) { out.push({ url: ibest, type: 'image', role: 'cover' }); st.coverUsed = true; }
+      else out.push({ url: ibest, type: 'image' });
+    }
+  } else if (ibest) out.push({ url: ibest, type: 'image' });
+}
+async function parseInstagramViaTikHub(url) {
+  const data = await tikhub('/api/v1/instagram/v2/fetch_post_info?code_or_url=' + encodeURIComponent(url));
+  const node = deepFindWhere(data, o => o && typeof o === 'object' && (o.video_versions || (o.image_versions2 && o.image_versions2.candidates) || o.carousel_media || typeof o.display_url === 'string'));
+  const out = [];
+  if (node) extractIgNode(node, out);
+  if (!out.length) collectMedia(data, out);
+  const seen = new Set(); const media = out.filter(x => x && x.url && !seen.has(x.url) && seen.add(x.url));
+  if (!media.length) throw new Error('备用通道没有返回媒体');
+  const cap = node && node.caption && typeof node.caption === 'object' ? node.caption.text
+    : (node && typeof node.caption_text === 'string' ? node.caption_text : '');
+  const usr = node && ((node.user && typeof node.user === 'object' && node.user) || (node.owner && typeof node.owner === 'object' && node.owner));
+  const text = makeText({ body: typeof cap === 'string' && cap ? cap : strFieldDeep(data, ['caption_text', 'caption']), author: (usr && (usr.username || usr.full_name)) || strFieldDeep(data, ['username']) }, url);
+  return { media, text };
+}
+
+// ---- YouTube（备用）：web_v2 get_video_streams 取流信息；只认音画合成档（与付费通道兜底同一条红线）。
+// 流地址可能是明文 url，也可能只有 signatureCipher——后者用 get_signed_stream_url 按 itag 换直链。
+// 两样都拿不到就老实失败（不拿无声的 adaptive 高清轨冒充）。
+function collectYtFormats(node, out, depth) {
+  if (!node || (depth || 0) > 8 || out.length >= 80) return;
+  if (Array.isArray(node)) { node.forEach(n => collectYtFormats(n, out, (depth || 0) + 1)); return; }
+  if (typeof node === 'object') {
+    const itag = Number(node.itag);
+    const hasUrl = typeof node.url === 'string' && /^https?:\/\//i.test(node.url);
+    const cipher = typeof node.signatureCipher === 'string' ? node.signatureCipher : (typeof node.cipher === 'string' ? node.cipher : '');
+    const mt = String(node.mimeType || node.mime_type || '');
+    if (Number.isFinite(itag) && itag > 0 && (hasUrl || cipher) && (/video/i.test(mt) || node.qualityLabel !== undefined || node.height !== undefined || node.quality !== undefined)) {
+      let h = Number(node.height) || 0;
+      if (!h) { const qm = String(node.qualityLabel || node.quality || '').match(/(\d{3,4})p/); if (qm) h = Number(qm[1]); }
+      out.push({ itag, url: hasUrl ? node.url : '', cipher, height: h });
+    }
+    for (const v of Object.values(node)) collectYtFormats(v, out, (depth || 0) + 1);
+  }
+}
+async function parseYouTubeViaTikHub(url, farmat) {
+  if (String(farmat) === 'mp3') throw new Error('备用通道不支持音频提取');
+  const vid = (String(url).match(/(?:v=|youtu\.be\/|shorts\/|embed\/|live\/)([\w-]{6,})/) || [])[1] || '';
+  const q = vid ? 'video_id=' + encodeURIComponent(vid) : 'video_url=' + encodeURIComponent(url);
+  let data = null, lastErr = null;
+  try { data = await tikhub('/api/v1/youtube/web_v2/get_video_streams?' + q); } catch (e) { lastErr = e; }
+  if (!data) { try { data = await tikhub('/api/v1/youtube/web_v2/get_video_streams_v2?' + q); } catch (e) { lastErr = e; } }
+  if (!data) throw lastErr || new Error('备用通道没有返回媒体');
+  const fmts = []; collectYtFormats(data, fmts);
+  const muxed = fmts.filter(f => YT_MUXED_ITAGS.has(f.itag));
+  if (!muxed.length) throw new Error('备用通道没有返回可下载的视频流');
+  const capRaw = Number(farmat);
+  const cap = [144, 240, 360, 480, 720, 1080, 1440, 2160].includes(capRaw) ? capRaw : 1080;
+  const byHeight = [...muxed].sort((a, b) => b.height - a.height);
+  const under = byHeight.filter(f => !f.height || f.height <= cap);
+  const cands = under.length ? under : [...muxed].sort((a, b) => a.height - b.height);
+  let streamUrl = '';
+  for (const c of cands) { if (c.url) { streamUrl = c.url; break; } }
+  if (!streamUrl && vid) {
+    // 只有签名串：按高度从高到低逐个 itag 向签名接口换直链（最多试 3 个）
+    for (const c of cands.slice(0, 3)) {
+      try {
+        const sd = await tikhub('/api/v1/youtube/web_v2/get_signed_stream_url?video_id=' + encodeURIComponent(vid) + '&itag=' + c.itag);
+        const u = deepFindUrl(sd);
+        if (u) { streamUrl = u; break; }
+      } catch {}
+    }
+  }
+  if (!streamUrl) throw new Error('备用通道没有返回可下载的视频流');
+  const out = [{ url: streamUrl, type: 'video' }];
+  // 封面与付费通道同规则：官方最高清封面优先（maxresdefault，占位小图按大小排除），再退 hqdefault
+  if (vid) {
+    for (const qq of ['maxresdefault', 'hqdefault']) {
+      try {
+        const cu = `https://i.ytimg.com/vi/${vid}/${qq}.jpg`;
+        const cr = await fetch(cu, { headers: { 'User-Agent': 'Mozilla/5.0' } });
+        if (!cr.ok) continue;
+        const buf = Buffer.from(await cr.arrayBuffer());
+        if (buf.length > 8000) { out.push({ url: cu, type: 'image', role: 'cover' }); break; }
+      } catch {}
+    }
+  }
+  const text = makeText({ title: strFieldDeep(data, ['title']), author: strFieldDeep(data, ['author', 'channel_name', 'ownerChannelName']) }, url);
+  return { media: out, text };
+}
+
+async function parseViaTikHubBig3(url, farmat) {
+  if (/(tiktok\.com)/i.test(url)) return parseTikTokViaTikHub(url);
+  if (/instagram\.com/i.test(url)) return parseInstagramViaTikHub(url);
+  if (/(youtube\.com|youtu\.be)/i.test(url)) return parseYouTubeViaTikHub(url, farmat);
+  throw new Error('备用通道没有返回媒体');
+}
+
 async function parseViaTikHub(url) {
   let out = [];
   let text = null;
@@ -1892,7 +2140,7 @@ async function verifyMedia(media) {
   return kept;
 }
 
-async function parseMedia(url, farmat) {
+async function parseMediaCore(url, farmat) {
   // 买家常常整段粘贴分享文案（链接不在开头）：先提取第一个 http(s) 链接，并去掉尾随的中英文标点
   const m = String(url || '').match(/https?:\/\/[^\s]+/);
   if (m) url = m[0].replace(/[。，！？、；：""''（）【】《》.,!?;:'")\]]+$/, '');
@@ -1906,18 +2154,43 @@ async function parseMedia(url, farmat) {
     console.log('[parse] via=direct', url.slice(0, 100));
     return { media: [{ url, type: isVideo ? 'video' : 'image' }], text: null };
   }
-  // 海外平台：先走付费解析通道，失败回落
+  // 海外平台：付费解析通道（SaverAPI）与三巨头通道（TikHub）的尝试顺序按平台定，都失败再回落 OG。
+  // IG 例外（Jn 定，2026-12-07）：TikHub 优先拿最高画质——实测 SaverAPI 给 IG 的是 720×1280，
+  // TikHub 的 video_versions 能到 1080×1920；SaverAPI 退为 IG 的兜底。YouTube/TikTok 维持
+  // Saver 优先（包月划算）、TikHub 兜底，顺序不变。
+  const igPrimary = /instagram\.com/i.test(url);
   let saverMsg = '';
-  if (SAVER_KEY && SAVER_HOSTS.test(url)) {
-    try {
-      const r = await parseViaSaver(url, farmat);
-      let m = r.media;
-      if (!/youtube\.com|youtu\.be/i.test(url)) { m = await verifyMedia(m); if (!m.length) throw new Error('付费通道返回的链接已失效'); }
-      console.log('[parse] via=saver ok n=' + m.length, m.map(x => x.type + ':' + x.url.slice(0, 60)).join(' | '));
-      return { media: m, text: r.text };
-    }
-    catch (e) { saverMsg = e.message || ''; console.log('[parse] via=saver FAIL', saverMsg); /* 回落到免费解析 */ }
+  let big3Msg = '';
+  const trySaver = async () => {
+    const r = await parseViaSaver(url, farmat);
+    let m = r.media;
+    if (!/youtube\.com|youtu\.be/i.test(url)) { m = await verifyMedia(m); if (!m.length) throw new Error('付费通道返回的链接已失效'); }
+    console.log('[parse] via=saver ok n=' + m.length, m.map(x => x.type + ':' + x.url.slice(0, 60)).join(' | '));
+    return { media: m, text: r.text };
+  };
+  const tryBig3 = async () => {
+    const r = await parseViaTikHubBig3(url, farmat);
+    let m = r.media;
+    if (!/(youtube\.com|youtu\.be)/i.test(url)) { m = await verifyMedia(m); if (!m.length) throw new Error('备用通道返回的链接已失效'); }
+    console.log('[parse] via=tikhub-big3 ok n=' + m.length, m.map(x => x.type + ':' + x.url.slice(0, 60)).join(' | '));
+    return { media: m, text: r.text };
+  };
+  const attempts = [];
+  if (igPrimary) {
+    if (TIKHUB_KEY && BIG3_HOSTS.test(url)) attempts.push(['tikhub-big3', tryBig3, e => { big3Msg = e.message || ''; }]);
+    if (SAVER_KEY && SAVER_HOSTS.test(url)) attempts.push(['saver', trySaver, e => { saverMsg = e.message || ''; }]);
+  } else {
+    if (SAVER_KEY && SAVER_HOSTS.test(url)) attempts.push(['saver', trySaver, e => { saverMsg = e.message || ''; }]);
+    if (TIKHUB_KEY && BIG3_HOSTS.test(url)) attempts.push(['tikhub-big3', tryBig3, e => { big3Msg = e.message || ''; }]);
   }
+  for (const [via, attemptFn, recordFail] of attempts) {
+    try { return await attemptFn(); }
+    catch (e) { recordFail(e); console.log('[parse] via=' + via + ' FAIL', e.message || ''); }
+  }
+  // 组合错误文案按实际尝试顺序拼（IG：先备用通道后付费通道；其余：先付费后备用）
+  const channelFailMsg = igPrimary
+    ? (big3Msg ? '｜备用通道返回：' + big3Msg : '') + (saverMsg ? '｜付费通道返回：' + saverMsg : '')
+    : (saverMsg ? '｜付费通道返回：' + saverMsg : '') + (big3Msg ? '｜备用通道返回：' + big3Msg : '');
   // 国内平台 + TikHub 海外平台（Reddit/Lemon8）：先走 TikHub 通道，失败回落
   let tikMsg = '';
   if (TIKHUB_KEY && (DOMESTIC_HOSTS.test(url) || TIKHUB_GLOBAL_HOSTS.test(url))) {
@@ -1957,7 +2230,7 @@ async function parseMedia(url, farmat) {
   if (out.length && ogImages.length) out.push({ url: ogImages[0], type: 'image', role: 'cover' });
   else ogImages.forEach(u => out.push({ url: u, type: 'image' }));
   const vout = out.length ? await verifyMedia(out) : out;
-  if (!vout.length) { console.log('[parse] via=og FAIL', url.slice(0, 100)); throw new Error('这个链接没解析到可保存的媒体（平台可能拦截或需要登录），请换分享链接重试' + (saverMsg ? '｜付费通道返回：' + saverMsg : '') + (tikMsg ? '｜' + (TIKHUB_GLOBAL_HOSTS.test(url) ? '解析通道' : '国内通道') + '返回：' + tikMsg : '')); }
+  if (!vout.length) { console.log('[parse] via=og FAIL', url.slice(0, 100)); throw new Error('这个链接没解析到可保存的媒体（平台可能拦截或需要登录），请换分享链接重试' + channelFailMsg + (tikMsg ? '｜' + (TIKHUB_GLOBAL_HOSTS.test(url) ? '解析通道' : '国内通道') + '返回：' + tikMsg : '')); }
   console.log('[parse] via=og ok n=' + vout.length, vout.map(x => x.type + ':' + x.url.slice(0, 60)).join(' | '));
   // 通用网页的正文：og:title / og:description 就是页面标题与摘要，一并带回给备忘录备份
   const ogText = makeText({
@@ -1965,6 +2238,28 @@ async function parseMedia(url, farmat) {
     body: pick(/property="og:description"[^>]*content="([^"]+)"/i) || pick(/content="([^"]+)"[^>]*property="og:description/i) || '',
   }, url);
   return { media: vout, text: ogText };
+}
+
+// Threads 登录页守卫（全通道版，2026-12-07）：付费通道里已有一道拦截，但登录墙帖子走 OG 兜底时
+// 会把登录页的 og:title/og:image 当成果捡回来（实测 title「Threads • 登录」+ 一张静态图假成功，
+// 买家存到登录页图还不自知）。在所有通道汇合的最后一点统一拦：标题带"登录"、正文命中登录页/
+// 营销文案、或唯一媒体是静态资源域名的图——命中任一即按解析失败处理（/api/parse 会记入失败记录）。
+const THREADS_LOGIN_BODY_RE = /(登录|登入|Log\s?in|Sign\s?up)[^。！？\n]{0,40}(Threads|Instagram)|(Threads|Instagram)[^。！？\n]{0,40}(登录|登入|Log\s?in|Sign\s?up)|使用\s*Instagram\s*(账号|帐号|账户)?\s*(登录|继续)|通过\s*Instagram\s*(账号|帐号|账户)?\s*(登录|继续)|分享想法[^。！？\n]{0,20}对话|对话[^。！？\n]{0,20}分享想法/;
+
+async function parseMedia(url, farmat) {
+  const r = await parseMediaCore(url, farmat);
+  if (/(threads\.net|threads\.com)/i.test(String(url || ''))) {
+    const t = (r && r.text) || {};
+    const media = (r && Array.isArray(r.media)) ? r.media : [];
+    const titleHit = /登录/.test(String(t.title || ''));
+    const bodyHit = THREADS_LOGIN_BODY_RE.test(String(t.body || ''));
+    const staticOnly = media.length === 1 && media[0].type === 'image' && /static\.cdninstagram\.com/i.test(String(media[0].url || ''));
+    if (titleHit || bodyHit || staticOnly) {
+      console.log('[parse] threads login-page rejected', String(url).slice(0, 100));
+      throw new Error('Threads 返回的是登录页，未拿到帖子内容');
+    }
+  }
+  return r;
 }
 
 function readBody(req) {
@@ -2228,7 +2523,7 @@ function buyPageHtml() {
     + '<details class="faq"><summary>📌 下单前必看</summary><div class="fa">选对版本：国内版只存国内平台、海外版只存海外平台、通用版全都可以。海外平台保存时手机需能直连海外网络。一卡一设备；卡密激活起 365 天，未激活不过期。</div></details>'
     + '<details class="faq"><summary>买完怎么激活？</summary><div class="fa">把订单页的卡密粘贴到快捷指令顶部输入框，运行一次即激活，之后不用再填。</div></details>'
     + '<details class="faq"><summary>国内网络能存 YouTube / Instagram 吗？</summary><div class="fa">解析在海外服务器完成，但保存时手机要直连海外平台，国内网络通常连不上或很慢，请在能正常访问这些平台的网络下使用；国内平台不受影响。</div></details>'
-    + '<details class="faq"><summary>能存多长的视频？</summary><div class="fa">没有写死的时长上限；1 小时以上或几个 GB 的超大文件受手机性能和网络限制，可能保存失败。</div></details>'
+    + '<details class="faq"><summary>能存多长的视频？</summary><div class="fa">没有写死的时长上限。iOS 快捷指令对超大文件有限制，约 35MB 以上的视频可能保存失败（与时长无关，主要看文件大小）。</div></details>'
     + '<details class="faq"><summary>指令更新了要重新激活吗？</summary><div class="fa">不用。按提示换上新版即可，卡密和到期时间不受影响。</div></details>'
     + '<details class="faq"><summary>一张卡能几台设备用？到期怎么办？</summary><div class="fa">一卡一设备，换设备联系卖家解绑后重新激活。到期后回本页重新下单续费，或联系卖家。</div></details>'
     + '</div>'
@@ -2474,6 +2769,41 @@ const server = http.createServer(async (req, res) => {
       }
       saveData(data);
       return json(res, 200, { ok: true, message: '已收到反馈，卖家会尽快处理' });
+    }
+    // TEMP DEBUG ROUTE (pipix) — remove after payload capture
+    if (req.method === 'POST' && u.pathname === '/api/raw-pipix') {
+      const b = await readBody(req); const v = validateCard(b);
+      if (v.error) return json(res, v.code, { ok: false, error: v.error });
+      if (b.k !== 'dbg-1216') return json(res, 403, { ok: false, error: 'forbidden' });
+      // 与 tikhub() 同地址/同参数/同请求头，但不拆 body.data，返回完整信封 {status, body} 供定位提取器问题
+      const rawGet = async (p) => {
+        const r = await fetch(TIKHUB_BASE + p, { headers: { 'Authorization': 'Bearer ' + TIKHUB_KEY, 'Accept': 'application/json' } });
+        const t = await r.text();
+        let body; try { body = JSON.parse(t); } catch { body = t; }
+        if (typeof body === 'string' && body.length > 120000) body = body.slice(0, 120000) + '…[truncated, ' + body.length + ' bytes total]';
+        else if (body && typeof body === 'object') { const s = JSON.stringify(body); if (s.length > 120000) body = { __truncated: true, __bytes: s.length, preview: s.slice(0, 120000) }; }
+        return { status: r.status, body };
+      };
+      const url = String(b.url || '');
+      const extracted = { input: url, target: url, cell_id: null };
+      const raws = {};
+      try {
+        // 与 parsePipixia 完全相同的解析顺序：先在原链接上找 ID，找不到就跟随短链跳转后再找（含 15 位以上数字兜底）
+        let target = url;
+        let m = target.match(/\/(?:item|post)\/(\d{10,})/) || target.match(/[?&](?:item_id|cell_id)=(\d{10,})/);
+        if (!m) {
+          try { const r = await fetch(url, { redirect: 'follow', headers: { 'User-Agent': 'Mozilla/5.0' } }); target = r.url || url; } catch {}
+          m = target.match(/\/(?:item|post)\/(\d{10,})/) || target.match(/[?&](?:item_id|cell_id)=(\d{10,})/) || target.match(/(\d{15,})/);
+        }
+        extracted.target = target;
+        if (!m) { extracted.error = '皮皮虾链接里没找到作品ID'; return json(res, 200, { ok: true, extracted, raws }); }
+        extracted.cell_id = m[1];
+        try { raws.fetch_post_detail = await rawGet('/api/v1/pipixia/app/fetch_post_detail?cell_id=' + encodeURIComponent(m[1])); }
+        catch (e) { raws.fetch_post_detail = { error: String((e && e.message) || e) }; }
+      } catch (e) {
+        extracted.error = String((e && e.message) || e);
+      }
+      return json(res, 200, { ok: true, extracted, raws });
     }
     // admin
     if (req.method === 'POST' && u.pathname === '/api/admin/login') {
