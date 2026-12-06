@@ -1966,6 +1966,24 @@ const server = http.createServer(async (req, res) => {
       out.webShort = await probe('web+shortlink', '/api/v1/kuaishou/web/fetch_one_video_by_url?url=' + encodeURIComponent(url));
       if (resolved && resolved.startsWith('http') && resolved !== url) out.webResolved = await probe('web+resolved', '/api/v1/kuaishou/web/fetch_one_video_by_url?url=' + encodeURIComponent(resolved));
       out.appShort = await probe('app+share_text', '/api/v1/kuaishou/app/fetch_one_video_by_url?share_text=' + encodeURIComponent(url));
+      // 追加：把能用的那个响应里 photos[0] 的字段名摊开看（找动图字段），再按 photoId 试三个详情接口
+      try {
+        const d = await tikhub('/api/v1/kuaishou/app/fetch_one_video_by_url?share_text=' + encodeURIComponent(url));
+        const ph = d && Array.isArray(d.photos) && d.photos[0];
+        if (ph) {
+          out.photoKeys = Object.keys(ph);
+          out.photoScalars = {};
+          for (const k of Object.keys(ph)) { const val = ph[k]; if (val === null || typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean') out.photoScalars[k] = typeof val === 'string' ? val.slice(0, 90) : val; }
+        }
+      } catch (e) { out.photoKeysErr = String(e.message || e).slice(0, 120); }
+      const pid = (resolved.match(/photo\/([A-Za-z0-9]+)/) || resolved.match(/photoId=([A-Za-z0-9]+)/) || [])[1] || '';
+      out.photoId = pid;
+      if (pid) {
+        out.appById = await probe('app/fetch_one_video?photo_id', '/api/v1/kuaishou/app/fetch_one_video?photo_id=' + encodeURIComponent(pid));
+        out.webV2ById = await probe('web/fetch_one_video_v2?photo_id', '/api/v1/kuaishou/web/fetch_one_video_v2?photo_id=' + encodeURIComponent(pid));
+        out.batch = await probe('app/fetch_videos_batch?photo_ids', '/api/v1/kuaishou/app/fetch_videos_batch?photo_ids=' + encodeURIComponent(pid));
+      }
+      out.webShareText = await probe('web/fetch_one_video?share_text', '/api/v1/kuaishou/web/fetch_one_video?share_text=' + encodeURIComponent(url));
       return json(res, 200, { ok: true, out });
     }
     if (req.method === 'POST' && u.pathname === '/api/parse') {
