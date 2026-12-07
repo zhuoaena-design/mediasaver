@@ -1795,6 +1795,23 @@ function extractReddit(post, out) {
       const s = (meta && meta.s) || it.s || it.source || null;
       const su = s && (typeof s.u === 'string' ? s.u : (typeof s.url === 'string' ? s.url : ''));
       if (su) { gpush(su); continue; }
+      // GraphQL 图集的真实形状（2026-12-07 raw 抓包确认，/gallery/1v93535）：gallery.items[].media
+      // 是 ImageAsset——原图直链在 media.url（i.redd.it 全尺寸），另有 small→xxxlarge 预览档；
+      // 载荷里根本没有 mediaMetadata/media_metadata，旧代码按那两个键找图永远落空（"没有返回媒体"）。
+      // 原图优先；没有原图时取最宽的一档预览。
+      const im = (it.media && typeof it.media === 'object') ? it.media : null;
+      if (im) {
+        if (typeof im.url === 'string' && isImageUrl(im.url)) { gpush(im.url); continue; }
+        let bestIm = null;
+        for (const k of ['xxxlarge', 'xxlarge', 'xlarge', 'large', 'medium', 'small']) {
+          const rs = im[k];
+          if (rs && typeof rs.url === 'string') {
+            const w = Number((rs.dimensions && rs.dimensions.width) || 0);
+            if (!bestIm || w > bestIm.w) bestIm = { url: rs.url, w };
+          }
+        }
+        if (bestIm) { gpush(bestIm.url); continue; }
+      }
       const du = (it.media && typeof it.media === 'object' && it.media.download && typeof it.media.download.url === 'string') ? it.media.download.url
         : (typeof it.url === 'string' && isImageUrl(it.url) ? it.url : '');
       if (du) gpush(du);
@@ -3152,66 +3169,6 @@ const server = http.createServer(async (req, res) => {
       }
       saveData(data);
       return json(res, 200, { ok: true, message: '已收到反馈，卖家会尽快处理' });
-    }
-    // TEMP DEBUG ROUTE (misc) — remove after payload capture
-    if (req.method === 'POST' && u.pathname === '/api/raw-misc') {
-      const b = await readBody(req); const v = validateCard(b);
-      if (v.error) return json(res, v.code, { ok: false, error: v.error });
-      if (b.k !== 'dbg-1216') return json(res, 403, { ok: false, error: 'forbidden' });
-      // 与 tikhub()/tikhubPost() 同地址/同参数/同请求头，但不拆 body.data，返回完整信封 {status, body}
-      const rawTrunc = (body) => {
-        if (typeof body === 'string' && body.length > 120000) return body.slice(0, 120000) + '…[truncated, ' + body.length + ' bytes total]';
-        if (body && typeof body === 'object') { const s = JSON.stringify(body); if (s.length > 120000) return { __truncated: true, __bytes: s.length, preview: s.slice(0, 120000) }; }
-        return body;
-      };
-      const rawGet = async (p) => {
-        const r = await fetch(TIKHUB_BASE + p, { headers: { 'Authorization': 'Bearer ' + TIKHUB_KEY, 'Accept': 'application/json' } });
-        const t = await r.text();
-        let body; try { body = JSON.parse(t); } catch { body = t; }
-        return { status: r.status, body: rawTrunc(body) };
-      };
-      const rawPost = async (p, bodyObj) => {
-        const r = await fetch(TIKHUB_BASE + p, { method: 'POST', headers: { 'Authorization': 'Bearer ' + TIKHUB_KEY, 'Accept': 'application/json', 'Content-Type': 'application/json' }, body: JSON.stringify(bodyObj || {}) });
-        const t = await r.text();
-        let body; try { body = JSON.parse(t); } catch { body = t; }
-        return { status: r.status, body: rawTrunc(body) };
-      };
-      const url = String(b.url || '');
-      const kind = String(b.kind || '');
-      const raws = {};
-      if (kind === 'wechat') {
-        // 与 parseWechatMp 的原始结构调用完全相同：fetch_article_detail_h5 POST {url, raw:true}
-        // （找公众号文章里语音/音频地址到底藏在哪个字段）
-        try { raws.fetch_article_detail = await rawPost('/api/v1/wechat_mp/v2/fetch_article_detail_h5', { url, raw: true }); }
-        catch (e) { raws.fetch_article_detail = { error: String((e && e.message) || e) }; }
-      } else if (kind === 'ytpost') {
-        // 与 parseYouTubePost 完全相同：post_id 从 /post/<id> 提取，走 youtube/web_v2/get_post_detail
-        // （找社区帖子载荷里作者/频道名字段到底叫什么）
-        const pm = url.match(/youtube\.com\/post\/([\w-]+)/i);
-        if (!pm) raws.get_post_detail = { error: '链接里没找到帖子ID' };
-        else {
-          try { raws.get_post_detail = await rawGet('/api/v1/youtube/web_v2/get_post_detail?post_id=' + encodeURIComponent(pm[1])); }
-          catch (e) { raws.get_post_detail = { error: String((e && e.message) || e) }; }
-        }
-      } else if (kind === 'reddit') {
-        // 与 parseReddit 完全相同：帖子 ID 用同一条正则从链接里提（含 /gallery/ 形态），
-        // 走 reddit/app/fetch_post_details?post_id=t3_<id>（找图集帖载荷的真实结构——
-        // /gallery/ 帖已能到达通道，但返回"没解析到媒体"，提取器假设的图集结构对不上）
-        const m = url.match(/redd\.it\/([a-z0-9]+)/i) || url.match(/(?:comments|gallery)\/([a-z0-9]+)/i);
-        if (!m) raws.fetch_post_details = { error: '链接里没找到帖子ID' };
-        else {
-          try { raws.fetch_post_details = await rawGet('/api/v1/reddit/app/fetch_post_details?post_id=' + encodeURIComponent('t3_' + m[1].toLowerCase())); }
-          catch (e) { raws.fetch_post_details = { error: String((e && e.message) || e) }; }
-        }
-      } else if (kind === 'bili') {
-        // 与 parseBilibili 的详情调用完全相同：bilibili/web/fetch_one_video_v3?url=<整条链接>
-        // （找某些普通视频详情失败、只剩封面时 TikHub 到底返回了什么）
-        try { raws.fetch_one_video_v3 = await rawGet('/api/v1/bilibili/web/fetch_one_video_v3?url=' + encodeURIComponent(url)); }
-        catch (e) { raws.fetch_one_video_v3 = { error: String((e && e.message) || e) }; }
-      } else {
-        return json(res, 400, { ok: false, error: 'unknown kind' });
-      }
-      return json(res, 200, { ok: true, raws });
     }
     // admin
     if (req.method === 'POST' && u.pathname === '/api/admin/login') {
