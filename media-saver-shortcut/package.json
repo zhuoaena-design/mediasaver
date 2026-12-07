@@ -1,1 +1,1 @@
-{"name":"media-saver-shortcut","version":"1.0.0","main":"server.js","scripts":{"start":"node server.js"}}
+{"dependencies":{"ffmpeg-static":"^5.2.0"},"main":"server.js","name":"media-saver-shortcut","scripts":{"start":"node server.js"},"version":"1.0.0"}
