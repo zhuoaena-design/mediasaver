@@ -886,6 +886,26 @@ async function ytTikHubSignUrl(videoId, itag) {
     return deepFindUrl(sd) || '';
   } catch { return ''; }
 }
+// HLS 清单排除（2026-12-07 线上实测修正）：TikHub _v2 分离档里混有 HLS 清单条目
+// （实测 Rick Astley 的 itag270 直链指向 manifest.googlevideo.com/api/manifest/
+// hls_playlist/...——那是播放列表不是媒体流，mime/高度看着都像正常档、会被挑中，
+// 代理拿它当视频轨喂 ffmpeg 必然在下载时 502；三星 2160 同理，挑中清单条目后尾探
+// 失败、整条作废）。判定只看地址形状与 mime 关键词，不维护 itag 黑名单：地址含清单
+// 主机/路径、或路径以 .m3u8 结尾、或 mime 含 mpegurl/hls 的都是清单。无址条目
+// （老端点签名型）预判不了，先留在池里，签名换回真址后按同一规则复查。
+function ytIsHlsManifestUrl(u) {
+  const s = String(u || '');
+  if (!s) return false;
+  if (/manifest\.googlevideo\.com/i.test(s) || /\/api\/manifest\//i.test(s)) return true;
+  if (/\.m3u8$/i.test(s.split(/[?#]/)[0])) return true;
+  return false;
+}
+function ytEntryIsHlsManifest(f) {
+  if (!f) return false;
+  if (ytIsHlsManifestUrl(f.url)) return true;
+  if (/mpegurl|hls/i.test(String(f.mimeType || ''))) return true;
+  return false;
+}
 // TikHub 自适应解析入口：成功返回 {media, text}（形状与 Innertube 入口一致，视频走
 // 本站合流代理 + 官方封面）；任何失败返回 null，parse 层继续往下落 Innertube / 既有链。
 async function parseYouTubeViaTikHubAdaptive(url, tier) {
@@ -894,21 +914,44 @@ async function parseYouTubeViaTikHubAdaptive(url, tier) {
   if (!vid) return null; // 社区帖子等链接抽不出视频 ID，不在这条路上（既有链会处理）
   const formats = await youtubeTikHubAdaptiveStreams(vid);
   if (!formats) { console.log('[yt-tikhub] no adaptive formats — falling back'); return null; }
+  // HLS 清单条目先整体剔除（带直链/mime 可判的当场判；无址签名型条目判不了，留在
+  // 池里，换址后复查）。清单条目绝不能进挑档视图——挑中它等于挑中一张播放列表。
+  const usable = formats.filter(f => {
+    if (ytEntryIsHlsManifest(f)) { console.log('[yt-tikhub] excluded HLS manifest itag=' + f.itag); return false; }
+    return true;
+  });
+  usable.data = formats.data;
   // pickYtPair 只认带 url 的条目：签名条目先垫一个占位 url 进挑档视图（_src 指回原
   // 条目），挑中后立刻换真址——占位串绝不进令牌、绝不被请求。
-  const view = formats.map(f => ({ ...f, url: f.url || ('sig:itag:' + f.itag), _src: f }));
-  const pick = pickYtPair(view, tier);
-  if (!pick) { console.log('[yt-tikhub] no pair for tier=' + tier + ' — falling back'); return null; }
-  const resolved = {};
-  for (const [kind, entry] of [['v', pick.video], ['a', pick.audio]]) {
-    const src = entry._src || entry;
-    let u = src.url || '';
-    if (!u) {
-      u = await ytTikHubSignUrl(vid, src.itag);
-      if (!u) { console.log('[yt-tikhub] sign failed for itag' + src.itag + ' — falling back'); return null; }
+  // 挑档→换址→复查循环：签名换回的地址若仍是清单，把那一条拉黑（按对象引用）重挑，
+  // 直到凑出一对干净的、或候选耗尽；轮数以视频候选数为界，每轮至少拉黑一条。
+  const banned = new Set();
+  const maxRounds = Math.max(1, usable.filter(f => /^video\//i.test(f.mimeType || '')).length);
+  let resolved = null;
+  for (let round = 0; round < maxRounds && !resolved; round++) {
+    const view = usable.filter(f => !banned.has(f)).map(f => ({ ...f, url: f.url || ('sig:itag:' + f.itag), _src: f }));
+    const pick = pickYtPair(view, tier);
+    if (!pick) { console.log('[yt-tikhub] no pair for tier=' + tier + ' — falling back'); return null; }
+    const attempt = {};
+    let manifestHit = false;
+    for (const [kind, entry] of [['v', pick.video], ['a', pick.audio]]) {
+      const src = entry._src || entry;
+      let u = src.url || '';
+      if (!u) {
+        u = await ytTikHubSignUrl(vid, src.itag);
+        if (!u) { console.log('[yt-tikhub] sign failed for itag' + src.itag + ' — falling back'); return null; }
+      }
+      if (ytIsHlsManifestUrl(u)) {
+        console.log('[yt-tikhub] excluded HLS manifest itag=' + src.itag + ' (resolved after sign)');
+        banned.add(src);
+        manifestHit = true;
+        break;
+      }
+      attempt[kind] = { src, url: u };
     }
-    resolved[kind] = { src, url: u };
+    if (!manifestHit) resolved = attempt;
   }
+  if (!resolved) { console.log('[yt-tikhub] no clean pair for tier=' + tier + ' — falling back'); return null; }
   // 尾部可拉取性探针（与 Innertube 路同一道）：任一条探不过整条作废、落回下一级
   const probes = await Promise.all([
     ytProbeStream({ url: resolved.v.url, contentLength: resolved.v.src.contentLength }),
@@ -935,7 +978,7 @@ async function parseYouTubeViaTikHubAdaptive(url, tier) {
     } catch {}
   }
   console.log('[yt-tikhub] tier=' + tier + ' pick v=itag' + resolved.v.src.itag + ' ' + resolved.v.src.width + 'x' + resolved.v.src.height + ' a=itag' + resolved.a.src.itag);
-  const text = makeText({ title: strFieldDeep(formats.data, ['title']), author: strFieldDeep(formats.data, ['author', 'channel_name', 'ownerChannelName']) }, url);
+  const text = makeText({ title: strFieldDeep(usable.data, ['title']), author: strFieldDeep(usable.data, ['author', 'channel_name', 'ownerChannelName']) }, url);
   return { media: out, text };
 }
 
@@ -4154,98 +4197,6 @@ const server = http.createServer(async (req, res) => {
       }
       saveData(data);
       return json(res, 200, { ok: true, message: '已收到反馈，卖家会尽快处理' });
-    }
-    if (req.method === 'POST' && u.pathname === '/api/raw-ig3') {
-      // TEMP 调试路由（IG 1080p 档位调查·第二轮）：验卡 + 口令，门禁与 /api/raw-ig2 完全一致；调查完即删。
-      // v2/fetch_post_info 已实测封顶 720p 且无 DASH 清单；本路由横扫 TikHub 其他候选 IG 接口，
-      // 只回摘要（版本档位/最大尺寸/有无清单/顶层键名）——绝不回媒体地址与 token。
-      // SaverAPI 无「按帖子取 IG 媒体信息」的专用端点（其 IG 帖子下载只有 all-in-one，专用端点仅
-      // /instagram-profile 按用户名查资料），故本轮不含 Saver。
-      const b = await readBody(req); const v = validateCard(b, clientIpOf(req));
-      if (v.error || b.k !== 'dbg-1216') return json(res, 404, { ok: false });
-      const url = String(b.url || '');
-      const code = (url.match(/instagram\.com\/(?:reel|reels|p|tv)\/([A-Za-z0-9_-]+)/i) || [])[1] || '';
-      const mediaId = (() => {
-        if (!code) return '';
-        try {
-          const A = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
-          let n = 0n;
-          for (const ch of code) { const idx = A.indexOf(ch); if (idx < 0) return ''; n = n * 64n + BigInt(idx); }
-          return n.toString();
-        } catch { return ''; }
-      })();
-      const digest = (root) => {
-        const arrays = []; let dash = false; let maxArea = 0, maxDim = '';
-        const walk = (n, d) => {
-          if (!n || d > 12) return;
-          if (Array.isArray(n)) { n.forEach(x => walk(x, d + 1)); return; }
-          if (typeof n === 'object') {
-            for (const [k, val] of Object.entries(n)) {
-              if (k === 'video_versions' && Array.isArray(val)) {
-                arrays.push(val.slice(0, 12).map(c => (c && c.width) + 'x' + (c && c.height)));
-                for (const c of val) {
-                  const w = Number(c && c.width) || 0, h = Number(c && c.height) || 0;
-                  if (w * h > maxArea) { maxArea = w * h; maxDim = w + 'x' + h; }
-                }
-              }
-              if (typeof val === 'string' && val.length > 50 && (/dash/i.test(k) || val.includes('MPD') || val.includes('AdaptationSet'))) dash = true;
-              walk(val, d + 1);
-            }
-          }
-        };
-        walk(root, 0);
-        const seenArr = new Set(); const versions = [];
-        for (const a of arrays) { const s = a.join(','); if (!seenArr.has(s)) { seenArr.add(s); versions.push(a); } }
-        const keys = root && typeof root === 'object' && !Array.isArray(root) ? Object.keys(root).slice(0, 25) : [];
-        return { versions: versions.slice(0, 6), maxDim, dashManifest: dash, keys };
-      };
-      const eu = encodeURIComponent(url), ec = encodeURIComponent(code), em = encodeURIComponent(mediaId);
-      const cands = [
-        { endpoint: '/api/v1/instagram/v1/fetch_post_info', path: '/api/v1/instagram/v1/fetch_post_info?code_or_url=' + eu },
-        { endpoint: '/api/v1/instagram/v2/fetch_media_info', path: mediaId ? '/api/v1/instagram/v2/fetch_media_info?media_id=' + em : null },
-        { endpoint: '/api/v1/instagram/v1/fetch_media_info', path: mediaId ? '/api/v1/instagram/v1/fetch_media_info?media_id=' + em : null },
-        { endpoint: '/api/v1/instagram/v2/fetch_post_detail', path: '/api/v1/instagram/v2/fetch_post_detail?code_or_url=' + eu },
-        { endpoint: '/api/v1/instagram/v1/fetch_post_info?shortcode', path: code ? '/api/v1/instagram/v1/fetch_post_info?shortcode=' + ec : null },
-      ];
-      const results = [];
-      for (const c of cands) {
-        if (!c.path) { results.push({ endpoint: c.endpoint, err: 'no shortcode/media_id derivable from url', versions: [], maxDim: '', dashManifest: false, keys: [] }); continue; }
-        try {
-          const dg = digest(await tikhub(c.path));
-          results.push({ endpoint: c.endpoint, err: '', ...dg });
-        } catch (e) {
-          results.push({ endpoint: c.endpoint, err: String((e && e.message) || e).slice(0, 200), versions: [], maxDim: '', dashManifest: false, keys: [] });
-        }
-      }
-      return json(res, 200, { ok: true, results });
-    }
-    if (req.method === 'POST' && u.pathname === '/api/raw-tg2') {
-      // TEMP 调试路由（Telegram 视频在 Render 上 fetch failed 调查）：验卡 + 口令，门禁与 /api/raw-ig2 完全一致；调查完即删。
-      // 只探可达性（状态码/短错误/内容特征布尔），绝不回页面正文与文件地址。固定样本 t.me/telegram/453。
-      const b = await readBody(req); const v = validateCard(b, clientIpOf(req));
-      if (v.error || b.k !== 'dbg-1216') return json(res, 404, { ok: false });
-      const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15';
-      const probe = async (target, note, checks) => {
-        const r = { host: '', status: 0, err: '', note };
-        try { r.host = new URL(target).host; } catch {}
-        const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 15000);
-        try {
-          const resp = await fetch(target, { headers: { 'User-Agent': UA }, redirect: 'follow', signal: ctl.signal });
-          r.status = resp.status;
-          const text = await resp.text();
-          if (checks) Object.assign(r, checks(text));
-        } catch (e) { r.err = String((e && e.message) || e).slice(0, 200); }
-        clearTimeout(to);
-        return r;
-      };
-      const EMBED = 'https://t.me/telegram/453?embed=1&mode=tme';
-      const probes = [];
-      probes.push(await probe(EMBED, 't.me embed page (production fallback target)', t => ({ htmlHasVideo: t.includes('<video'), htmlHasTelesco: t.includes('telesco.pe') })));
-      probes.push(await probe('https://t.me/', 'bare t.me root', null));
-      probes.push(await probe('https://telegram.org/', 'telegram.org root', null));
-      probes.push(await probe('https://api.telegram.org/', 'Bot API host (any HTTP status = reachable)', null));
-      probes.push(await probe('https://r.jina.ai/' + EMBED, 'reader-proxy fetch of the embed page', t => ({ textHasMp4: t.includes('.mp4'), textHasTelesco: t.includes('telesco.pe') })));
-      return json(res, 200, { ok: true, probes });
     }
     // admin
     if (req.method === 'POST' && u.pathname === '/api/admin/login') {
