@@ -4,12 +4,35 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { spawn } = require('child_process');
-// B站 DASH 合流代理用的 ffmpeg 二进制（ffmpeg-static 自带，Render 上没有系统 ffmpeg 可依赖）；
-// 拿不到二进制时 DASH 路径自动关闭、回落 720p 单文件，服务其余功能不受影响。
-// FFMPEG_PATH 环境变量可覆盖二进制路径（本地调试 / 以后换系统 ffmpeg 时用）。
+const { spawn, execFileSync } = require('child_process');
+// B站 DASH 合流代理用的 ffmpeg 二进制：启动时按顺序实测候选——FFMPEG_PATH 环境变量 →
+// ffmpeg-static 自带二进制（先补执行权限）→ 系统 PATH 里的 ffmpeg——第一个真能跑起来
+// （-version 探测通过）的才用。（2026-12-07 首版教训：只验路径字符串存在不够，Render 上
+// 静态二进制起不来时令牌照发、代理请求全挂 502。）一个都跑不起来时 FFMPEG_BIN=''，
+// DASH 路径自动关闭、回落 720p 单文件，服务其余功能不受影响。
+// FFMPEG_STATIC_PATH 仅供测试时覆盖静态二进制路径（模拟损坏/缺失），生产不用。
 let FFMPEG_BIN = '';
-try { FFMPEG_BIN = process.env.FFMPEG_PATH || require('ffmpeg-static') || ''; } catch { FFMPEG_BIN = ''; }
+(function resolveFfmpeg() {
+  let staticPath = '';
+  try { staticPath = process.env.FFMPEG_STATIC_PATH || require('ffmpeg-static') || ''; } catch { staticPath = ''; }
+  if (staticPath) { try { if (fs.existsSync(staticPath)) fs.chmodSync(staticPath, 0o755); } catch {} }
+  const candidates = [];
+  if (process.env.FFMPEG_PATH) candidates.push(['FFMPEG_PATH', process.env.FFMPEG_PATH]);
+  if (staticPath) candidates.push(['ffmpeg-static', staticPath]);
+  candidates.push(['system PATH', 'ffmpeg']);
+  for (const [label, bin] of candidates) {
+    try {
+      execFileSync(bin, ['-version'], { timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'] });
+      FFMPEG_BIN = bin;
+      console.log('[ffmpeg] resolved via ' + label + ': ' + bin);
+      return;
+    } catch (e) {
+      console.log('[ffmpeg] candidate ' + label + ' (' + bin + ') unusable: ' + (e && e.code ? e.code : 'failed to run'));
+    }
+  }
+  FFMPEG_BIN = '';
+  console.log('[ffmpeg] NO usable ffmpeg — Bilibili DASH remux disabled (durl 720p fallback only)');
+})();
 // ===== 统一配色主题（纯展示，不影响任何逻辑）：暖色渐变底 + 磨砂白卡 + 粉彩色块 + 黑胶囊按钮 =====
 // 单一主题：所有页面共用同一套 CSS 变量（见 THEME_CSS），不再随机轮换。
 const THEME_JS = '';
@@ -2356,6 +2379,39 @@ function extractTelegram(data, postId, out) {
   return node;
 }
 
+// ---- Telegram 官方嵌入页兜底（2026-12-07 修复「视频帖只回缩略图」）：
+// TikHub 的 telegram 详情/列表对视频帖不回视频文件地址（实测 t.me/telegram/453、456、459
+// 三条视频帖经现通道都只剩一张 320×320 海报图，而 453 的视频本体是 1920×1920 的 mp4）。
+// t.me 官方嵌入页 https://t.me/<频道>/<帖ID>?embed=1&mode=tme 的 HTML 里有现成直链：
+// 视频在 <video class="tgme_widget_message_video" src="https://cdn*.telesco.pe/file/….mp4?token=…">，
+// 海报在 tgme_widget_message_video_thumb 的 background-image，照片在
+// tgme_widget_message_photo_wrap 的 background-image，正文在 tgme_widget_message_text。
+// 本函数只解析嵌入页：照片（组图全收）→ 视频 → 海报（有视频时标 cover，与 B站/西瓜附带封面一致）。
+function extractTelegramEmbed(html, out) {
+  const meta = { body: '', author: '' };
+  if (typeof html !== 'string' || !html) return meta;
+  const unesc = s => String(s || '').replace(/&amp;/g, '&');
+  const push = (u, type, role) => {
+    u = unesc(u);
+    if (!/^https?:\/\//i.test(u) || out.find(x => x.url === u) || out.length >= 20) return;
+    const it = { url: u, type };
+    if (role) it.role = role;
+    out.push(it);
+  };
+  for (const m of html.matchAll(/tgme_widget_message_photo_wrap[^>]*?background-image:url\('([^']+)'\)/gi)) push(m[1], 'image');
+  let hasVideo = false;
+  for (const m of html.matchAll(/<video[^>]+src="([^"]+)"/gi)) { push(m[1], 'video'); hasVideo = true; }
+  if (hasVideo) {
+    const th = html.match(/tgme_widget_message_video_thumb[^>]*?background-image:url\('([^']+)'\)/i);
+    if (th) push(th[1], 'image', 'cover');
+  }
+  const tm = html.match(/tgme_widget_message_text[^>]*>([\s\S]*?)<\/div>/i);
+  if (tm) meta.body = tm[1];
+  const am = html.match(/tgme_widget_message_owner_name[^>]*>(?:<[^>]+>)*([^<]+)</i);
+  if (am) meta.author = am[1].trim();
+  return meta;
+}
+
 async function parseTelegram(url) {
   const m = String(url).match(/(?:t\.me|telegram\.me)\/(?:s\/)?([^/?#\s]+)\/(\d+)/i);
   if (!m) throw new Error('Telegram 链接里没找到帖子（需要 t.me/频道名/帖子ID 形式的公开帖链接）');
@@ -2379,12 +2435,32 @@ async function parseTelegram(url) {
       if (hit) { node = extractTelegram({ post: hit }, postId, out); if (!data) data = list; }
     } catch (e) { if (!firstErr) firstErr = e; }
   }
+  // 嵌入页兜底：通道结果里没有视频时（视频帖经 TikHub 只回海报图，详情/列表都拿不到
+  // 视频地址），抓官方嵌入页补视频。嵌入页解析出视频就以它的媒体为准（通道回的那张
+  // 图只是视频海报，避免与嵌入页封面重复收）；照片帖嵌入页没有 <video>，通道结果
+  // 原样保留不受影响；通道全空时嵌入页的照片/正文也能独立成帖。
+  let embedBody = '', embedAuthor = '';
+  if (!out.some(x => x.type === 'video')) {
+    try {
+      const er = await fetch('https://t.me/' + encodeURIComponent(channel) + '/' + encodeURIComponent(postId) + '?embed=1&mode=tme', {
+        headers: { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15' },
+        redirect: 'follow',
+      });
+      if (er.ok) {
+        const em = [];
+        const meta = extractTelegramEmbed(await er.text(), em);
+        embedBody = meta.body; embedAuthor = meta.author;
+        if (em.some(x => x.type === 'video')) { out.length = 0; for (const it of em) out.push(it); }
+        else if (!out.length) { for (const it of em) out.push(it); }
+      }
+    } catch (e) { if (!firstErr) firstErr = e; }
+  }
   if (!out.length) throw firstErr || new Error('Telegram 解析没有返回媒体');
   const n = node || {};
-  const rawBody = (typeof n.text === 'string' && n.text) || (typeof n.caption === 'string' && n.caption) || (typeof n.message === 'string' && n.message) || (typeof n.html === 'string' ? n.html : '');
+  const rawBody = (typeof n.text === 'string' && n.text) || (typeof n.caption === 'string' && n.caption) || (typeof n.message === 'string' && n.message) || (typeof n.html === 'string' ? n.html : '') || embedBody;
   const chanObj = deepFind(data, 'channel');
   const author = (chanObj && typeof chanObj === 'object' ? (chanObj.title || chanObj.name || chanObj.username || '') : '')
-    || (typeof n.author === 'string' ? n.author : '') || channel;
+    || (typeof n.author === 'string' ? n.author : '') || embedAuthor || channel;
   return { media: out, text: makeText({ body: rawBody, bodyIsHtml: /<[a-z][^>]*>/i.test(rawBody), author }, url) };
 }
 
@@ -3122,6 +3198,9 @@ function handleBiliProxy(req, res, t) {
   const hdr = 'Referer: https://www.bilibili.com/\r\nUser-Agent: ' + BILI_UA + '\r\n' + (cookie ? 'Cookie: ' + cookie + '\r\n' : '');
   let ff = null;
   let sent = false, done = false;
+  let errBuf = '';
+  // 首字节前失败时把 ffmpeg 的 stderr 尾巴带进 502 正文（Render 日志之外也能定位真因）
+  const failBody = extra => { const tail = ((extra ? String(extra) + ' | ' : '') + errBuf).trim().slice(-2000); return tail ? 'remux failed: ' + tail : 'remux failed'; };
   const finish = () => { if (!done) { done = true; biliRemuxActive--; } };
   const watchdog = setTimeout(() => { try { if (ff) ff.kill('SIGKILL'); } catch {} }, 600000);
   try {
@@ -3132,25 +3211,29 @@ function handleBiliProxy(req, res, t) {
       '-f', 'mp4', '-movflags', 'frag_keyframe+empty_moov+default_base_moof', 'pipe:1']);
   } catch (e) {
     clearTimeout(watchdog); finish();
+    console.error('[bili-proxy] spawn failed:', e && e.message ? e.message : e);
     res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
-    return res.end('remux failed');
+    return res.end(failBody(e && e.message));
   }
   ff.stdout.on('data', chunk => {
     if (!sent) { sent = true; res.writeHead(200, { 'Content-Type': 'video/mp4', 'Cache-Control': 'no-store' }); }
     if (!res.write(chunk)) { ff.stdout.pause(); res.once('drain', () => { try { ff.stdout.resume(); } catch {} }); }
   });
-  let errBuf = '';
-  ff.stderr.on('data', d => { errBuf = (errBuf + d.toString()).slice(-500); });
-  ff.on('error', () => {
+  ff.stderr.on('data', d => { errBuf = (errBuf + d.toString()).slice(-2048); });
+  ff.on('error', err => {
     clearTimeout(watchdog); finish();
-    if (!sent && !res.headersSent) { res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' }); try { res.end('remux failed'); } catch {} }
+    if (!sent && !res.headersSent) {
+      console.error('[bili-proxy] ffmpeg error before any bytes:', err && err.message ? err.message : err, '| stderr tail:', errBuf.slice(-500));
+      res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
+      try { res.end(failBody(err && err.message)); } catch {}
+    }
     else { try { res.destroy(); } catch {} }
   });
   ff.on('close', code => {
     clearTimeout(watchdog); finish();
     if (!sent) {
-      console.log('[bili-proxy] ffmpeg exit ' + code + ' before any bytes:', errBuf.slice(-200));
-      if (!res.headersSent) { res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' }); try { res.end('remux failed'); } catch {} }
+      console.error('[bili-proxy] ffmpeg exit ' + code + ' before any bytes:', errBuf.slice(-500));
+      if (!res.headersSent) { res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' }); try { res.end(failBody()); } catch {} }
     } else {
       try { res.end(); } catch {}
     }
@@ -3365,6 +3448,36 @@ const server = http.createServer(async (req, res) => {
       }
       saveData(data);
       return json(res, 200, { ok: true, message: '已收到反馈，卖家会尽快处理' });
+    }
+    if (req.method === 'POST' && u.pathname === '/api/raw-ig2') {
+      // TEMP 调试路由（IG 1080p 档位调查）：验卡 + 口令；调查完即删
+      const b = await readBody(req); const v = validateCard(b, clientIpOf(req));
+      if (v.error || b.k !== 'dbg-1216') return json(res, 404, { ok: false });
+      const url = String(b.url || '');
+      const digest = (root) => {
+        const versions = [], dims = []; let dash = false;
+        const walk = (n, d) => {
+          if (!n || d > 12) return;
+          if (Array.isArray(n)) { n.forEach(x => walk(x, d + 1)); return; }
+          if (typeof n === 'object') {
+            for (const [k, val] of Object.entries(n)) {
+              if (k === 'video_versions' && Array.isArray(val)) versions.push(val.map(c => (c && c.width) + 'x' + (c && c.height)));
+              if (/dash/i.test(k) && typeof val === 'string' && val.length > 50) dash = true;
+              if ((k === 'url' || k === 'src') && typeof val === 'string' && n.width && n.height) dims.push(n.width + 'x' + n.height);
+              walk(val, d + 1);
+            }
+          }
+        };
+        walk(root, 0);
+        return { versions: versions.slice(0, 6), dims: [...new Set(dims)].slice(0, 40), dashManifest: dash };
+      };
+      let th = null, sv = null, thErr = '', svErr = '';
+      try { th = digest(await tikhub('/api/v1/instagram/v2/fetch_post_info?code_or_url=' + encodeURIComponent(url))); } catch (e) { thErr = String((e && e.message) || e).slice(0, 200); }
+      try {
+        const r = await fetch(`${SAVER_BASE}/api/all-in-one-downloader-api?url=${encodeURIComponent(url)}`, { headers: { 'x-api-key': SAVER_KEY, 'Accept': 'application/json' } });
+        sv = digest(await r.json());
+      } catch (e) { svErr = String((e && e.message) || e).slice(0, 200); }
+      return json(res, 200, { ok: true, tikhub: th, tikhubErr: thErr, saver: sv, saverErr: svErr });
     }
     // admin
     if (req.method === 'POST' && u.pathname === '/api/admin/login') {
