@@ -768,71 +768,108 @@ async function parseYouTubeViaInnertube(url, tier) {
 // ===== YouTube TikHub 自适应流（2026-12-07 新增，排在 Innertube 之前）：Innertube 路
 // 本地全通、但从 Render 出口不接管（2026-12-07 线上实测：解析全部回落既有链；疑为
 // YouTube 对机房出口的机器人校验 / googlevideo 地址绑 IP 与 Render 出口不合）。改走
-// 付费的 TikHub：web_v2/get_video_streams 的返回里同时有 formats（合成档）与
-// adaptive_formats（分离档），分离档条目 url 常为空、靠 has_signature 标记，再按 itag
-// 调 web_v2/get_signed_stream_url 换直链——与既有 parseYouTubeViaTikHub 给合成档签名
-// 的是同一接口、同一 deepFindUrl 取址法。挑档仍用 pickYtPair（与 Innertube 完全同规），
-// 选中的两条先换址、再过同一道尾部可拉取性探针（ytProbeStream）：探不过整条作废、
-// 落回 Innertube / 既有链——这样就算 TikHub 签出的地址从本服务器拉不动，买家也只是
-// 退回今天的行为，不会更糟。令牌带 src='tikhub'，代理端中途换址时按来源重新签名。
-// 把 get_video_streams 载荷归一成 pickYtPair 用的形状：遍历法与 collectYtFormats 同款
+// 付费的 TikHub：返回里同时有 formats（合成档）与 adaptive_formats（分离档）。
+// 2026-12-07 晚临时诊断口线上实测修正了先前的猜测：_v2 端点
+// （web_v2/get_video_streams_v2）的分离档条目**自带直链 url**（191 条），根本不用
+// 签名；老端点（get_video_streams）的分离档条目（117 条）url 全空、has_signature
+// 也全是假——但仍可按 itag 调 web_v2/get_signed_stream_url 换直链（与既有
+// parseYouTubeViaTikHub 给合成档签名的同一接口、同一 deepFindUrl 取址法）。故取数
+// 顺序 _v2 优先、老端点兜底合并。挑档仍用 pickYtPair（与 Innertube 完全同规），
+// 选中的两条先换址（缺 url 才换）、再过同一道尾部可拉取性探针（ytProbeStream）：
+// 探不过整条作废、落回 Innertube / 既有链——这样就算 TikHub 的地址从本服务器
+// 拉不动，买家也只是退回今天的行为，不会更糟。令牌带 src='tikhub'，代理端中途
+// 换址时按来源重新签名。
+// 把流清单载荷归一成 pickYtPair 用的形状：遍历法与 collectYtFormats 同款
 // （整棵树深找 itag 条目），字段多读蛇形命名（mime_type / quality_label / content_length
 // 等，TikHub 与 YouTube 原生字段混用），codecs 若是独立字段就并回 mimeType——pickYtPair
-// 靠 mimeType 里的 av01/avc1 判编码。比 collectYtFormats 多收音频条目与「只有签名标记、
-// 还没有 url」的条目（这类条目挑中后才去换址，不能在收集时丢掉）。
-function collectYtAdaptiveFormats(node, out, depth) {
-  if (!node || (depth || 0) > 8 || out.length >= 120) return;
-  if (Array.isArray(node)) { node.forEach(n => collectYtAdaptiveFormats(n, out, (depth || 0) + 1)); return; }
+// 靠 mimeType 里的 av01/avc1 判编码。验收门槛按实测形状定：有 itag 且有 mime_type
+// （或 type）即收——url 可空（挑中后走签名换址），has_signature **不作门槛**
+// （实测它在可签条目上也是假，旧版拿它当门槛把老端点 117 条分离档全丢了）。
+// itag 实测可为带后缀的字符串（"233-0"）：原值保留（日志与回签给 TikHub 都用原值），
+// 另派生 itagNum 取开头数字段；去重键用 String(原值)，"233-0" 与 233 不撞、
+// 数字 140 与字符串 "140" 归一为同键。故事板等条目的 mime 是 image/*——照收进
+// 清单，但 pickYtPair 只认 video//audio/ 前缀，永远挑不中（已核对挑档过滤条件）。
+function collectYtAdaptiveFormats(node, out, depth, ctx) {
+  if (!node || (depth || 0) > 8 || out.length >= 500) return;
+  if (Array.isArray(node)) { node.forEach(n => collectYtAdaptiveFormats(n, out, (depth || 0) + 1, ctx)); return; }
   if (typeof node === 'object') {
-    const itag = Number(node.itag);
+    const rawItag = node.itag;
+    const itagNum = (typeof rawItag === 'number') ? Math.trunc(rawItag)
+      : (typeof rawItag === 'string' ? parseInt(rawItag, 10) : NaN);
     const hasUrl = typeof node.url === 'string' && /^https?:\/\//i.test(node.url);
     const cipher = typeof node.signatureCipher === 'string' ? node.signatureCipher
       : (typeof node.cipher === 'string' ? node.cipher
       : (typeof node.signature_cipher === 'string' ? node.signature_cipher : ''));
     const hasSignature = node.has_signature !== undefined ? !!node.has_signature
       : (node.hasSignature !== undefined ? !!node.hasSignature : !!cipher);
-    let mt = String(node.mimeType || node.mime_type || '');
+    const rawMt = String(node.mimeType || node.mime_type || '');
+    const rawType = typeof node.type === 'string' ? node.type : '';
+    let mt = rawMt;
+    if (!mt && rawType) {
+      if (rawType.includes('/')) mt = rawType;
+      else if (/^(video|audio)$/i.test(rawType)) mt = rawType.toLowerCase() + '/x-unknown';
+    }
     const codecsRaw = node.codecs !== undefined ? node.codecs : node.codec;
     if (codecsRaw && !/codecs=/i.test(mt)) {
       const cs = Array.isArray(codecsRaw) ? codecsRaw.join(', ') : String(codecsRaw);
       if (cs) mt = mt ? mt + '; codecs="' + cs + '"' : cs;
     }
-    if (Number.isFinite(itag) && itag > 0 && (hasUrl || cipher || hasSignature)
-      && (/video/i.test(mt) || /audio/i.test(mt) || node.qualityLabel !== undefined || node.quality_label !== undefined || node.height !== undefined || node.quality !== undefined)) {
+    if (Number.isFinite(itagNum) && itagNum > 0 && (rawMt || rawType)) {
       const ql = String(node.qualityLabel || node.quality_label || node.quality || '');
       let h = Number(node.height) || 0;
       if (!h) { const qm = ql.match(/(\d{3,4})p/); if (qm) h = Number(qm[1]); }
       let fps = Number(node.fps) || 0;
       if (!fps) { const fm = ql.match(/\d{3,4}p(\d{2,3})/); if (fm) fps = Number(fm[1]); }
       out.push({
-        itag, mimeType: mt, codecs: (mt.match(/codecs="([^"]+)"/) || [])[1] || '',
+        itag: rawItag, itagNum, mimeType: mt, codecs: (mt.match(/codecs="([^"]+)"/) || [])[1] || '',
         width: Number(node.width) || 0, height: h, fps,
         bitrate: Number(node.bitrate) || 0, url: hasUrl ? node.url : '',
         contentLength: (node.contentLength !== undefined ? Number(node.contentLength) : (node.content_length !== undefined ? Number(node.content_length) : 0)) || 0,
         hasSignature,
+        _adaptive: !!(ctx && ctx.inAdaptive),
       });
     }
-    for (const v of Object.values(node)) collectYtAdaptiveFormats(v, out, (depth || 0) + 1);
+    for (const [k, v] of Object.entries(node)) {
+      collectYtAdaptiveFormats(v, out, (depth || 0) + 1, { inAdaptive: !!((ctx && ctx.inAdaptive) || /adaptive/i.test(k)) });
+    }
   }
 }
-// 拉一次流清单：主端点失败退 _v2（与既有 parseYouTubeViaTikHub 同款两段尝试）；
-// 归一后按 itag 去重（同 itag 优先留带直链的那条）。返回 {data, formats} 或 null。
+// 拉一次流清单（2026-12-07 实测修正顺序）：**_v2 优先**——它的分离档自带直链；
+// _v2 归一后若没有可用的分离档条目（video/audio mime 且出自分离档数组），再调老
+// 端点并把两边条目合并去重（老端点的无址条目靠后续签名换址，合并时直链优先的
+// 去重规则天然让 _v2 的带址条目胜出）。两边都拿不到才返回 null。
+// 去重键 = String(itag 原值)：数字 140 与字符串 "140" 同键，"233-0" 与 233 不同键；
+// 同键优先留带直链的，其次码率高者。返回 {data, formats} 或 null。
 async function ytTikHubAdaptiveFetch(videoId, url) {
   const q = videoId ? 'video_id=' + encodeURIComponent(videoId) : 'video_url=' + encodeURIComponent(url);
-  let data = null, lastErr = null;
-  try { data = await tikhub('/api/v1/youtube/web_v2/get_video_streams?' + q); } catch (e) { lastErr = e; }
-  if (!data) { try { data = await tikhub('/api/v1/youtube/web_v2/get_video_streams_v2?' + q); } catch (e) { lastErr = e; } }
-  if (!data) { console.log('[yt-tikhub] streams fetch failed: ' + (lastErr ? (lastErr.message || '') : 'empty')); return null; }
-  const raw = [];
-  collectYtAdaptiveFormats(data, raw);
-  const byItag = new Map();
-  for (const f of raw) {
-    const prev = byItag.get(f.itag);
-    if (!prev || (!prev.url && f.url)
-      || (Boolean(prev.url) === Boolean(f.url) && (f.bitrate || 0) > (prev.bitrate || 0))) byItag.set(f.itag, f);
+  const dedup = (raw) => {
+    const byKey = new Map();
+    for (const f of raw) {
+      const key = String(f.itag);
+      const prev = byKey.get(key);
+      if (!prev || (!prev.url && f.url)
+        || (Boolean(prev.url) === Boolean(f.url) && (f.bitrate || 0) > (prev.bitrate || 0))) byKey.set(key, f);
+    }
+    return [...byKey.values()];
+  };
+  const collect = (data) => { const raw = []; collectYtAdaptiveFormats(data, raw); return dedup(raw); };
+  const hasUsableAdaptive = (fmts) => fmts.some(f => f._adaptive && /^(video|audio)\//i.test(f.mimeType || ''));
+  let data = null, lastErr = null, formats = [];
+  try {
+    const d2 = await tikhub('/api/v1/youtube/web_v2/get_video_streams_v2?' + q);
+    if (d2) { data = d2; formats = collect(d2); }
+  } catch (e) { lastErr = e; }
+  if (!hasUsableAdaptive(formats)) {
+    try {
+      const d1 = await tikhub('/api/v1/youtube/web_v2/get_video_streams?' + q);
+      if (d1) {
+        const f1 = collect(d1);
+        if (f1.length) { formats = dedup([...formats, ...f1]); if (!data) data = d1; }
+      }
+    } catch (e) { lastErr = e; }
   }
-  const formats = [...byItag.values()];
-  return formats.length ? { data, formats } : null;
+  if (!formats.length) { console.log('[yt-tikhub] streams fetch failed: ' + (lastErr ? (lastErr.message || '') : 'empty')); return null; }
+  return { data, formats };
 }
 // 对外入口（与 youtubeInnertubeStreams 同款签名）：返回归一清单或 null；
 // 原始载荷挂在清单的 .data 上，供解析入口取标题/作者，省一次付费调用。
@@ -4118,51 +4155,97 @@ const server = http.createServer(async (req, res) => {
       saveData(data);
       return json(res, 200, { ok: true, message: '已收到反馈，卖家会尽快处理' });
     }
-    if (req.method === 'POST' && u.pathname === '/api/raw-yt3') {
-      // TEMP 调试路由（YouTube TikHub 自适应格式调查）：验卡 + 口令，门禁与已删的 /api/raw-ig2 完全一致；调查完即删。
-      // 线上日志显示 collectYtAdaptiveFormats 在真实 get_video_streams 载荷上收不到自适应条目——先量结构再修，不猜。
-      // 只回两个端点返回的「结构摘要」：键名、数组路径/长度、首元素键名/itag/有无 url/有无签名字段；
-      // 绝不回任何媒体地址、签名值或 token。注意 tikhub() 已拆信封，摘要对象就是解析代码实际消费的那一层。
+    if (req.method === 'POST' && u.pathname === '/api/raw-ig3') {
+      // TEMP 调试路由（IG 1080p 档位调查·第二轮）：验卡 + 口令，门禁与 /api/raw-ig2 完全一致；调查完即删。
+      // v2/fetch_post_info 已实测封顶 720p 且无 DASH 清单；本路由横扫 TikHub 其他候选 IG 接口，
+      // 只回摘要（版本档位/最大尺寸/有无清单/顶层键名）——绝不回媒体地址与 token。
+      // SaverAPI 无「按帖子取 IG 媒体信息」的专用端点（其 IG 帖子下载只有 all-in-one，专用端点仅
+      // /instagram-profile 按用户名查资料），故本轮不含 Saver。
       const b = await readBody(req); const v = validateCard(b, clientIpOf(req));
       if (v.error || b.k !== 'dbg-1216') return json(res, 404, { ok: false });
-      const urlIn = String(b.url || '');
-      const vid = (urlIn.match(/(?:v=|youtu\.be\/|shorts\/|embed\/|live\/)([\w-]{6,})/) || [])[1]
-        || (/^[\w-]{6,}$/.test(urlIn.trim()) ? urlIn.trim() : '');
-      if (!vid && !urlIn) return json(res, 200, { ok: false, error: 'missing url' });
-      const q = vid ? 'video_id=' + encodeURIComponent(vid) : 'video_url=' + encodeURIComponent(urlIn);
-      const ytDigest = (root) => {
-        const dig = { err: '', httpOk: true, topKeys: [], dataKeys: [], arrays: {}, adaptiveKeyPresent: false };
-        if (!root || typeof root !== 'object') return dig;
-        dig.topKeys = Object.keys(root).slice(0, 30);
-        if (root.data && typeof root.data === 'object' && !Array.isArray(root.data)) dig.dataKeys = Object.keys(root.data).slice(0, 30);
-        const keyHit = (o) => !!o && typeof o === 'object' && (Object.prototype.hasOwnProperty.call(o, 'adaptive_formats') || Object.prototype.hasOwnProperty.call(o, 'adaptiveFormats'));
-        dig.adaptiveKeyPresent = keyHit(root) || Object.values(root).some(keyHit);
-        const walk = (node, pth, depth) => {
-          if (!node || typeof node !== 'object' || depth > 3) return;
-          if (Array.isArray(node)) {
-            const f = node[0];
-            if (f && typeof f === 'object' && Object.keys(dig.arrays).length < 20) {
-              dig.arrays[pth || '(root)'] = {
-                len: node.length,
-                firstKeys: Object.keys(f).slice(0, 30),
-                firstItag: (f.itag === undefined || f.itag === null) ? null : ((typeof f.itag === 'number' || typeof f.itag === 'string') ? f.itag : String(f.itag).slice(0, 30)),
-                firstHasUrl: typeof f.url === 'string' && f.url.length > 0,
-                firstHasSig: !!(f.has_signature || f.signatureCipher || f.signature_cipher),
-              };
+      const url = String(b.url || '');
+      const code = (url.match(/instagram\.com\/(?:reel|reels|p|tv)\/([A-Za-z0-9_-]+)/i) || [])[1] || '';
+      const mediaId = (() => {
+        if (!code) return '';
+        try {
+          const A = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+          let n = 0n;
+          for (const ch of code) { const idx = A.indexOf(ch); if (idx < 0) return ''; n = n * 64n + BigInt(idx); }
+          return n.toString();
+        } catch { return ''; }
+      })();
+      const digest = (root) => {
+        const arrays = []; let dash = false; let maxArea = 0, maxDim = '';
+        const walk = (n, d) => {
+          if (!n || d > 12) return;
+          if (Array.isArray(n)) { n.forEach(x => walk(x, d + 1)); return; }
+          if (typeof n === 'object') {
+            for (const [k, val] of Object.entries(n)) {
+              if (k === 'video_versions' && Array.isArray(val)) {
+                arrays.push(val.slice(0, 12).map(c => (c && c.width) + 'x' + (c && c.height)));
+                for (const c of val) {
+                  const w = Number(c && c.width) || 0, h = Number(c && c.height) || 0;
+                  if (w * h > maxArea) { maxArea = w * h; maxDim = w + 'x' + h; }
+                }
+              }
+              if (typeof val === 'string' && val.length > 50 && (/dash/i.test(k) || val.includes('MPD') || val.includes('AdaptationSet'))) dash = true;
+              walk(val, d + 1);
             }
-            return;
           }
-          if (depth === 3) return;
-          for (const [k, val] of Object.entries(node)) walk(val, pth ? pth + '.' + k : k, depth + 1);
         };
-        walk(root, '', 0);
-        return dig;
+        walk(root, 0);
+        const seenArr = new Set(); const versions = [];
+        for (const a of arrays) { const s = a.join(','); if (!seenArr.has(s)) { seenArr.add(s); versions.push(a); } }
+        const keys = root && typeof root === 'object' && !Array.isArray(root) ? Object.keys(root).slice(0, 25) : [];
+        return { versions: versions.slice(0, 6), maxDim, dashManifest: dash, keys };
       };
-      const ytDigestErr = (e) => ({ err: String((e && e.message) || e).slice(0, 200), httpOk: false, topKeys: [], dataKeys: [], arrays: {}, adaptiveKeyPresent: false });
-      let dA = null, dB = null;
-      try { dA = ytDigest(await tikhub('/api/v1/youtube/web_v2/get_video_streams?' + q)); } catch (e) { dA = ytDigestErr(e); }
-      try { dB = ytDigest(await tikhub('/api/v1/youtube/web_v2/get_video_streams_v2?' + q)); } catch (e) { dB = ytDigestErr(e); }
-      return json(res, 200, { ok: true, streams: dA, streamsV2: dB });
+      const eu = encodeURIComponent(url), ec = encodeURIComponent(code), em = encodeURIComponent(mediaId);
+      const cands = [
+        { endpoint: '/api/v1/instagram/v1/fetch_post_info', path: '/api/v1/instagram/v1/fetch_post_info?code_or_url=' + eu },
+        { endpoint: '/api/v1/instagram/v2/fetch_media_info', path: mediaId ? '/api/v1/instagram/v2/fetch_media_info?media_id=' + em : null },
+        { endpoint: '/api/v1/instagram/v1/fetch_media_info', path: mediaId ? '/api/v1/instagram/v1/fetch_media_info?media_id=' + em : null },
+        { endpoint: '/api/v1/instagram/v2/fetch_post_detail', path: '/api/v1/instagram/v2/fetch_post_detail?code_or_url=' + eu },
+        { endpoint: '/api/v1/instagram/v1/fetch_post_info?shortcode', path: code ? '/api/v1/instagram/v1/fetch_post_info?shortcode=' + ec : null },
+      ];
+      const results = [];
+      for (const c of cands) {
+        if (!c.path) { results.push({ endpoint: c.endpoint, err: 'no shortcode/media_id derivable from url', versions: [], maxDim: '', dashManifest: false, keys: [] }); continue; }
+        try {
+          const dg = digest(await tikhub(c.path));
+          results.push({ endpoint: c.endpoint, err: '', ...dg });
+        } catch (e) {
+          results.push({ endpoint: c.endpoint, err: String((e && e.message) || e).slice(0, 200), versions: [], maxDim: '', dashManifest: false, keys: [] });
+        }
+      }
+      return json(res, 200, { ok: true, results });
+    }
+    if (req.method === 'POST' && u.pathname === '/api/raw-tg2') {
+      // TEMP 调试路由（Telegram 视频在 Render 上 fetch failed 调查）：验卡 + 口令，门禁与 /api/raw-ig2 完全一致；调查完即删。
+      // 只探可达性（状态码/短错误/内容特征布尔），绝不回页面正文与文件地址。固定样本 t.me/telegram/453。
+      const b = await readBody(req); const v = validateCard(b, clientIpOf(req));
+      if (v.error || b.k !== 'dbg-1216') return json(res, 404, { ok: false });
+      const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15';
+      const probe = async (target, note, checks) => {
+        const r = { host: '', status: 0, err: '', note };
+        try { r.host = new URL(target).host; } catch {}
+        const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 15000);
+        try {
+          const resp = await fetch(target, { headers: { 'User-Agent': UA }, redirect: 'follow', signal: ctl.signal });
+          r.status = resp.status;
+          const text = await resp.text();
+          if (checks) Object.assign(r, checks(text));
+        } catch (e) { r.err = String((e && e.message) || e).slice(0, 200); }
+        clearTimeout(to);
+        return r;
+      };
+      const EMBED = 'https://t.me/telegram/453?embed=1&mode=tme';
+      const probes = [];
+      probes.push(await probe(EMBED, 't.me embed page (production fallback target)', t => ({ htmlHasVideo: t.includes('<video'), htmlHasTelesco: t.includes('telesco.pe') })));
+      probes.push(await probe('https://t.me/', 'bare t.me root', null));
+      probes.push(await probe('https://telegram.org/', 'telegram.org root', null));
+      probes.push(await probe('https://api.telegram.org/', 'Bot API host (any HTTP status = reachable)', null));
+      probes.push(await probe('https://r.jina.ai/' + EMBED, 'reader-proxy fetch of the embed page', t => ({ textHasMp4: t.includes('.mp4'), textHasTelesco: t.includes('telesco.pe') })));
+      return json(res, 200, { ok: true, probes });
     }
     // admin
     if (req.method === 'POST' && u.pathname === '/api/admin/login') {
