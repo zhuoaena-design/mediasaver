@@ -237,6 +237,11 @@ function normalizeData() {
   if (!data.linkCfg || typeof data.linkCfg !== 'object') data.linkCfg = { shop: 'https://xhslink.com/m/4ZWouTOYhVU', contact: 'https://vlink.cc/yelan' };
   if (typeof data.linkCfg.shop !== 'string' || !data.linkCfg.shop) data.linkCfg.shop = 'https://xhslink.com/m/4ZWouTOYhVU';
   if (typeof data.linkCfg.contact !== 'string' || !data.linkCfg.contact) data.linkCfg.contact = 'https://vlink.cc/yelan';
+  // 教程视频链接（购买页教程区按语言取用；空 = 该语言下不显示，见规格 §4.4）
+  if (typeof data.linkCfg.videoInstallBili !== 'string') data.linkCfg.videoInstallBili = '';
+  if (typeof data.linkCfg.videoInstallYt !== 'string') data.linkCfg.videoInstallYt = '';
+  if (typeof data.linkCfg.videoUsageBili !== 'string') data.linkCfg.videoUsageBili = '';
+  if (typeof data.linkCfg.videoUsageYt !== 'string') data.linkCfg.videoUsageYt = '';
   // B站合流代理的令牌签名密钥：首次启动随机生成，随数据一起持久化（Upstash/本地文件）；
   // 密钥更换只会让已发出的 2 小时令牌提前失效，无其他影响
   if (typeof data.proxySecret !== 'string' || !data.proxySecret) data.proxySecret = crypto.randomBytes(32).toString('hex');
@@ -959,51 +964,56 @@ async function parseYouTubeViaTikHubAdaptive(url, tier) {
   const runAttempt = async (pool, poisoned) => {
     // pickYtPair 只认带 url 的条目：签名条目先垫一个占位 url 进挑档视图（_src 指回原
     // 条目），挑中后立刻换真址——占位串绝不进令牌、绝不被请求。
-    // 挑档→换址→复查循环：签名换回的地址若仍是清单，把那一条拉黑（按对象引用）重挑，
-    // 直到凑出一对干净的、或候选耗尽；轮数以视频候选数为界，每轮至少拉黑一条。
+    // 挑档→换址→复查→尾探 全部放进重挑循环：签名失败、换回清单、尾探 403 都只拉黑
+    // 肇事的那一条（按对象引用）重挑，绝不整轮放弃——三星实测：视频 itag699 现铸签名
+    // 已成功，却被音频 140-drc 的签名失败连坐，整轮作废、699 的新地址从未被探测。
+    // 每轮至少拉黑一条，轮数以候选总数为界，必然收敛。
     const banned = new Set();
-    const maxRounds = Math.max(1, pool.filter(f => /^video\//i.test(f.mimeType || '')).length);
-    let resolved = null;
-    for (let round = 0; round < maxRounds && !resolved; round++) {
+    const maxRounds = Math.max(1, pool.length);
+    for (let round = 0; round < maxRounds; round++) {
       const view = pool.filter(f => !banned.has(f)).map(f => ({ ...f, url: f.url || ('sig:itag:' + f.itag), _src: f }));
       const pick = pickYtPair(view, tier);
       if (!pick) { console.log('[yt-tikhub] no pair for tier=' + tier + ' — falling back'); fail.stage = 'nopair'; return null; }
       const attempt = {};
-      let manifestHit = false;
+      let retry = false;
       for (const [kind, entry] of [['v', pick.video], ['a', pick.audio]]) {
         const src = entry._src || entry;
         let u = src.url || '';
         if (u && poisoned.has(u)) u = ''; // 探坏过的地址不重试：同 itag 改走现铸签名地址
         if (!u) {
           u = await signOnce(src.itag);
-          if (!u) { console.log('[yt-tikhub] sign failed for itag' + src.itag + ' — falling back'); fail.stage = 'sign'; return null; }
+          if (!u) { console.log('[yt-tikhub] sign failed for itag' + src.itag + ' — banning it and re-picking'); banned.add(src); retry = true; break; }
         }
         if (ytIsHlsManifestUrl(u)) {
           console.log('[yt-tikhub] excluded HLS manifest itag=' + src.itag + ' (resolved after sign)');
           banned.add(src);
-          manifestHit = true;
+          retry = true;
           break;
         }
         attempt[kind] = { src, url: u };
       }
-      if (!manifestHit) resolved = attempt;
+      if (retry) continue;
+      // 尾部可拉取性探针（与 Innertube 路同一道）：探坏的拉黑肇事条目后重挑——同 itag
+      // 的另一端点条目还在池里，其地址若同为坏址会被 poisoned 逼走签名路线。
+      const probes = await Promise.all([
+        ytProbeStream({ url: attempt.v.url, contentLength: attempt.v.src.contentLength }),
+        ytProbeStream({ url: attempt.a.url, contentLength: attempt.a.src.contentLength }),
+      ]);
+      let probeBad = false;
+      [attempt.v, attempt.a].forEach((r, i) => {
+        if (!probes[i].ok) {
+          probeBad = true;
+          fail.failedUrls.add(r.url);
+          poisoned.add(r.url);
+          banned.add(r.src);
+          console.log('[yt-tikhub] probe failed for itag' + r.src.itag + ' status ' + probes[i].status + (probes[i].err ? ' (' + probes[i].err + ')' : '') + ' — banning it and re-picking');
+        }
+      });
+      if (!probeBad) return attempt;
+      fail.stage = 'probe';
     }
-    if (!resolved) { console.log('[yt-tikhub] no clean pair for tier=' + tier + ' — falling back'); fail.stage = 'noclean'; return null; }
-    // 尾部可拉取性探针（与 Innertube 路同一道）：任一条探不过整轮作废
-    const probes = await Promise.all([
-      ytProbeStream({ url: resolved.v.url, contentLength: resolved.v.src.contentLength }),
-      ytProbeStream({ url: resolved.a.url, contentLength: resolved.a.src.contentLength }),
-    ]);
-    let probeBad = false;
-    [resolved.v, resolved.a].forEach((r, i) => {
-      if (!probes[i].ok) {
-        probeBad = true;
-        fail.failedUrls.add(r.url);
-        console.log('[yt-tikhub] probe failed for itag' + r.src.itag + ' status ' + probes[i].status + (probes[i].err ? ' (' + probes[i].err + ')' : '') + ' — falling back');
-      }
-    });
-    if (probeBad) { fail.stage = 'probe'; return null; }
-    return resolved;
+    console.log('[yt-tikhub] candidates exhausted for tier=' + tier + ' — falling back');
+    return null;
   };
   let resolved = await runAttempt(usable, new Set());
   if (!resolved && !formats.v1Tried) {
@@ -2689,6 +2699,53 @@ function igStoryItems(data) {
   return items;
 }
 
+// ---- Instagram（主通道，2026-12-08 Jn 定）：服务器挂自己的 IG 小号会话 ----
+// TikHub 三个家族的目录已查尽：没有任何接口给 DASH 清单或文档化的 >720p 档位，
+// v2/fetch_post_info 实测封顶 720x1280。IG 私有接口（带登录会话）返回帖子完整
+// media 对象，video_versions 含原图档位（Reel 最高可达 1080x1920），与 extractIgNode
+// 吃的形状完全一致。会话只走 Render 环境变量 IG_COOKIE（整串 cookie），不设则整条
+// 通道跳过、行为与旧版一致；会话失效/被风控时抛错回落 TikHub 主通道，产品不断供。
+// 短码 → media ID 是 IG 的固定字母表解码，不花接口调用。
+function igShortcodeToMediaId(code) {
+  const alpha = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+  let id = 0n;
+  for (const ch of String(code)) { const v = alpha.indexOf(ch); if (v < 0) return ''; id = id * 64n + BigInt(v); }
+  return id.toString();
+}
+async function parseInstagramViaSession(url) {
+  const cookie = process.env.IG_COOKIE || '';
+  if (!cookie) throw new Error('IG 会话未配置');
+  const cm = String(url).match(/instagram\.com\/(?:reel|reels|p|tv)\/([A-Za-z0-9_-]+)/i);
+  if (!cm) throw new Error('IG 会话通道只处理帖子/ Reel 链接');
+  const mediaId = igShortcodeToMediaId(cm[1]);
+  if (!mediaId) throw new Error('IG 短码解码失败');
+  const csrf = (cookie.match(/csrftoken=([^;]+)/) || [])[1] || '';
+  const r = await fetch('https://www.instagram.com/api/v1/media/' + mediaId + '/info/', {
+    headers: {
+      'Cookie': cookie,
+      'x-ig-app-id': '936619743392459',
+      'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      'Referer': 'https://www.instagram.com/',
+      ...(csrf ? { 'x-csrftoken': csrf } : {}),
+    },
+  });
+  if (!r.ok) { console.log('[ig-session] info status=' + r.status); throw new Error('IG 会话通道返回 ' + r.status); }
+  const data = await r.json().catch(() => null);
+  const node = data && Array.isArray(data.items) ? data.items[0] : null;
+  if (!node) { console.log('[ig-session] no items in payload'); throw new Error('IG 会话通道没有返回帖子'); }
+  const out = [];
+  extractIgNode(node, out);
+  const seen = new Set(); const media = out.filter(x => x && x.url && !seen.has(x.url) && seen.add(x.url));
+  if (!media.length) throw new Error('IG 会话通道没有返回媒体');
+  const vv = Array.isArray(node.video_versions) ? node.video_versions : [];
+  const topV = vv.reduce((mx, c) => Math.max(mx, (Number(c && c.width) || 0) * (Number(c && c.height) || 0)), 0);
+  console.log('[ig-session] ok n=' + media.length + ' topVideoArea=' + topV + ' versions=' + vv.length);
+  const cap = node.caption && typeof node.caption === 'object' ? node.caption.text : '';
+  const usr = node.user && typeof node.user === 'object' ? node.user : null;
+  const text = makeText({ body: typeof cap === 'string' ? cap : '', author: usr ? (usr.username || usr.full_name || '') : '' }, url);
+  return { media, text };
+}
+
 async function parseInstagramViaTikHub(url) {
   // 快拍 / 精选（2026-12-07 扩容）：/stories/<用户名>/<快拍ID>、/stories/highlights/<精选ID>。
   // 仅公开账号：快拍按用户名拉当前快拍列表再按 ID 挑中那一条（挑不到 = 已过期/非公开，老实失败）；
@@ -3283,6 +3340,13 @@ async function parseMediaCore(url, farmat) {
   }
   const attempts = [];
   if (igPrimary) {
+    if (process.env.IG_COOKIE) attempts.push(['ig-session', async () => {
+      const r = await parseInstagramViaSession(url);
+      const m = await verifyMedia(r.media);
+      if (!m.length) throw new Error('IG 会话通道返回的链接已失效');
+      console.log('[parse] via=ig-session ok n=' + m.length, m.map(x => x.type + ':' + x.url.slice(0, 60)).join(' | '));
+      return { media: m, text: r.text };
+    }, e => { console.log('[parse] via=ig-session FAIL', e.message || ''); }]);
     if (TIKHUB_KEY && BIG3_HOSTS.test(url)) attempts.push(['tikhub-big3', tryBig3, e => { big3Msg = e.message || ''; }]);
     if (SAVER_KEY && SAVER_HOSTS.test(url)) attempts.push(['saver', trySaver, e => { saverMsg = e.message || ''; }]);
   } else {
@@ -3442,7 +3506,7 @@ table tr:hover td{background:#f7f9fd}
 <div class="card"><b>卡密列表</b><div id="list"></div></div>
 <div class="card" id="sec-platforms"><b>平台状态</b> <span class="sec-note">每个平台贴一条分享链接点「测试」，服务器会真跑一次解析（会消耗少量解析额度）；结果和备注都存在云端，重启不丢。状态不对时先看详情，再去对应通道处理。</span><div id="plats" style="margin-top:10px"></div></div>
 <div class="card" id="sec-settings"><b>版本更新弹窗</b> <span class="sec-note">发布新版指令后：把版本号改大、填更新说明和新版 iCloud 链接保存。旧版买家每次运行时会收到更新提示，直到换上新版为止（新版指令里写死的版本号要和这里一致）。</span><br><br>最新版本号 <input id="cfgVer" type="number" style="width:80px"> 更新链接 <input id="cfgUrl" placeholder="新版指令的 iCloud 链接" style="width:320px"><br><br><textarea id="cfgNote" rows="4" style="width:100%;box-sizing:border-box" placeholder="更新说明，如：本次更新：1. 新增 XX；2. 修复 XX"></textarea><br><button onclick="saveCfg()">保存更新设置</button> <span id="cfgTip" class="sec-note"></span></div>
-<div class="card" id="sec-orders"><b>🛒 购买订单</b> <span class="sec-note">买家在购买页 /buy 下单、用微信/支付宝扫码或 PayPal 付款并点「我已付款」后（订单上会标出付款方式，去对应渠道核对到账），这个页面开着就会响铃并闪标题提醒；点「发卡」服务器自动生成一张新卡发给买家，你不用复制、不用手打卡密。</span><br><br>售价：国内版 ¥ <input id="buyPriceCn" type="number" style="width:70px"> 海外版 ¥ <input id="buyPriceGlobal" type="number" style="width:70px"> 通用版 ¥ <input id="buyPriceAll" type="number" style="width:70px"> <label><input type="checkbox" id="buyEnabled"> 启用购买</label> <label><input type="checkbox" id="muteChk"> 静音</label><br><br>微信收款码 <input type="file" id="buyQrFile" accept="image/*" onchange="qrPick(this)"> <button onclick="qrClear()">清除收款码</button><br><img id="buyQrPrev" style="display:none;width:140px;height:140px;object-fit:contain;border:1px solid #e7e7e2;border-radius:12px;margin-top:8px"><br>支付宝收款码 <input type="file" id="buyAliQrFile" accept="image/*" onchange="aliQrPick(this)"> <button onclick="aliQrClear()">清除收款码</button><br><img id="buyAliQrPrev" style="display:none;width:140px;height:140px;object-fit:contain;border:1px solid #e7e7e2;border-radius:12px;margin-top:8px"><br>PayPal 收款链接 <input id="buyPaypal" placeholder="如 https://www.paypal.com/paypalme/你的名" style="width:320px"><br><br>指令下载链接（iCloud） <input id="buyShortcut" placeholder="如 https://www.icloud.com/shortcuts/…" style="width:320px"> <span class="sec-note">买家付款、你发卡后，订单页会出现「添加快捷指令」按钮，买家点它就能装指令</span><br><br>订单推送 SendKey（Server酱） <input id="buyPushKey" type="password" placeholder="填 Server酱 SendKey，新订单/待发卡推送到你微信" style="width:320px"> <button onclick="pushTest()">发送测试推送</button> <span id="pushTip" class="sec-note"></span><br><span class="sec-note">先填好 SendKey 点「保存购买设置」，再点「发送测试推送」确认微信能收到；不填就不推送（本页响铃提醒照常）。</span><br><br>店铺跳转链接 <input id="buyShopUrl" placeholder="如 https://xhslink.com/m/…" style="width:320px"> <span class="sec-note">指令里「去购买」打开的是本站 /shop，会自动跳转到这个地址；换店铺链接只改这里，不用重发指令</span><br><br>联系卖家跳转链接 <input id="buyContactUrl" placeholder="如 https://vlink.cc/…" style="width:320px"> <span class="sec-note">指令里「联系卖家」打开的是本站 /contact，会自动跳转到这个地址；换联系页只改这里，不用重发指令</span><br><br><button onclick="saveBuyCfg()">保存购买设置</button> <span id="buyCfgTip" class="sec-note"></span><br><br><input id="ordSearch" placeholder="🔍 搜订单号 / 买家备注 / 状态" style="width:280px" oninput="filterOrders()"><div id="ordersBox" style="margin-top:12px"></div></div>
+<div class="card" id="sec-orders"><b>🛒 购买订单</b> <span class="sec-note">买家在购买页 /buy 下单、用微信/支付宝扫码或 PayPal 付款并点「我已付款」后（订单上会标出付款方式，去对应渠道核对到账），这个页面开着就会响铃并闪标题提醒；点「发卡」服务器自动生成一张新卡发给买家，你不用复制、不用手打卡密。</span><br><br>售价：国内版 ¥ <input id="buyPriceCn" type="number" style="width:70px"> 海外版 ¥ <input id="buyPriceGlobal" type="number" style="width:70px"> 通用版 ¥ <input id="buyPriceAll" type="number" style="width:70px"> <label><input type="checkbox" id="buyEnabled"> 启用购买</label> <label><input type="checkbox" id="muteChk"> 静音</label><br><br>微信收款码 <input type="file" id="buyQrFile" accept="image/*" onchange="qrPick(this)"> <button onclick="qrClear()">清除收款码</button><br><img id="buyQrPrev" style="display:none;width:140px;height:140px;object-fit:contain;border:1px solid #e7e7e2;border-radius:12px;margin-top:8px"><br>支付宝收款码 <input type="file" id="buyAliQrFile" accept="image/*" onchange="aliQrPick(this)"> <button onclick="aliQrClear()">清除收款码</button><br><img id="buyAliQrPrev" style="display:none;width:140px;height:140px;object-fit:contain;border:1px solid #e7e7e2;border-radius:12px;margin-top:8px"><br>PayPal 收款链接 <input id="buyPaypal" placeholder="如 https://www.paypal.com/paypalme/你的名" style="width:320px"><br><br>指令下载链接（iCloud） <input id="buyShortcut" placeholder="如 https://www.icloud.com/shortcuts/…" style="width:320px"> <span class="sec-note">买家付款、你发卡后，订单页会出现「添加快捷指令」按钮，买家点它就能装指令</span><br><br>订单推送 SendKey（Server酱） <input id="buyPushKey" type="password" placeholder="填 Server酱 SendKey，新订单/待发卡推送到你微信" style="width:320px"> <button onclick="pushTest()">发送测试推送</button> <span id="pushTip" class="sec-note"></span><br><span class="sec-note">先填好 SendKey 点「保存购买设置」，再点「发送测试推送」确认微信能收到；不填就不推送（本页响铃提醒照常）。</span><br><br>店铺跳转链接 <input id="buyShopUrl" placeholder="如 https://xhslink.com/m/…" style="width:320px"> <span class="sec-note">指令里「去购买」打开的是本站 /shop，会自动跳转到这个地址；换店铺链接只改这里，不用重发指令</span><br><br>联系卖家跳转链接 <input id="buyContactUrl" placeholder="如 https://vlink.cc/…" style="width:320px"> <span class="sec-note">指令里「联系卖家」打开的是本站 /contact，会自动跳转到这个地址；换联系页只改这里，不用重发指令</span><br><br>B站安装教程链接 <input id="buyVideoInstallBili" placeholder="如 https://www.bilibili.com/video/BV…" style="width:320px"> <span class="sec-note">购买页教程区·中文页用；留空则中文页不显示这条</span><br><br>YouTube 安装教程链接 <input id="buyVideoInstallYt" placeholder="如 https://www.youtube.com/watch?v=…" style="width:320px"> <span class="sec-note">购买页教程区·英文页用；留空则英文页不显示这条</span><br><br>B站使用教程链接 <input id="buyVideoUsageBili" placeholder="如 https://www.bilibili.com/video/BV…" style="width:320px"> <span class="sec-note">购买页教程区·中文页用；留空则中文页不显示这条</span><br><br>YouTube 使用教程链接 <input id="buyVideoUsageYt" placeholder="如 https://www.youtube.com/watch?v=…" style="width:320px"> <span class="sec-note">购买页教程区·英文页用；留空则英文页不显示这条</span><br><br><button onclick="saveBuyCfg()">保存购买设置</button> <span id="buyCfgTip" class="sec-note"></span><br><br><input id="ordSearch" placeholder="🔍 搜订单号 / 买家备注 / 状态" style="width:280px" oninput="filterOrders()"><div id="ordersBox" style="margin-top:12px"></div></div>
 <div class="card"><b>买家问题反馈</b> <button onclick="fbClear()" style="float:right">清空</button><div id="fbs" style="margin-top:10px"></div></div>
 <div class="card" id="sec-failures"><b>🧯 解析失败记录</b> <span class="sec-note">买家解析失败会自动记在这里（只记真正解析坏了的；档位拦截、小红书、卡的问题不记）</span> <button onclick="pfClear()" style="float:right">清空失败记录</button><div id="pfs" style="margin-top:10px"></div></div></div>
 <script>
@@ -3489,9 +3553,9 @@ function qrPick(inp){var f=inp.files[0];if(!f)return;var rd=new FileReader();rd.
 function qrClear(){buyQrData='';buyQrPrev.src='';buyQrPrev.style.display='none';buyQrFile.value=''}
 function aliQrPick(inp){var f=inp.files[0];if(!f)return;var rd=new FileReader();rd.onload=function(){var img=new Image();img.onload=function(){var sc=Math.min(1,600/Math.max(img.width,img.height));var cv=document.createElement('canvas');cv.width=Math.round(img.width*sc);cv.height=Math.round(img.height*sc);cv.getContext('2d').drawImage(img,0,0,cv.width,cv.height);buyAliQrData=cv.toDataURL('image/jpeg',0.85);buyAliQrPrev.src=buyAliQrData;buyAliQrPrev.style.display='block'};img.src=rd.result};rd.readAsDataURL(f)}
 function aliQrClear(){buyAliQrData='';buyAliQrPrev.src='';buyAliQrPrev.style.display='none';buyAliQrFile.value=''}
-async function saveBuyCfg(){const d=await api('/api/admin/buy-config',{method:'POST',body:JSON.stringify({priceCn:+buyPriceCn.value,priceGlobal:+buyPriceGlobal.value,priceAll:+buyPriceAll.value,qrImg:buyQrData,aliQrImg:buyAliQrData,paypal:buyPaypal.value.trim(),shortcutUrl:buyShortcut.value.trim(),pushKey:buyPushKey.value.trim(),shopUrl:buyShopUrl.value.trim(),contactUrl:buyContactUrl.value.trim(),enabled:buyEnabled.checked})});buyCfgTip.textContent=d.ok?'已保存 ✅':'保存失败：'+(d.error||'');if(d.ok)setTimeout(()=>buyCfgTip.textContent='',4000)}
+async function saveBuyCfg(){const d=await api('/api/admin/buy-config',{method:'POST',body:JSON.stringify({priceCn:+buyPriceCn.value,priceGlobal:+buyPriceGlobal.value,priceAll:+buyPriceAll.value,qrImg:buyQrData,aliQrImg:buyAliQrData,paypal:buyPaypal.value.trim(),shortcutUrl:buyShortcut.value.trim(),pushKey:buyPushKey.value.trim(),shopUrl:buyShopUrl.value.trim(),contactUrl:buyContactUrl.value.trim(),videoInstallBili:buyVideoInstallBili.value.trim(),videoInstallYt:buyVideoInstallYt.value.trim(),videoUsageBili:buyVideoUsageBili.value.trim(),videoUsageYt:buyVideoUsageYt.value.trim(),enabled:buyEnabled.checked})});buyCfgTip.textContent=d.ok?'已保存 ✅':'保存失败：'+(d.error||'');if(d.ok)setTimeout(()=>buyCfgTip.textContent='',4000)}
 async function pushTest(){pushTip.textContent='发送中…';const d=await api('/api/admin/push-test',{method:'POST',body:'{}'});pushTip.textContent=d.ok?'测试推送已发送，去微信看看 ✅':'发送失败：'+(d.error||'');if(d.ok)setTimeout(()=>pushTip.textContent='',6000)}
-async function loadOrders(first){const d=await api('/api/admin/orders');if(!d.ok)return;if(first){buyPriceCn.value=d.buyConfig.priceCn;buyPriceGlobal.value=d.buyConfig.priceGlobal;buyPriceAll.value=d.buyConfig.priceAll;buyEnabled.checked=!!d.buyConfig.enabled;buyQrData=d.buyConfig.qrImg||'';if(buyQrData){buyQrPrev.src=buyQrData;buyQrPrev.style.display='block'}buyAliQrData=d.buyConfig.aliQrImg||'';if(buyAliQrData){buyAliQrPrev.src=buyAliQrData;buyAliQrPrev.style.display='block'}buyPaypal.value=d.buyConfig.paypal||'';buyShortcut.value=d.buyConfig.shortcutUrl||'';buyPushKey.value=d.buyConfig.pushKey||'';if(d.linkCfg){buyShopUrl.value=d.linkCfg.shop||'';buyContactUrl.value=d.linkCfg.contact||''}}
+async function loadOrders(first){const d=await api('/api/admin/orders');if(!d.ok)return;if(first){buyPriceCn.value=d.buyConfig.priceCn;buyPriceGlobal.value=d.buyConfig.priceGlobal;buyPriceAll.value=d.buyConfig.priceAll;buyEnabled.checked=!!d.buyConfig.enabled;buyQrData=d.buyConfig.qrImg||'';if(buyQrData){buyQrPrev.src=buyQrData;buyQrPrev.style.display='block'}buyAliQrData=d.buyConfig.aliQrImg||'';if(buyAliQrData){buyAliQrPrev.src=buyAliQrData;buyAliQrPrev.style.display='block'}buyPaypal.value=d.buyConfig.paypal||'';buyShortcut.value=d.buyConfig.shortcutUrl||'';buyPushKey.value=d.buyConfig.pushKey||'';if(d.linkCfg){buyShopUrl.value=d.linkCfg.shop||'';buyContactUrl.value=d.linkCfg.contact||'';buyVideoInstallBili.value=d.linkCfg.videoInstallBili||'';buyVideoInstallYt.value=d.linkCfg.videoInstallYt||'';buyVideoUsageBili.value=d.linkCfg.videoUsageBili||'';buyVideoUsageYt.value=d.linkCfg.videoUsageYt||''}}
 const stMap={pending:'🟡 待付款',paid:'🔵 待发卡',issued:'🟢 已发卡',cancelled:'⚫ 已作废'};
 const cur={};d.orders.forEach(o=>{cur[o.orderNo]=o.status});
 if(ordPrev){let hasNew=false;d.orders.forEach(o=>{if(!(o.orderNo in ordPrev))hasNew=true;else if(ordPrev[o.orderNo]!=='paid'&&o.status==='paid')hasNew=true});if(hasNew){beep();startFlash()}}
@@ -3504,7 +3568,7 @@ async function cancelOrd(no){if(!confirm('确定作废这个订单？'))return;c
 
 // ===== 购买页（v8.7 上线，v8.8 起三种付款）：买家在 /buy 下单 → 订单页选微信/支付宝扫码或 PayPal 付款 → 点「我已付款」（带 payMethod）
 // → 卖家后台一键「发卡」（服务器自动生成新卡）→ 买家订单页轮询自动显示卡密。卖家全程不复制不手打卡密。
-const BUY_STYLE = THEME_CSS + '*{box-sizing:border-box}body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;margin:0;background:var(--wash,linear-gradient(160deg,#FFF6EC,#FDEFF6 45%,#EEF6FF));color:#20222a;min-height:100vh}.blob{position:fixed;border-radius:50%;filter:blur(55px);opacity:.62;z-index:0;pointer-events:none}.b1{width:260px;height:260px;background:var(--blob1,#FFB9D9);top:-90px;left:-80px}.b2{width:230px;height:230px;background:var(--blob2,#87D7F5);top:16%;right:-90px}.b3{width:210px;height:210px;background:var(--blob3,#C7C0F9);bottom:-70px;left:-60px}.b4{width:170px;height:170px;background:var(--blob4,#FCE17E);bottom:22%;right:-70px}.wrap{max-width:560px;margin:0 auto;padding:26px 16px 44px;position:relative;z-index:1}.card{background:rgba(255,255,255,.85);border-radius:20px;padding:24px 22px;border:1px solid rgba(244,114,182,.14);box-shadow:0 10px 30px rgba(244,114,182,.10);margin-bottom:18px}h1{font-size:23px;margin:0 0 6px;line-height:1.35;color:#20222a;letter-spacing:-.01em}.grad{color:#20222a}.tagline{color:#5b6472;font-size:14px;line-height:1.7}.price{font-size:34px;font-weight:800;margin:8px 0 2px;color:#E53917}.price small{font-size:14px;color:#5f666e;font-weight:400}.chips{margin:14px 0 0}.chip{display:inline-block;border-radius:999px;padding:6px 13px;font-size:13px;margin:0 7px 9px 0;font-weight:600;color:#3c4350}.chip:nth-child(4n+1){background:var(--chip1,#FFD3E6)}.chip:nth-child(4n+2){background:var(--chip2,#FFF0B3)}.chip:nth-child(4n+3){background:var(--chip3,#CDEFFA)}.chip:nth-child(4n+4){background:var(--chip4,#D8F5E3)}.sect{font-size:16px;font-weight:800;margin:0 0 12px;color:#20222a}.sect::before{content:"";display:inline-block;width:9px;height:9px;border-radius:3.5px;margin-right:9px;vertical-align:1px;background:var(--acc1,linear-gradient(135deg,#FF99C9,#FF6FAE))}.pchips{margin:2px 0 0}.pchip svg{width:17px;height:17px;flex:0 0 auto;display:block}.ptile{display:inline-flex;align-items:center;justify-content:center;width:17px;height:17px;border-radius:5px;color:#fff;font-size:11px;font-weight:700;line-height:1;flex:0 0 auto}.pchip{display:inline-flex;align-items:center;gap:7px;border-radius:999px;padding:6px 13px;font-size:13px;margin:0 7px 9px 0;font-weight:600;color:#3c4350}.pchip:nth-child(4n+1){background:var(--chip1,#FFD3E6)}.pchip:nth-child(4n+2){background:var(--chip2,#FFF0B3)}.pchip:nth-child(4n+3){background:var(--chip3,#CDEFFA)}.pchip:nth-child(4n+4){background:var(--chip4,#D8F5E3)}.steps4{display:flex;flex-wrap:wrap;align-items:center;gap:7px;margin:2px 0 14px}.stp{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;font-weight:600;color:#3c4350;background:#f4f7fb;border-radius:999px;padding:5px 12px 5px 6px}.stp i{font-style:normal;background:#17181c;color:#fff;width:19px;height:19px;border-radius:50%;text-align:center;line-height:19px;font-size:11.5px}.sarr{color:#5f666e;font-weight:700;font-size:13px}.step{display:flex;gap:12px;margin-bottom:14px}.step:last-child{margin-bottom:0}.sno{flex:0 0 26px;width:26px;height:26px;border-radius:50%;background:#17181c;color:#fff;font-size:14px;font-weight:700;text-align:center;line-height:26px}.stx{font-size:14px;line-height:1.65;color:#4b5563;padding-top:2px}.stx b{color:#20222a}.btn{display:block;width:100%;text-align:center;background:#17181c;color:#fff;border:0;font-size:17px;font-weight:700;padding:15px;border-radius:999px;margin:18px 0 10px;cursor:pointer;box-shadow:0 8px 20px rgba(23,24,28,.18);text-decoration:none;font-family:inherit}.btn:disabled{background:#cfd4dc;box-shadow:none}.tip{color:#5f666e;font-size:13px;line-height:1.75}.tip a{color:#0772E5;font-weight:600}.oversea{background:#fff6e8;border:1px solid #ffe1ae;border-radius:16px;padding:12px 15px;font-size:13px;line-height:1.75;color:#7a5b12;margin:14px 0}.oversea a{color:#b97e0a;font-weight:700}input{width:100%;font-size:16px;padding:13px 15px;border:1.5px solid #dde4ee;border-radius:14px;background:#fbfcfe;outline:none;font-family:inherit}input:focus{border-color:#87D7F5;background:#fff;box-shadow:0 0 0 3px rgba(7,114,229,.15)}.qr{display:block;width:240px;height:240px;object-fit:contain;margin:14px auto;border:1px solid #e4eaf2;border-radius:16px;background:#fff}.ono{font-size:13px;color:#5f666e}.amt{font-size:20px;font-weight:800;margin-top:4px;color:#E53917}.keybox{font-size:21px;font-weight:800;letter-spacing:1px;background:var(--keygrad,linear-gradient(135deg,#FFE3F0,#E4DFFF));border:2px dashed var(--keyline,#FF99C9);border-radius:16px;padding:18px;text-align:center;word-break:break-all;margin:14px 0;color:#20222a}.st{font-size:16px;font-weight:800;margin:12px 0 8px;color:#20222a}.pmrow{display:flex;gap:8px;margin:14px 0}.pm{flex:1;padding:12px 0;font-size:15px;border-radius:999px;border:1.5px solid #dde4ee;background:#fff;color:#4b5563;cursor:pointer;font-weight:600;font-family:inherit}.pm.on{border-color:#17181c;background:#17181c;color:#fff;font-weight:700;box-shadow:0 6px 16px rgba(23,24,28,.2)}.faq{border-top:1px solid #eef1f6;padding:13px 2px}.faq:last-child{border-bottom:1px solid #eef1f6}.faq summary{cursor:pointer;font-size:14.5px;font-weight:700;color:#20222a;list-style:none;display:flex;justify-content:space-between;align-items:center;gap:10px}.faq summary::-webkit-details-marker{display:none}.faq summary::after{content:"+";font-size:18px;font-weight:600;color:#5f666e;flex:0 0 auto}.faq[open] summary::after{content:"\2013"}.fa{font-size:13.5px;line-height:1.75;color:#5b6472;padding-top:8px}.fq{font-size:14px;font-weight:700;color:#20222a;margin:16px 0 4px}.fq:first-of-type{margin-top:0}.foot{text-align:center;color:#5f666e;font-size:13px;line-height:2.1}.foot a{color:#0772E5;font-weight:600;text-decoration:none}.prog{display:flex;align-items:flex-start;margin:18px 0 4px}.pdot{flex:0 0 auto;text-align:center;width:64px}.pdot .c{display:block;width:28px;height:28px;margin:0 auto;border-radius:50%;background:#e8edf4;color:#5f666e;font-size:14px;font-weight:700;line-height:28px}.pdot .t{display:block;font-size:12px;color:#5f666e;margin-top:5px}.pdot.done .c{background:#17181c;color:#fff}.pdot.done .t{color:#20222a;font-weight:700}.pdot.now .c{background:#fff;border:2px solid #17181c;color:#17181c;line-height:24px}.pdot.now .t{color:#20222a;font-weight:700}.pline{flex:1;height:2px;background:#e8edf4;margin-top:13px}.pline.done{background:var(--linegrad,linear-gradient(90deg,#FF99C9,#87D7F5))}.hint{background:var(--hintbg,#F2F8FF);border:1px solid var(--hintline,#CDEFFA);border-radius:14px;padding:11px 14px;font-size:13px;line-height:1.7;color:#33506e;margin:12px 0}.wa{display:inline-block;background:linear-gradient(92deg,#25d366,#1eb85c);color:#fff;font-weight:700;font-size:14px;padding:9px 20px;border-radius:999px;text-decoration:none;box-shadow:0 6px 16px rgba(37,211,102,.3)}.foot a.wa{color:#fff}.wxmask{position:fixed;inset:0;background:rgba(27,30,36,.5);z-index:60;display:none;align-items:center;justify-content:center;padding:22px}.wxmask.open{display:flex}.wxbox{background:#fff;border-radius:22px;padding:26px 22px 20px;max-width:360px;width:100%;text-align:center;box-shadow:0 18px 44px rgba(60,80,140,.28)}.wxtitle{font-size:18px;font-weight:800;color:#20222a}.wxid{font-size:21px;font-weight:800;letter-spacing:.5px;border:2px dashed var(--keyline,#FF99C9);background:var(--keygrad2,linear-gradient(135deg,#FFF0F7,#EEF6FF));border-radius:14px;padding:13px 10px;margin:14px 0 12px;word-break:break-all;color:#20222a;cursor:pointer}.wxsteps{text-align:left;font-size:14px;line-height:1.95;color:#4b5563;background:#f5f8fc;border-radius:12px;padding:10px 14px}.tiers{display:flex;gap:12px;margin:16px 0 14px}.tier{flex:1;border:2px solid #e4eaf2;border-radius:18px;padding:15px 14px;cursor:pointer;display:flex;flex-direction:column;align-items:flex-start;gap:9px;background:#fff;transition:border-color .15s,box-shadow .15s}.tier[data-t="all"]{background:var(--tierall,linear-gradient(150deg,#FFE3C2,#FFD3E6))}.tier.on{border-color:#17181c;box-shadow:0 10px 24px rgba(244,114,182,.16)}.tier .tn{font-weight:800;font-size:15.5px;color:#20222a;line-height:1.35}.tier .td{font-size:12.5px;color:#5b6472;line-height:1.65}.tier .tp{font-size:23px;font-weight:800;color:#E53917;white-space:nowrap}.tier .rec{display:inline-block;background:var(--recgrad,linear-gradient(92deg,#E53917,#F0562F));color:#fff;font-size:11px;font-weight:700;border-radius:999px;padding:2px 8px;vertical-align:2px}@media (max-width:560px){.tiers{flex-direction:column}.tier{flex-direction:row;justify-content:space-between;align-items:center}.tier .tp{margin-left:10px}}.badge{display:inline-flex;align-items:center;gap:7px;background:#EEF6FF;color:#33506e;font-size:12.5px;font-weight:700;border-radius:999px;padding:6px 13px;margin-bottom:12px}.badge i{width:7px;height:7px;border-radius:50%;background:#0A6635;flex:0 0 auto}.heroT{font-size:29px;font-weight:800;margin:0 0 3px;color:#20222a;letter-spacing:-.01em;line-height:1.25}.brandsub{font-size:13px;color:#5f666e;font-weight:600}.flow{display:flex;flex-wrap:wrap;align-items:center;gap:7px;margin:13px 0 6px}.flow span{background:#f4f7fb;border-radius:999px;padding:6px 13px;font-size:13px;font-weight:700;color:#3c4350}.flow b{color:#5f666e;font-weight:700;font-size:13px}.grouplab{font-size:13px;font-weight:800;color:#5f666e;margin:16px 0 10px;display:flex;align-items:center;gap:9px}.grouplab::after{content:"";flex:1;height:1px;background:#e7ecf3}.pgrid{display:grid;grid-template-columns:1fr 1fr;gap:10px}.pcell{background:#fff;border:1.5px solid #eef1f6;border-radius:16px;padding:12px 13px}.phead{display:flex;align-items:center;gap:8px;margin-bottom:9px}.phead svg{width:20px;height:20px;flex:0 0 auto;display:block}.phead .ptile{width:20px;height:20px;border-radius:6px;font-size:12px}.pname{font-size:14.5px;font-weight:800;color:#20222a}.caps{display:flex;flex-wrap:wrap;gap:5px}.cap{font-size:11.5px;font-weight:600;color:#3c4350;border-radius:999px;padding:3.5px 9px;background:#FFF0B3}.cap:nth-child(4n+1){background:#FFD3E6}.cap:nth-child(4n+2){background:#FFF0B3}.cap:nth-child(4n+3){background:#CDEFFA}.cap:nth-child(4n+4){background:#D8F5E3}.cap.no{background:#eef1f6;color:#8a919c}.cap.cap4k{background:linear-gradient(92deg,#F6C445,#E9A319);color:#4a3200;font-weight:800;box-shadow:0 2px 8px rgba(233,163,23,.35)}.adv{display:grid;grid-template-columns:1fr 1fr;gap:10px}.adv .advcard:last-child:nth-child(odd){grid-column:1/-1}.advcard{background:#fff;border:1.5px solid #eef1f6;border-radius:16px;padding:14px 15px}.advcard .at{font-size:15px;font-weight:800;color:#20222a;margin-bottom:5px}.advcard .at::before{content:"";display:inline-block;width:8px;height:8px;border-radius:3px;margin-right:8px;vertical-align:1px;background:linear-gradient(135deg,#FF99C9,#FF6FAE)}.advcard .ad{font-size:13px;line-height:1.7;color:#5b6472}.strip{border-radius:16px;padding:13px 15px;font-size:13.5px;line-height:1.75;margin-bottom:10px}.strip:last-child{margin-bottom:0}.slab{display:inline-block;font-size:11.5px;font-weight:800;border-radius:6px;padding:2px 8px;margin-right:8px;vertical-align:1px;color:#fff}.st-ok{background:#EAF7EF;color:#175c2e}.st-ok .slab{background:#0A6635}.st-warn{background:#FFF6E8;color:#7a5b12}.st-warn .slab{background:#D97706}.st-no{background:#FEF3F2;color:#8c2b1d}.st-no .slab{background:#E53917}@media (max-width:480px){.pgrid,.adv{grid-template-columns:1fr}.adv .advcard:last-child:nth-child(odd){grid-column:auto}.heroT{font-size:26px}}';
+const BUY_STYLE = THEME_CSS + '*{box-sizing:border-box}body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;margin:0;background:var(--wash,linear-gradient(160deg,#FFF6EC,#FDEFF6 45%,#EEF6FF));color:#20222a;min-height:100vh}.blob{position:fixed;border-radius:50%;filter:blur(55px);opacity:.62;z-index:0;pointer-events:none}.b1{width:260px;height:260px;background:var(--blob1,#FFB9D9);top:-90px;left:-80px}.b2{width:230px;height:230px;background:var(--blob2,#87D7F5);top:16%;right:-90px}.b3{width:210px;height:210px;background:var(--blob3,#C7C0F9);bottom:-70px;left:-60px}.b4{width:170px;height:170px;background:var(--blob4,#FCE17E);bottom:22%;right:-70px}.wrap{max-width:560px;margin:0 auto;padding:26px 16px 44px;position:relative;z-index:1}.card{background:rgba(255,255,255,.85);border-radius:20px;padding:24px 22px;border:1px solid rgba(244,114,182,.14);box-shadow:0 10px 30px rgba(244,114,182,.10);margin-bottom:18px}h1{font-size:23px;margin:0 0 6px;line-height:1.35;color:#20222a;letter-spacing:-.01em}.grad{color:#20222a}.tagline{color:#5b6472;font-size:14px;line-height:1.7}.price{font-size:34px;font-weight:800;margin:8px 0 2px;color:#E53917}.price small{font-size:14px;color:#5f666e;font-weight:400}.chips{margin:14px 0 0}.chip{display:inline-block;border-radius:999px;padding:6px 13px;font-size:13px;margin:0 7px 9px 0;font-weight:600;color:#3c4350}.chip:nth-child(4n+1){background:var(--chip1,#FFD3E6)}.chip:nth-child(4n+2){background:var(--chip2,#FFF0B3)}.chip:nth-child(4n+3){background:var(--chip3,#CDEFFA)}.chip:nth-child(4n+4){background:var(--chip4,#D8F5E3)}.sect{font-size:16px;font-weight:800;margin:0 0 12px;color:#20222a}.sect::before{content:"";display:inline-block;width:9px;height:9px;border-radius:3.5px;margin-right:9px;vertical-align:1px;background:var(--acc1,linear-gradient(135deg,#FF99C9,#FF6FAE))}.pchips{margin:2px 0 0}.pchip svg{width:17px;height:17px;flex:0 0 auto;display:block}.ptile{display:inline-flex;align-items:center;justify-content:center;width:17px;height:17px;border-radius:5px;color:#fff;font-size:11px;font-weight:700;line-height:1;flex:0 0 auto}.pchip{display:inline-flex;align-items:center;gap:7px;border-radius:999px;padding:6px 13px;font-size:13px;margin:0 7px 9px 0;font-weight:600;color:#3c4350}.pchip:nth-child(4n+1){background:var(--chip1,#FFD3E6)}.pchip:nth-child(4n+2){background:var(--chip2,#FFF0B3)}.pchip:nth-child(4n+3){background:var(--chip3,#CDEFFA)}.pchip:nth-child(4n+4){background:var(--chip4,#D8F5E3)}.steps4{display:flex;flex-wrap:wrap;align-items:center;gap:7px;margin:2px 0 14px}.stp{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;font-weight:600;color:#3c4350;background:#f4f7fb;border-radius:999px;padding:5px 12px 5px 6px}.stp i{font-style:normal;background:#17181c;color:#fff;width:19px;height:19px;border-radius:50%;text-align:center;line-height:19px;font-size:11.5px}.sarr{color:#5f666e;font-weight:700;font-size:13px}.step{display:flex;gap:12px;margin-bottom:14px}.step:last-child{margin-bottom:0}.sno{flex:0 0 26px;width:26px;height:26px;border-radius:50%;background:#17181c;color:#fff;font-size:14px;font-weight:700;text-align:center;line-height:26px}.stx{font-size:14px;line-height:1.65;color:#4b5563;padding-top:2px}.stx b{color:#20222a}.btn{display:block;width:100%;text-align:center;background:#17181c;color:#fff;border:0;font-size:17px;font-weight:700;padding:15px;border-radius:999px;margin:18px 0 10px;cursor:pointer;box-shadow:0 8px 20px rgba(23,24,28,.18);text-decoration:none;font-family:inherit}.btn:disabled{background:#cfd4dc;box-shadow:none}.tip{color:#5f666e;font-size:13px;line-height:1.75}.tip a{color:#0772E5;font-weight:600}.oversea{background:#fff6e8;border:1px solid #ffe1ae;border-radius:16px;padding:12px 15px;font-size:13px;line-height:1.75;color:#7a5b12;margin:14px 0}.oversea a{color:#b97e0a;font-weight:700}input{width:100%;font-size:16px;padding:13px 15px;border:1.5px solid #dde4ee;border-radius:14px;background:#fbfcfe;outline:none;font-family:inherit}input:focus{border-color:#87D7F5;background:#fff;box-shadow:0 0 0 3px rgba(7,114,229,.15)}.qr{display:block;width:240px;height:240px;object-fit:contain;margin:14px auto;border:1px solid #e4eaf2;border-radius:16px;background:#fff}.ono{font-size:13px;color:#5f666e}.amt{font-size:20px;font-weight:800;margin-top:4px;color:#E53917}.keybox{font-size:21px;font-weight:800;letter-spacing:1px;background:var(--keygrad,linear-gradient(135deg,#FFE3F0,#E4DFFF));border:2px dashed var(--keyline,#FF99C9);border-radius:16px;padding:18px;text-align:center;word-break:break-all;margin:14px 0;color:#20222a}.st{font-size:16px;font-weight:800;margin:12px 0 8px;color:#20222a}.pmrow{display:flex;gap:8px;margin:14px 0}.pm{flex:1;padding:12px 0;font-size:15px;border-radius:999px;border:1.5px solid #dde4ee;background:#fff;color:#4b5563;cursor:pointer;font-weight:600;font-family:inherit}.pm.on{border-color:#17181c;background:#17181c;color:#fff;font-weight:700;box-shadow:0 6px 16px rgba(23,24,28,.2)}.faq{border-top:1px solid #eef1f6;padding:13px 2px}.faq:last-child{border-bottom:1px solid #eef1f6}.faq summary{cursor:pointer;font-size:14.5px;font-weight:700;color:#20222a;list-style:none;display:flex;justify-content:space-between;align-items:center;gap:10px}.faq summary::-webkit-details-marker{display:none}.faq summary::after{content:"+";font-size:18px;font-weight:600;color:#5f666e;flex:0 0 auto}.faq[open] summary::after{content:"\2013"}.fa{font-size:13.5px;line-height:1.75;color:#5b6472;padding-top:8px}.fq{font-size:14px;font-weight:700;color:#20222a;margin:16px 0 4px}.fq:first-of-type{margin-top:0}.foot{text-align:center;color:#5f666e;font-size:13px;line-height:2.1}.foot a{color:#0772E5;font-weight:600;text-decoration:none}.prog{display:flex;align-items:flex-start;margin:18px 0 4px}.pdot{flex:0 0 auto;text-align:center;width:64px}.pdot .c{display:block;width:28px;height:28px;margin:0 auto;border-radius:50%;background:#e8edf4;color:#5f666e;font-size:14px;font-weight:700;line-height:28px}.pdot .t{display:block;font-size:12px;color:#5f666e;margin-top:5px}.pdot.done .c{background:#17181c;color:#fff}.pdot.done .t{color:#20222a;font-weight:700}.pdot.now .c{background:#fff;border:2px solid #17181c;color:#17181c;line-height:24px}.pdot.now .t{color:#20222a;font-weight:700}.pline{flex:1;height:2px;background:#e8edf4;margin-top:13px}.pline.done{background:var(--linegrad,linear-gradient(90deg,#FF99C9,#87D7F5))}.hint{background:var(--hintbg,#F2F8FF);border:1px solid var(--hintline,#CDEFFA);border-radius:14px;padding:11px 14px;font-size:13px;line-height:1.7;color:#33506e;margin:12px 0}.wa{display:inline-block;background:linear-gradient(92deg,#25d366,#1eb85c);color:#fff;font-weight:700;font-size:14px;padding:9px 20px;border-radius:999px;text-decoration:none;box-shadow:0 6px 16px rgba(37,211,102,.3)}.foot a.wa{color:#fff}.wxmask{position:fixed;inset:0;background:rgba(27,30,36,.5);z-index:60;display:none;align-items:center;justify-content:center;padding:22px}.wxmask.open{display:flex}.wxbox{background:#fff;border-radius:22px;padding:26px 22px 20px;max-width:360px;width:100%;text-align:center;box-shadow:0 18px 44px rgba(60,80,140,.28)}.wxtitle{font-size:18px;font-weight:800;color:#20222a}.wxid{font-size:21px;font-weight:800;letter-spacing:.5px;border:2px dashed var(--keyline,#FF99C9);background:var(--keygrad2,linear-gradient(135deg,#FFF0F7,#EEF6FF));border-radius:14px;padding:13px 10px;margin:14px 0 12px;word-break:break-all;color:#20222a;cursor:pointer}.wxsteps{text-align:left;font-size:14px;line-height:1.95;color:#4b5563;background:#f5f8fc;border-radius:12px;padding:10px 14px}.tiers{display:flex;gap:12px;margin:16px 0 14px}.tier{flex:1;border:2px solid #e4eaf2;border-radius:18px;padding:15px 14px;cursor:pointer;display:flex;flex-direction:column;align-items:flex-start;gap:9px;background:#fff;transition:border-color .15s,box-shadow .15s}.tier[data-t="all"]{background:var(--tierall,linear-gradient(150deg,#FFE3C2,#FFD3E6))}.tier.on{border-color:#17181c;box-shadow:0 10px 24px rgba(244,114,182,.16)}.tier .tn{font-weight:800;font-size:15.5px;color:#20222a;line-height:1.35}.tier .td{font-size:12.5px;color:#5b6472;line-height:1.65}.tier .tp{font-size:23px;font-weight:800;color:#E53917;white-space:nowrap}.tier .rec{display:inline-block;background:var(--recgrad,linear-gradient(92deg,#E53917,#F0562F));color:#fff;font-size:11px;font-weight:700;border-radius:999px;padding:2px 8px;vertical-align:2px}@media (max-width:560px){.tiers{flex-direction:column}.tier{flex-direction:row;justify-content:space-between;align-items:center}.tier .tp{margin-left:10px}}.badge{display:inline-flex;align-items:center;gap:7px;background:#EEF6FF;color:#33506e;font-size:12.5px;font-weight:700;border-radius:999px;padding:6px 13px;margin-bottom:12px}.badge i{width:7px;height:7px;border-radius:50%;background:#0A6635;flex:0 0 auto}.heroT{font-size:29px;font-weight:800;margin:0 0 3px;color:#20222a;letter-spacing:-.01em;line-height:1.25}.brandsub{font-size:13px;color:#5f666e;font-weight:600}.flow{display:flex;flex-wrap:wrap;align-items:center;gap:7px;margin:13px 0 6px}.flow span{background:#f4f7fb;border-radius:999px;padding:6px 13px;font-size:13px;font-weight:700;color:#3c4350}.flow b{color:#5f666e;font-weight:700;font-size:13px}.grouplab{font-size:13px;font-weight:800;color:#5f666e;margin:16px 0 10px;display:flex;align-items:center;gap:9px}.grouplab::after{content:"";flex:1;height:1px;background:#e7ecf3}.pgrid{display:grid;grid-template-columns:1fr 1fr;gap:10px}.pcell{background:#fff;border:1.5px solid #eef1f6;border-radius:16px;padding:12px 13px}.phead{display:flex;align-items:center;gap:8px;margin-bottom:9px}.phead svg{width:20px;height:20px;flex:0 0 auto;display:block}.phead .ptile{width:20px;height:20px;border-radius:6px;font-size:12px}.pname{font-size:14.5px;font-weight:800;color:#20222a}.caps{display:flex;flex-wrap:wrap;gap:5px}.cap{font-size:11.5px;font-weight:600;color:#3c4350;border-radius:999px;padding:3.5px 9px;background:#FFF0B3}.cap:nth-child(4n+1){background:#FFD3E6}.cap:nth-child(4n+2){background:#FFF0B3}.cap:nth-child(4n+3){background:#CDEFFA}.cap:nth-child(4n+4){background:#D8F5E3}.cap.no{background:#eef1f6;color:#8a919c}.cap.cap4k{background:linear-gradient(92deg,#F6C445,#E9A319);color:#4a3200;font-weight:800;box-shadow:0 2px 8px rgba(233,163,23,.35)}.adv{display:grid;grid-template-columns:1fr 1fr;gap:10px}.adv .advcard:last-child:nth-child(odd){grid-column:1/-1}.advcard{background:#fff;border:1.5px solid #eef1f6;border-radius:16px;padding:14px 15px}.advcard .at{font-size:15px;font-weight:800;color:#20222a;margin-bottom:5px}.advcard .at::before{content:"";display:inline-block;width:8px;height:8px;border-radius:3px;margin-right:8px;vertical-align:1px;background:linear-gradient(135deg,#FF99C9,#FF6FAE)}.advcard .ad{font-size:13px;line-height:1.7;color:#5b6472}.strip{border-radius:16px;padding:13px 15px;font-size:13.5px;line-height:1.75;margin-bottom:10px}.strip:last-child{margin-bottom:0}.slab{display:inline-block;font-size:11.5px;font-weight:800;border-radius:6px;padding:2px 8px;margin-right:8px;vertical-align:1px;color:#fff}.st-ok{background:#EAF7EF;color:#175c2e}.st-ok .slab{background:#0A6635}.st-warn{background:#FFF6E8;color:#7a5b12}.st-warn .slab{background:#D97706}.st-no{background:#FEF3F2;color:#8c2b1d}.st-no .slab{background:#E53917}@media (max-width:480px){.pgrid,.adv{grid-template-columns:1fr}.adv .advcard:last-child:nth-child(odd){grid-column:auto}.heroT{font-size:26px}}' + '.phint{font-size:11px;color:#8a919c;line-height:1.55;margin-top:7px}.langrow{display:flex;justify-content:flex-end;margin-bottom:10px}.langsw{display:inline-flex;background:rgba(255,255,255,.88);border:1.5px solid #e4eaf2;border-radius:999px;padding:3px;box-shadow:0 4px 14px rgba(244,114,182,.10)}.langsw button{border:0;background:transparent;padding:5px 15px;border-radius:999px;font-size:13px;font-weight:700;color:#5f666e;cursor:pointer;font-family:inherit}.langsw button.on{background:#17181c;color:#fff}html[lang="en"] .cap{font-size:11px}@media (max-width:640px){html[lang="en"] .tiers{flex-direction:column}html[lang="en"] .tier{flex-direction:row;justify-content:space-between;align-items:center}html[lang="en"] .tier .tp{margin-left:10px}}.vtitle{font-size:14.5px;font-weight:800;color:#20222a;margin:16px 0 8px;display:flex;align-items:center;gap:8px}.vtitle:first-of-type{margin-top:2px}.vtag{font-size:11px;font-weight:800;color:#fff;background:linear-gradient(92deg,#E53917,#F0562F);border-radius:6px;padding:2px 8px;flex:0 0 auto}.vwrap{position:relative;aspect-ratio:16/9;width:100%;border-radius:14px;overflow:hidden;background:#000}.vwrap iframe{position:absolute;inset:0;width:100%;height:100%;border:0}';
 // ===== 联系卖家：点按复制微信号 + 弹窗（购买页/订单页共用；弹窗与函数都放在订单页每 5 秒重渲染的 #box 之外，不会被冲掉）=====
 // ===== 平台品牌图标（Simple Icons 的 SVG 路径，构建时从 CDN 取回内联，页面零外部请求）；
 // Simple Icons 没有的平台（抖音/Likee/Lemon8/西瓜/头条/皮皮虾）用品牌色字砖兜底，视觉与真图标统一。
@@ -3519,31 +3583,236 @@ function platChipsHtml() {
     return '<span class="pchip"><span class="ptile" style="background:' + t.c + '">' + t.t + '</span>' + pc[1] + '</span>';
   }).join('');
 }
-// ===== 购买页平台能力网格（只列已实测通过的平台与能力，2026-12-06/07 验收）；能力条以 ! 开头 = 灰色「暂不支持」条 =====
+// ===== 购买页中英双语（2026-12-07 规格 buypage-i18n-spec.md）：买家页 /buy、订单页、订单不存在页 =====
+// 语言来源：cookie lu_lang 优先，其次 Accept-Language（zh 开头→中文，其余→英文）。
+// 后台 /admin 不在此列，保持中文。订单页每 5 秒轮询重渲染，文案一律走注入的 L 字典。
+function buyLangOf(req) {
+  try {
+    const ck = String((req && req.headers && req.headers.cookie) || '').match(/(?:^|;\s*)lu_lang=(zh|en)(?:;|$)/);
+    if (ck) return ck[1];
+    const al = String((req && req.headers && req.headers['accept-language']) || '').trim().toLowerCase();
+    return al.indexOf('zh') === 0 ? 'zh' : 'en';
+  } catch (e) { return 'en'; }
+}
+const TIER_LABELS_I18N = { zh: { cn: '国内版', global: '海外版', all: '通用版' }, en: { cn: 'Domestic', global: 'Overseas', all: 'Universal' } };
+const tierLabelL = (t, lang) => TIER_LABELS_I18N[lang === 'en' ? 'en' : 'zh'][normTier(t)];
+const BUY_STR = {
+zh: {
+  T1: '购买 · LU 保存助手年卡', T2: '我的订单 · LU 保存助手年卡', T3: '订单不存在',
+  H1: 'iOS 专用 · 一键存相册', H2: '全平台媒体保存', H3: 'LU 保存助手 · 年卡版',
+  H4: '复制链接', H5: '呼出快捷指令', H6: '自动存进相册',
+  H7: '看到喜欢的帖子，复制链接运行指令，图片、视频、文案自动存好。仅保存自己或已获授权的内容。',
+  H8: '📅 激活起 365 天', H9: '💤 未激活不过期', H10: '📱 一卡一设备', H11: '🔄 更新不用重新激活',
+  P1: '支持平台 · 每个平台能存什么', P4: '没列出的平台就是暂不支持，购买前先对照一下。',
+  WHY: '为什么选 LU 保存助手',
+  ADV: [
+    ['平台最高清直存', '服务器零转码、不二次压缩，存下来的就是平台公开的最高清版本：X 与抖音实测可达 4K，抖音多档画质任选。'],
+    ['七种保存模式', '图片、视频、封面、音频、文案、备忘录、实况 —— 一条链接想存什么就存什么，运行指令时在菜单里选。'],
+    ['备忘录一键备份', '整帖图文、视频打包存进备忘录，自动带上标题、作者和原链接，收藏整理不怕原帖消失。'],
+    ['持续免费更新', '平台规则一变就跟进修复；新版本会在指令里弹窗提醒，免费更换，年卡期内不另收费。'],
+    ['专属授权 · 安心一年', '一卡一设备专属授权，激活起 365 天有效；卡未激活不过期，什么时候开始用都行。']
+  ],
+  S1: '支持', S2: '以上平台的图文与视频均可保存，支持平台持续增加中。',
+  S3: '注意', S4: '知乎图片带平台的作者署名（原图如此）；Threads 视频通道偶尔不稳定；快手实况帖保存的是静态图；超大视频（约 35MB 以上）受 iOS 快捷指令本身的限制，可能保存失败。',
+  S5: '暂不支持', S6: '小红书 · 微信视频号 · 今日头条 · Vimeo · Twitch —— 暂不支持，购买前请确认你常用的平台在上方列表中。',
+  WMG: '保存的是平台原始文件，LU 不额外添加任何水印',
+  WMA: '知乎图片带平台作者署名；个别创作者自行压入视频的台标为原文件自带',
+  O1: '🛒 下单', O2: '选版本', O3: '填联系方式下单', O4: '付款后点「我已付款」', O5: '本页拿卡',
+  O6: '🌍 海外买家：个人收款码可能收不了境外银行卡，订单页建议选 <b>PayPal</b>；付不了再 {contact}。',
+  O7: '🌐 海外平台保存时手机需直连海外网络，国内网络通常连不上或很慢；国内平台不受影响。',
+  O8: '微信号/备注，方便联系（选填）', O9: '立即下单', O10: '下单中…',
+  O11: '保存好订单号——它是查看卡密的唯一凭证；卖家确认收款后几分钟内发卡。',
+  O12: '卖家正在设置收款方式：可以先下单，订单页会引导你联系卖家付款。',
+  O13: '收款方式待卖家设置：下单后请按订单页提示联系卖家付款。',
+  CONTACT_LINK: '联系卖家',
+  V1: '🇨🇳 国内版', V2A: '上方国内平台全包含', V2B: '抖音 · 快手 · 微博 · 西瓜 · 知乎等',
+  V3: '🌍 海外版', V4A: '上方海外平台全包含', V4B: 'YouTube · TikTok · Instagram · X 等',
+  V5: '👑 通用版', V6A: '国内 + 海外全部平台', V6B: '一次到位，不用补差价', V7: '推荐',
+  L1: '🔍 查找我的订单', L2: '订单号，如 LU20261202-XXXXXX', L3: '下单时填的联系方式（微信号/备注）',
+  L4: '查询订单', L5: '订单号 + 下单联系方式，即可找回订单页和卡密。',
+  L6: '查询中…', L8: '✅ 找到订单 · 状态：{status}', L9: '打开我的订单页',
+  L10: '没找到这个订单，请检查订单号和联系方式，或联系卖家', L11: '网络异常，请重试',
+  STAT: { pending: '待付款', paid: '已付款待发卡', issued: '已发卡', cancelled: '已作废' },
+  F0: '📖 下单前必看 · 常见问题',
+  FAQ: [
+    ['📌 下单前必看', '选对版本：国内版只存国内平台、海外版只存海外平台、通用版全都可以。海外平台保存时手机需能直连海外网络。一卡一设备；卡密激活起 365 天，未激活不过期。'],
+    ['买完怎么激活？', '把订单页的卡密粘贴到快捷指令顶部输入框，运行一次即激活，之后不用再填。'],
+    ['国内网络能存 YouTube / Instagram 吗？', '解析在海外服务器完成，但保存时手机要直连海外平台，国内网络通常连不上或很慢，请在能正常访问这些平台的网络下使用；国内平台不受影响。'],
+    ['能存多长的视频？', '没有写死的时长上限。iOS 快捷指令对超大文件有限制，约 35MB 以上的视频可能保存失败（与时长无关，主要看文件大小）。'],
+    ['指令更新了要重新激活吗？', '不用。按提示换上新版即可，卡密和到期时间不受影响。'],
+    ['一张卡能几台设备用？到期怎么办？', '一卡一设备，换设备联系卖家解绑后重新激活。到期后回本页重新下单续费，或联系卖家。']
+  ],
+  C1: '💬 WhatsApp 联系卖家', C2: '💁 联系卖家', C3: '🏪 卖家店铺', C4: 'LU 保存助手 · 年卡版',
+  C5: '✅ 微信号已复制', C6: '打开微信 → 点右上角 <b>＋</b> → 添加朋友 → 粘贴搜索添加', C7: '关闭',
+  C8: '加不上？试试{contact}', C8LINK: '备用联系页',
+  VD1: '🎬 视频教程', VD2: '安装教程：添加快捷指令并激活卡密', VD3: '使用教程：保存图片、视频和文案',
+  VD4: '▶ 观看教程', VD5A: '安装', VD5B: '使用',
+  E1: '下单太频繁，请稍后再试', E2: '版本选择不正确，请重新选择', E3: '下单失败，请重试',
+  E4: '查询太频繁，请稍后再试', E6: '订单不存在',
+  D1: '📲 LU 保存助手 · 年卡版',
+  D2: '订单号：{orderNo} · 版本：{tierLabel}', D3: '应付：¥{amount}',
+  D4: '📋 复制订单号', D5: '请截图保存本页；凭订单号 + 联系方式可在购买页找回卡密。',
+  D6: ['下单', '付款', '本页出卡'],
+  D7A: '订单号已复制', D7B: '复制失败，请长按订单号手动复制',
+  D8: '待付款 · 先选付款方式',
+  PM: { wechat: '微信支付', alipay: '支付宝', paypal: 'PayPal' },
+  PMS: { wechat: '微信', alipay: '支付宝', paypal: 'PayPal' },
+  D10: '请用微信扫码支付 ¥{amount}，付完点下方按钮',
+  D11: '🌍 海外银行卡绑定的微信付不了个人收款码？可切换到 PayPal，或{contact}',
+  D12: '微信收款码待卖家设置，请先 {contact} 付款，或换一种付款方式。',
+  D13: '请用支付宝扫码支付 ¥{amount}，付完点下方按钮',
+  D14: '支付宝收款码待卖家设置，请 {contact} 付款，或换一种付款方式。',
+  D15BTN: '打开 PayPal 付款',
+  D15: '付款金额 ¥{amount}（PayPal 里按等值外币支付即可），付完回到本页点下方按钮',
+  D16: 'PayPal 付款待卖家设置，请 {contact} 付款，或换一种付款方式。',
+  D17: '我已付款',
+  D18: '💡 付完款回到本页等卡密：卖家发卡后自动显示，不要关闭本页，不用刷新。',
+  D19: '⏳ 已确认付款，等待卖家发卡',
+  D20: '付款方式：{method}，卖家会到对应渠道核对到账。',
+  D21: '💡 本页每 5 秒自动刷新，不要关闭；卡密出现后粘贴到快捷指令即可激活，订单号请保存好。',
+  D22: '✅ 你的年卡卡密', D23: '点此复制卡密',
+  D24A: '卡密已复制', D24B: '复制失败，请长按卡密手动复制',
+  D25: '📥 下一步：添加快捷指令', D26: '📥 点此添加快捷指令',
+  D27: '点上方按钮，把指令添加到「快捷指令」App。',
+  D28: '回到本页，复制上面的卡密。',
+  D29: '打开指令，把卡密粘贴到顶部输入框，运行一次即可激活（激活起 365 天，未激活不过期）。',
+  D30: '指令下载链接请点下方「联系卖家」向卖家索取。',
+  D31: '使用方法：打开快捷指令，把卡密粘贴到顶部输入框，运行一次即可激活（激活起 365 天，未激活不过期）。',
+  D32: '订单已作废', D33: '如需购买请回购买页重新下单，或联系卖家。',
+  D34A: '有问题？',
+  N1: '找不到这个订单',
+  N2: '请核对订单号是否完整（下单后订单页地址里的那串编号），或回 {buypage} 重新下单。',
+  BUY_PAGE_LINK: '购买页'
+},
+en: {
+  T1: 'Buy · LU Saver Annual Card', T2: 'My Order · LU Saver Annual Card', T3: 'Order Not Found',
+  H1: 'iOS only · Save straight to Photos', H2: 'Save Media from Every Platform', H3: 'LU Saver · Annual Card',
+  H4: 'Copy a link', H5: 'Run the Shortcut', H6: 'Saved to your Photos',
+  H7: 'See a post you like? Copy its link, run the Shortcut, and its photos, videos and text are saved for you. Please only save content you own or have permission to use.',
+  H8: '📅 365 days from activation', H9: '💤 Never expires before activation', H10: '📱 One card, one device', H11: '🔄 Updates need no re-activation',
+  P1: 'Supported Platforms · What You Can Save from Each', P4: 'If a platform isn\'t listed, it isn\'t supported yet — please check before you buy.',
+  WHY: 'Why Choose LU Saver',
+  ADV: [
+    ['Top Quality, Saved As-Is', 'No re-encoding or second compression on our server — you get the highest quality each platform publishes. X and Douyin measured up to 4K, and Douyin offers multiple quality levels to pick from.'],
+    ['Seven Save Modes', 'Photos, videos, covers, audio, text, Notes backups and Live Photos — pick what you want from one link in the Shortcut\'s menu.'],
+    ['One-Tap Notes Backup', 'Back up a whole post — text, photos and video — into Apple Notes, with the title, author and original link attached, so your collection survives even if the post is deleted.'],
+    ['Free Updates All Year', 'When a platform changes its rules, we fix it. New versions pop up inside the Shortcut and are free throughout your card year.'],
+    ['Your Own Licence, a Full Year', 'One card is licensed to one device for 365 days from activation. Unactivated cards never expire — start whenever you\'re ready.']
+  ],
+  S1: 'Supported', S2: 'Photos, images and videos from all platforms above can be saved, and more platforms are being added.',
+  S3: 'Please note', S4: 'Zhihu images carry the platform\'s own author credit (that\'s how the originals are); Threads video can be occasionally unstable; Kuaishou Live Photo posts save as still images; very large videos (over ~35 MB) may fail because of a limit in iOS Shortcuts itself.',
+  S5: 'Not supported', S6: 'Xiaohongshu · WeChat Channels · Toutiao · Vimeo · Twitch — not supported yet. Please make sure the platforms you use are in the list above before buying.',
+  WMG: 'Files are saved exactly as the platform serves them — LU never adds any watermark.',
+  WMA: 'Zhihu images carry the platform\'s author credit; logos baked in by creators are part of the original file.',
+  O1: '🛒 Place an Order', O2: 'Choose a plan', O3: 'Enter contact & order', O4: 'Pay, then tap "I\'ve Paid"', O5: 'Get your card on the order page',
+  O6: '🌍 International buyers: personal QR codes may not accept non-Chinese bank cards — please choose PayPal on the order page. If that doesn\'t work, {contact}.',
+  O7: '🌐 Saving from international platforms needs a direct overseas network connection — a mainland-China connection is usually blocked or very slow. Chinese platforms are unaffected.',
+  O8: 'WeChat ID or a note so we can reach you (optional)', O9: 'Place Order', O10: 'Placing order…',
+  O11: 'Keep your order number safe — it\'s the only key to viewing your card. The seller issues your card within minutes of confirming payment.',
+  O12: 'The seller is still setting up payments: you can place an order now, and the order page will guide you to pay the seller directly.',
+  O13: 'Payment methods are being set up: after ordering, please follow the order page to pay the seller directly.',
+  CONTACT_LINK: 'contact the seller',
+  V1: '🇨🇳 Domestic', V2A: 'All Chinese platforms above included', V2B: 'Douyin · Kuaishou · Weibo · Xigua · Zhihu & more',
+  V3: '🌍 Overseas', V4A: 'All international platforms above included', V4B: 'YouTube · TikTok · Instagram · X & more',
+  V5: '👑 Universal', V6A: 'Every platform, Chinese + international', V6B: 'Everything in one — no upgrade difference to pay later', V7: 'Best value',
+  L1: '🔍 Find My Order', L2: 'Order number, e.g. LU20261202-XXXXXX', L3: 'The contact you entered when ordering (WeChat ID / note)',
+  L4: 'Look Up Order', L5: 'Your order number + the contact from your order is all it takes to recover your order page and card.',
+  L6: 'Searching…', L8: '✅ Order found · Status: {status}', L9: 'Open My Order Page',
+  L10: 'We couldn\'t find that order. Please check the order number and contact, or contact the seller.', L11: 'Network error — please try again.',
+  STAT: { pending: 'Awaiting payment', paid: 'Paid — awaiting card', issued: 'Card issued', cancelled: 'Cancelled' },
+  F0: '📖 Please Read · FAQ',
+  FAQ: [
+    ['📌 Read this first', 'Pick the right plan: Domestic covers Chinese platforms only, Overseas covers international platforms only, Universal covers everything. Saving from international platforms needs a direct overseas connection. One card works on one device; a card runs 365 days from activation and never expires before it.'],
+    ['How do I activate after buying?', 'Paste the card code from your order page into the box at the top of the Shortcut and run it once — that\'s the activation. You won\'t need to enter it again.'],
+    ['Can I save from YouTube / Instagram on a mainland-China network?', 'Parsing happens on our overseas server, but your phone downloads directly from the platform — mainland networks are usually blocked or very slow. Please use it on a network that can reach those platforms normally. Chinese platforms are unaffected.'],
+    ['How long a video can I save?', 'There\'s no fixed time limit. iOS Shortcuts struggles with very large files, though — videos over about 35 MB may fail. It\'s about file size, not duration.'],
+    ['Do I need to re-activate when the Shortcut updates?', 'No. Just install the new version when prompted — your card and its expiry date carry over.'],
+    ['How many devices can one card cover? What happens at expiry?', 'One card, one device. To switch devices, contact the seller to unbind it, then activate on the new one. When it expires, order again on this page to renew, or contact the seller.']
+  ],
+  C1: '💬 Contact the seller on WhatsApp', C2: '💁 Contact the Seller', C3: '🏪 Seller\'s Shop', C4: 'LU Saver · Annual Card',
+  C5: '✅ WeChat ID copied', C6: 'Open WeChat → tap ＋ (top right) → Add Contacts → paste and search', C7: 'Close',
+  C8: 'Can\'t add it? Try the {contact}', C8LINK: 'backup contact page',
+  VD1: '🎬 Video Tutorials', VD2: 'Installation: Add the Shortcut & Activate Your Card', VD3: 'How to Use: Save Photos, Videos & Text',
+  VD4: '▶ Watch the Tutorial', VD5A: 'Install', VD5B: 'Use',
+  E1: 'Too many orders in a short time — please try again shortly.', E2: 'Invalid plan selected — please choose again.', E3: 'Couldn\'t place the order — please try again.',
+  E4: 'Too many lookups in a short time — please try again shortly.', E6: 'Order not found.',
+  D1: '📲 LU Saver · Annual Card',
+  D2: 'Order: {orderNo} · Plan: {tierLabel}', D3: 'Total: ¥{amount}',
+  D4: '📋 Copy Order Number', D5: 'Please screenshot this page. With your order number + contact, you can recover your card anytime on the buy page.',
+  D6: ['Ordered', 'Paid', 'Card appears here'],
+  D7A: 'Order number copied', D7B: 'Copy failed — please long-press the order number to copy it manually',
+  D8: 'Awaiting payment · Choose how to pay',
+  PM: { wechat: 'WeChat Pay', alipay: 'Alipay', paypal: 'PayPal' },
+  PMS: { wechat: 'WeChat Pay', alipay: 'Alipay', paypal: 'PayPal' },
+  D10: 'Scan with WeChat to pay ¥{amount}, then tap the button below',
+  D11: '🌍 WeChat linked to a non-Chinese bank card can\'t pay personal QR codes — switch to PayPal, or {contact}',
+  D12: 'The seller hasn\'t set up the WeChat QR code yet — please {contact} to pay, or choose another method.',
+  D13: 'Scan with Alipay to pay ¥{amount}, then tap the button below',
+  D14: 'The seller hasn\'t set up the Alipay QR code yet — please {contact} to pay, or choose another method.',
+  D15BTN: 'Pay with PayPal',
+  D15: 'Amount due ¥{amount} (just pay the equivalent in your currency in PayPal), then come back to this page and tap the button below',
+  D16: 'PayPal isn\'t set up yet — please {contact} to pay, or choose another method.',
+  D17: 'I\'ve Paid',
+  D18: '💡 After paying, stay on this page — your card appears automatically once the seller issues it. Don\'t close this page; no need to refresh.',
+  D19: '⏳ Payment noted — waiting for the seller to issue your card',
+  D20: 'Paid via: {method}. The seller will verify the payment in that channel.',
+  D21: '💡 This page refreshes itself every 5 seconds — please don\'t close it. When your card appears, paste it into the Shortcut to activate, and keep your order number safe.',
+  D22: '✅ Your Annual Card Code', D23: 'Tap to Copy the Card Code',
+  D24A: 'Card code copied', D24B: 'Copy failed — please long-press the card code to copy it manually',
+  D25: '📥 Next: Add the Shortcut', D26: '📥 Tap to Add the Shortcut',
+  D27: 'Tap the button above to add the Shortcut to the Shortcuts app.',
+  D28: 'Come back to this page and copy your card code above.',
+  D29: 'Open the Shortcut, paste the card code into the box at the top, and run it once to activate (365 days from activation; never expires before it).',
+  D30: 'For the Shortcut download link, tap "Contact the Seller" below and ask the seller.',
+  D31: 'How to use: open the Shortcut, paste the card code into the box at the top, and run it once to activate (365 days from activation; never expires before it).',
+  D32: 'This order has been cancelled', D33: 'To buy, please place a new order on the buy page, or contact the seller.',
+  D34A: 'Questions?',
+  N1: 'We can\'t find this order',
+  N2: 'Please check the order number is complete (it\'s the code in your order page\'s address), or go back to the {buypage} and order again.',
+  BUY_PAGE_LINK: 'buy page'
+}
+};
+// 语言切换控件（中 | EN）：点击写 lu_lang cookie（1 年）并整页刷新，服务端按新语言重渲染
+function langToggleHtml(lang) {
+  return '<div class="langrow"><span class="langsw"><button data-l="zh"' + (lang === 'zh' ? ' class="on"' : '') + ' onclick="setLang(\'zh\')">中</button><button data-l="en"' + (lang === 'en' ? ' class="on"' : '') + ' onclick="setLang(\'en\')">EN</button></span></div>';
+}
+const LANG_JS = 'function setLang(l){try{document.cookie="lu_lang="+l+"; Path=/; Max-Age=31536000; SameSite=Lax"}catch(e){}location.reload()}';
+// WhatsApp 可见性与语言共用一个判定：显式选了英文 ⇒ 按海外处理（显示）；否则回到环境猜测（中国时区+中文系统 ⇒ 国内 ⇒ 隐藏）
+function waGateJs(lang) {
+  return 'var LU_LANG="' + lang + '";function waGate(){try{var overseas=(LU_LANG==="en");if(!overseas){var tz=Intl.DateTimeFormat().resolvedOptions().timeZone||"";var lg=(navigator.language||"").toLowerCase();var dom=(tz==="Asia/Shanghai"||tz==="Asia/Chongqing")&&lg.indexOf("zh")===0;overseas=!dom}var els=document.querySelectorAll(".waGate");for(var i=0;i<els.length;i++)els[i].style.display=overseas?"":"none"}catch(e){}}';
+}
+function wxModalHtml(lang) {
+  const S = BUY_STR[lang];
+  return '<div class="wxmask" id="wxMask" onclick="if(event.target===this)wxClose()"><div class="wxbox"><div class="wxtitle">' + S.C5 + '</div><div class="wxid" onclick="wxSel(this)">Yelan516_</div><div class="wxsteps">' + S.C6 + '</div><button class="btn" style="margin:16px 0 6px" onclick="wxClose()">' + S.C7 + '</button><div class="tip">' + S.C8.replace('{contact}', '<a href="https://vlink.cc/yelan" target="_blank" rel="noopener">' + S.C8LINK + '</a>') + '</div></div></div>';
+}
+const WX_JS = 'function wxCopy(){var t="Yelan516_";function open(){document.getElementById("wxMask").classList.add("open")}function fb(){var ta=document.createElement("textarea");ta.value=t;ta.style.position="fixed";ta.style.opacity="0";document.body.appendChild(ta);ta.select();try{document.execCommand("copy")}catch(e){}document.body.removeChild(ta);open()}if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t).then(open).catch(fb)}else fb()}'
+  + 'function wxClose(){document.getElementById("wxMask").classList.remove("open")}'
+  + 'function wxSel(el){try{var r=document.createRange();r.selectNodeContents(el);var s=window.getSelection();s.removeAllRanges();s.addRange(r)}catch(e){}}';
+// ===== 购买页平台能力网格（只列已实测通过的平台与能力，2026-12-06/07 验收；口径以 buypage-i18n-spec.md §2 为准）；能力条以 * 开头 = 金色 4K 条，! 开头 = 灰色「暂不支持」条 =====
 const PLAT_CAPS = [
-  { g: '国内平台', items: [
-    ['douyin', '抖音', ['*4K', '视频', '图文', '实况', '封面', '文案', '音频']],
-    ['kuaishou', '快手', ['图文（整集）', '视频', '文案']],
-    ['sinaweibo', '微博', ['视频', '图文', '封面', '文案']],
-    ['xigua', '西瓜视频', ['视频', '封面', '文案']],
-    ['zhihu', '知乎', ['图文', '文案']],
-    ['wechat', '微信公众号', ['图文', '视频 720p', '音频', '封面', '文案']],
-    ['pipixia', '皮皮虾', ['视频 720p', '封面']],
-    ['bilibili', 'B站', ['图文', '视频 1080p', '封面', '文案']]
+  { g: { zh: '国内平台', en: 'Chinese Platforms' }, items: [
+    { k: 'douyin', name: { zh: '抖音', en: 'Douyin' }, caps: { zh: ['*4K', '视频', '图文', '实况', '封面', '文案', '音频'], en: ['*4K', 'Video', 'Photos & Posts', 'Live Photo', 'Cover', 'Text', 'Audio'] }, hint: { zh: '画质随源帖：源帖有 4K 才有 4K', en: 'Quality follows the source post — 4K only when the original is 4K' } },
+    { k: 'kuaishou', name: { zh: '快手', en: 'Kuaishou' }, caps: { zh: ['图文（整集）', '视频 720p', '文案'], en: ['Photo Posts (full set)', 'Video 720p', 'Text'] }, hint: { zh: '实况帖只能存静态图', en: 'Live Photo posts save as still images only' } },
+    { k: 'sinaweibo', name: { zh: '微博', en: 'Weibo' }, caps: { zh: ['视频 720p', '图文', '封面', '文案'], en: ['Video 720p', 'Photos & Posts', 'Cover', 'Text'] } },
+    { k: 'xigua', name: { zh: '西瓜视频', en: 'Xigua Video' }, caps: { zh: ['*4K', '视频', '封面', '文案'], en: ['*4K', 'Video', 'Cover', 'Text'] }, hint: { zh: '4K 走西瓜 App 分享（抖音通道），画质随源帖；西瓜自有网页通道分辨率未实测', en: '4K comes via sharing from the Xigua app (Douyin pipeline) and follows the source; the native Xigua web channel\'s resolution is unmeasured' } },
+    { k: 'zhihu', name: { zh: '知乎', en: 'Zhihu' }, caps: { zh: ['图文', '文案'], en: ['Photos & Posts', 'Text'] }, hint: { zh: '图片带知乎平台的作者署名（原图如此）；知乎视频（zvideo）不支持', en: 'Images carry Zhihu\'s own author credit (as in the originals); Zhihu videos (zvideo) aren\'t supported' } },
+    { k: 'wechat', name: { zh: '微信公众号', en: 'WeChat Official Accounts' }, caps: { zh: ['图文', '视频 720p', '音频', '封面', '文案'], en: ['Articles & Images', 'Video 720p', 'Audio', 'Cover', 'Text'] } },
+    { k: 'pipixia', name: { zh: '皮皮虾', en: 'Pipixia' }, caps: { zh: ['视频 720p', '封面'], en: ['Video 720p', 'Cover'] }, hint: { zh: '文案偶尔取不到', en: 'Captions occasionally come back empty' } },
+    { k: 'bilibili', name: { zh: 'B站', en: 'Bilibili' }, caps: { zh: ['图文', '视频 1080p', '封面', '文案'], en: ['Photos & Posts', 'Video 1080p', 'Cover', 'Text'] }, hint: { zh: '4K 与大会员专享画质需 B 站大会员账号', en: '4K and Premium-only quality tiers need a Bilibili Premium account' } }
   ] },
-  { g: '海外平台', items: [
-    ['youtube', 'YouTube', ['视频 1080p', 'MP3 音频', '封面', '文案']],
-    ['instagram', 'Instagram', ['视频', '图片', 'Stories', '文案']],
-    ['tiktok', 'TikTok', ['视频', '图文', '文案']],
-    ['facebook', 'Facebook', ['视频 720p']],
-    ['x', 'X', ['*4K', '视频', '文案']],
-    ['threads', 'Threads', ['视频', '图文']],
-    ['pinterest', 'Pinterest', ['视频 720p', '图片']],
-    ['snapchat', 'Snapchat', ['视频', '文案']],
-    ['likee', 'Likee', ['视频']],
-    ['reddit', 'Reddit', ['视频 1080p', '图文', '封面', '文案']],
-    ['lemon8', 'Lemon8', ['图片', '文案']],
-    ['telegram', 'Telegram', ['图片', '文案']]
+  { g: { zh: '海外平台', en: 'International Platforms' }, items: [
+    { k: 'youtube', name: { zh: 'YouTube', en: 'YouTube' }, caps: { zh: ['视频 1080p', 'MP3 音频', '封面', '文案'], en: ['Video 1080p', 'MP3 Audio', 'Cover', 'Text'] } },
+    { k: 'instagram', name: { zh: 'Instagram', en: 'Instagram' }, caps: { zh: ['视频', '图片', 'Stories', '文案'], en: ['Video', 'Photos', 'Stories', 'Text'] }, hint: { zh: '视频最高 720p（通道上限）', en: 'Video tops out at 720p (channel limit)' } },
+    { k: 'tiktok', name: { zh: 'TikTok', en: 'TikTok' }, caps: { zh: ['视频 720p', '图文', '文案'], en: ['Video 720p', 'Photo Posts', 'Text'] } },
+    { k: 'facebook', name: { zh: 'Facebook', en: 'Facebook' }, caps: { zh: ['视频 720p'], en: ['Video 720p'] }, hint: { zh: '帖子文案取不到（只有视频）', en: 'Post text isn\'t available — video only' } },
+    { k: 'x', name: { zh: 'X', en: 'X' }, caps: { zh: ['*4K', '视频', '文案'], en: ['*4K', 'Video', 'Text'] }, hint: { zh: '画质随源帖：源帖有 4K 才有 4K', en: 'Quality follows the source post — 4K only when the original is 4K' } },
+    { k: 'threads', name: { zh: 'Threads', en: 'Threads' }, caps: { zh: ['视频', '图文'], en: ['Video', 'Photos & Posts'] }, hint: { zh: '视频通道偶尔不稳定，可能重试才成功', en: 'Video can be occasionally unstable — a retry may be needed' } },
+    { k: 'pinterest', name: { zh: 'Pinterest', en: 'Pinterest' }, caps: { zh: ['视频 720p', '图片'], en: ['Video 720p', 'Photos'] }, hint: { zh: '帖子文案取不到', en: 'Post text isn\'t available' } },
+    { k: 'snapchat', name: { zh: 'Snapchat', en: 'Snapchat' }, caps: { zh: ['视频', '文案'], en: ['Video', 'Text'] }, hint: { zh: '视频实测 540×960（源规格）', en: 'Video measured at 540×960 (source spec)' } },
+    { k: 'likee', name: { zh: 'Likee', en: 'Likee' }, caps: { zh: ['视频'], en: ['Video'] } },
+    { k: 'reddit', name: { zh: 'Reddit', en: 'Reddit' }, caps: { zh: ['视频 1080p', '图文', '封面', '文案'], en: ['Video 1080p', 'Photo Posts', 'Cover', 'Text'] } },
+    { k: 'lemon8', name: { zh: 'Lemon8', en: 'Lemon8' }, caps: { zh: ['图片', '文案'], en: ['Photos', 'Text'] }, hint: { zh: '多图帖可能只返回第一张（未确认）', en: 'Multi-photo posts may return only the first photo (unconfirmed)' } },
+    { k: 'telegram', name: { zh: 'Telegram', en: 'Telegram' }, caps: { zh: ['图片', '文案'], en: ['Photos', 'Text'] }, hint: { zh: '视频帖暂不支持（服务器网络限制）', en: 'Video posts aren\'t supported yet (server network limit)' } }
   ] }
 ];
 function platIconHtml(key) {
@@ -3552,146 +3821,177 @@ function platIconHtml(key) {
   var t = PLAT_TILES[key];
   return '<span class="ptile" style="background:' + t.c + '">' + t.t + '</span>';
 }
-function platGridHtml() {
+function platGridHtml(lang) {
   return PLAT_CAPS.map(function (grp) {
     var cells = grp.items.map(function (it) {
-      var caps = it[2].map(function (c) {
+      var caps = it.caps[lang].map(function (c) {
         if (c.charAt(0) === '!') return '<span class="cap no">' + c.slice(1) + '</span>';
         if (c.charAt(0) === '*') return '<span class="cap cap4k">' + c.slice(1) + '</span>';
         return '<span class="cap">' + c + '</span>';
       }).join('');
-      return '<div class="pcell"><div class="phead">' + platIconHtml(it[0]) + '<span class="pname">' + it[1] + '</span></div><div class="caps">' + caps + '</div></div>';
+      var hint = it.hint ? '<div class="phint">' + it.hint[lang] + '</div>' : '';
+      return '<div class="pcell"><div class="phead">' + platIconHtml(it.k) + '<span class="pname">' + it.name[lang] + '</span></div><div class="caps">' + caps + '</div>' + hint + '</div>';
     }).join('');
-    return '<div class="grouplab">' + grp.g + '</div><div class="pgrid">' + cells + '</div>';
+    return '<div class="grouplab">' + grp.g[lang] + '</div><div class="pgrid">' + cells + '</div>';
   }).join('');
 }
 // ===== 购买页「为什么选 LU」优势卡（只写已验证的卖点；不承诺原画质/无水印，不宣传实况伴侣 App）=====
-const ADV_CARDS = [
-  ['平台最高清直存', '服务器零转码、不二次压缩，存下来的就是平台公开的最高清版本：X 与抖音实测可达 4K，抖音多档画质任选。'],
-  ['七种保存模式', '图片、视频、封面、音频、文案、备忘录、实况 —— 一条链接想存什么就存什么，运行指令时在菜单里选。'],
-  ['备忘录一键备份', '整帖图文、视频打包存进备忘录，自动带上标题、作者和原链接，收藏整理不怕原帖消失。'],
-  ['持续免费更新', '平台规则一变就跟进修复；新版本会在指令里弹窗提醒，免费更换，年卡期内不另收费。'],
-  ['专属授权 · 安心一年', '一卡一设备专属授权，激活起 365 天有效；卡未激活不过期，什么时候开始用都行。']
-];
-function advHtml() {
-  return '<div class="adv">' + ADV_CARDS.map(function (a) { return '<div class="advcard"><div class="at">' + a[0] + '</div><div class="ad">' + a[1] + '</div></div>'; }).join('') + '</div>';
+function advHtml(lang) {
+  return '<div class="adv">' + BUY_STR[lang].ADV.map(function (a) { return '<div class="advcard"><div class="at">' + a[0] + '</div><div class="ad">' + a[1] + '</div></div>'; }).join('') + '</div>';
 }
-const WX_MODAL = '<div class="wxmask" id="wxMask" onclick="if(event.target===this)wxClose()"><div class="wxbox"><div class="wxtitle">✅ 微信号已复制</div><div class="wxid" onclick="wxSel(this)">Yelan516_</div><div class="wxsteps">打开微信 → 点右上角 <b>＋</b> → 添加朋友 → 粘贴搜索添加</div><button class="btn" style="margin:16px 0 6px" onclick="wxClose()">关闭</button><div class="tip">加不上？试试<a href="https://vlink.cc/yelan" target="_blank" rel="noopener">备用联系页</a></div></div></div>';
-const WX_JS = 'function wxCopy(){var t="Yelan516_";function open(){document.getElementById("wxMask").classList.add("open")}function fb(){var ta=document.createElement("textarea");ta.value=t;ta.style.position="fixed";ta.style.opacity="0";document.body.appendChild(ta);ta.select();try{document.execCommand("copy")}catch(e){}document.body.removeChild(ta);open()}if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t).then(open).catch(fb)}else fb()}'
-  + 'function wxClose(){document.getElementById("wxMask").classList.remove("open")}'
-  + 'function wxSel(el){try{var r=document.createRange();r.selectNodeContents(el);var s=window.getSelection();s.removeAllRanges();s.addRange(r)}catch(e){}}';
-function buyPageHtml() {
+// ===== 视频教程区（规格 §4）：按当前语言选源（中文→B站、英文→YouTube），不跨语言兜底；
+// 对应 URL 为空 ⇒ 该条不渲染；两条都空 ⇒ 整区不渲染。URL 解析不出视频 ID ⇒ 降级为链接按钮 =====
+function ytEmbedUrl(u) {
+  const s = String(u || '');
+  if (/youtube-nocookie\.com\/embed\//.test(s)) return s;
+  const m = s.match(/(?:youtube\.com\/(?:watch\?v=|shorts\/|embed\/|live\/)|youtu\.be\/)([\w-]{6,})/);
+  return m ? 'https://www.youtube-nocookie.com/embed/' + m[1] : '';
+}
+function biliEmbedUrl(u) {
+  const s = String(u || '');
+  if (/player\.bilibili\.com\//.test(s)) return s;
+  const m = s.match(/BV[0-9A-Za-z]{8,}/);
+  return m ? 'https://player.bilibili.com/player.html?bvid=' + m[0] + '&page=1&autoplay=0&danmaku=0' : '';
+}
+function videoSectionHtml(lang) {
+  const S = BUY_STR[lang];
+  const lc = data.linkCfg || {};
+  const defs = lang === 'en'
+    ? [{ u: lc.videoInstallYt, t: S.VD2, tag: S.VD5A, emb: ytEmbedUrl }, { u: lc.videoUsageYt, t: S.VD3, tag: S.VD5B, emb: ytEmbedUrl }]
+    : [{ u: lc.videoInstallBili, t: S.VD2, tag: S.VD5A, emb: biliEmbedUrl }, { u: lc.videoUsageBili, t: S.VD3, tag: S.VD5B, emb: biliEmbedUrl }];
+  const items = [];
+  for (const d of defs) {
+    const u = String(d.u || '').trim();
+    if (!u) continue;
+    const e = d.emb(u);
+    const body = e
+      ? '<div class="vwrap"><iframe src="' + e + '" allowfullscreen="allowfullscreen" scrolling="no" frameborder="0"></iframe></div>'
+      : '<a class="btn" href="' + u + '" target="_blank" rel="noopener">' + S.VD4 + '</a>';
+    items.push('<div class="vtitle"><span class="vtag">' + d.tag + '</span>' + d.t + '</div>' + body);
+  }
+  if (!items.length) return '';
+  return '<div class="card"><div class="sect">' + S.VD1 + '</div>' + items.join('') + '</div>';
+}
+function buyPageHtml(lang) {
   normalizeData();
+  const S = BUY_STR[lang];
   const cfg = data.buyConfig;
-  const tierCard = (t, name, desc, price) => '<div class="tier' + (t === 'all' ? ' on' : '') + '" data-t="' + t + '" onclick="selTier(this)"><div><div class="tn">' + name + (t === 'all' ? ' <span class="rec">推荐</span>' : '') + '</div><div class="td">' + desc + '</div></div><div class="tp">¥' + price + '</div></div>';
-  const tiersHtml = '<div class="tiers">' + tierCard('cn', '🇨🇳 国内版', '上方国内平台全包含<br>抖音 · 快手 · 微博 · 西瓜 · 知乎等', cfg.priceCn) + tierCard('global', '🌍 海外版', '上方海外平台全包含<br>YouTube · TikTok · Instagram · X 等', cfg.priceGlobal) + tierCard('all', '👑 通用版', '国内 + 海外全部平台<br>一次到位，不用补差价', cfg.priceAll) + '</div>';
+  const wxLink = '<a href="javascript:void(0)" onclick="wxCopy()">' + S.CONTACT_LINK + '</a>';
+  const tierCard = (t, name, desc, price) => '<div class="tier' + (t === 'all' ? ' on' : '') + '" data-t="' + t + '" onclick="selTier(this)"><div><div class="tn">' + name + (t === 'all' ? ' <span class="rec">' + S.V7 + '</span>' : '') + '</div><div class="td">' + desc + '</div></div><div class="tp">¥' + price + '</div></div>';
+  const tiersHtml = '<div class="tiers">' + tierCard('cn', S.V1, S.V2A + '<br>' + S.V2B, cfg.priceCn) + tierCard('global', S.V3, S.V4A + '<br>' + S.V4B, cfg.priceGlobal) + tierCard('all', S.V5, S.V6A + '<br>' + S.V6B, cfg.priceAll) + '</div>';
   const offNote = !cfg.enabled
-    ? '<div class="tip" style="color:#c60">卖家正在设置收款方式：可以先下单，订单页会引导你联系卖家付款。</div>'
-    : (!cfg.qrImg && !cfg.aliQrImg && !cfg.paypal ? '<div class="tip" style="color:#c60">收款方式待卖家设置：下单后请按订单页提示联系卖家付款。</div>' : '');
+    ? '<div class="tip" style="color:#c60">' + S.O12 + '</div>'
+    : (!cfg.qrImg && !cfg.aliQrImg && !cfg.paypal ? '<div class="tip" style="color:#c60">' + S.O13 + '</div>' : '');
+  const faqHtml = S.FAQ.map(function (f) { return '<details class="faq"><summary>' + f[0] + '</summary><div class="fa">' + f[1] + '</div></details>'; }).join('');
   const blobs = '<div class="blob b1"></div><div class="blob b2"></div><div class="blob b3"></div><div class="blob b4"></div>';
-  return '<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>购买 · LU 保存助手年卡</title>' + THEME_JS + '<style>' + BUY_STYLE + '</style></head><body>' + blobs + '<div class="wrap">'
+  return '<!doctype html><html lang="' + lang + '"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>' + S.T1 + '</title>' + THEME_JS + '<style>' + BUY_STYLE + '</style></head><body>' + blobs + '<div class="wrap">'
+    + langToggleHtml(lang)
     + '<div class="card">'
     + '<img class="mascot" src="/assets/lu-sleep.jpg" alt="" onerror="this.remove()">'
-    + '<div class="badge"><i></i>iOS 专用 · 一键存相册</div>'
-    + '<h1 class="heroT">全平台媒体保存</h1>'
-    + '<div class="brandsub">LU 保存助手 · 年卡版</div>'
-    + '<div class="flow"><span>复制链接</span><b>→</b><span>呼出快捷指令</span><b>→</b><span>自动存进相册</span></div>'
-    + '<div class="tagline">看到喜欢的帖子，复制链接运行指令，图片、视频、文案自动存好。仅保存自己或已获授权的内容。</div>'
-    + '<div class="chips"><span class="chip">📅 激活起 365 天</span><span class="chip">💤 未激活不过期</span><span class="chip">📱 一卡一设备</span><span class="chip">🔄 更新不用重新激活</span></div>'
+    + '<div class="badge"><i></i>' + S.H1 + '</div>'
+    + '<h1 class="heroT">' + S.H2 + '</h1>'
+    + '<div class="brandsub">' + S.H3 + '</div>'
+    + '<div class="flow"><span>' + S.H4 + '</span><b>→</b><span>' + S.H5 + '</span><b>→</b><span>' + S.H6 + '</span></div>'
+    + '<div class="tagline">' + S.H7 + '</div>'
+    + '<div class="chips"><span class="chip">' + S.H8 + '</span><span class="chip">' + S.H9 + '</span><span class="chip">' + S.H10 + '</span><span class="chip">' + S.H11 + '</span></div>'
     + '</div>'
-    + '<div class="card"><div class="sect">支持平台 · 每个平台能存什么</div>'
-    + platGridHtml()
-    + '<div class="tip" style="margin-top:10px">没列出的平台就是暂不支持，购买前先对照一下。</div></div>'
-    + '<div class="card"><div class="sect">为什么选 LU 保存助手</div>'
-    + advHtml()
+    + '<div class="card"><div class="sect">' + S.P1 + '</div>'
+    + platGridHtml(lang)
+    + '<div class="tip" style="margin-top:10px">' + S.P4 + '</div></div>'
+    + '<div class="card"><div class="sect">' + S.WHY + '</div>'
+    + advHtml(lang)
     + '</div>'
     + '<div class="card">'
-    + '<div class="strip st-ok"><span class="slab">支持</span>以上平台的图文与视频均可保存，支持平台持续增加中。</div>'
-    + '<div class="strip st-warn"><span class="slab">注意</span>知乎图片带平台的作者署名（原图如此）；Threads 视频通道偶尔不稳定；快手实况帖保存的是静态图；超大视频（约 35MB 以上）受 iOS 快捷指令本身的限制，可能保存失败。</div>'
-    + '<div class="strip st-no"><span class="slab">暂不支持</span>小红书 · 微信视频号 · 今日头条 · Vimeo · Twitch —— 暂不支持，购买前请确认你常用的平台在上方列表中。</div>'
+    + '<div class="strip st-ok"><span class="slab">' + S.S1 + '</span>' + S.S2 + '</div>'
+    + '<div class="strip st-warn"><span class="slab">' + S.S3 + '</span>' + S.S4 + '</div>'
+    + '<div class="strip st-no"><span class="slab">' + S.S5 + '</span>' + S.S6 + '</div>'
+    + '<div class="strip st-ok">' + S.WMG + '</div>'
+    + '<div class="strip st-warn">' + S.WMA + '</div>'
     + '</div>'
-    + '<div class="card"><div class="sect">🛒 下单</div>'
-    + '<div class="steps4"><span class="stp"><i>1</i>选版本</span><span class="sarr">›</span><span class="stp"><i>2</i>填联系方式下单</span><span class="sarr">›</span><span class="stp"><i>3</i>付款后点「我已付款」</span><span class="sarr">›</span><span class="stp"><i>4</i>本页拿卡</span></div>'
-    + ''
-    + ''
-    + '<div class="oversea">🌍 海外买家：个人收款码可能收不了境外银行卡，订单页建议选 <b>PayPal</b>；付不了再 <a href="javascript:void(0)" onclick="wxCopy()">联系卖家</a>。</div>'
+    + '<div class="card"><div class="sect">' + S.O1 + '</div>'
+    + '<div class="steps4"><span class="stp"><i>1</i>' + S.O2 + '</span><span class="sarr">›</span><span class="stp"><i>2</i>' + S.O3 + '</span><span class="sarr">›</span><span class="stp"><i>3</i>' + S.O4 + '</span><span class="sarr">›</span><span class="stp"><i>4</i>' + S.O5 + '</span></div>'
+    + '<div class="oversea">' + S.O6.replace('{contact}', wxLink) + '</div>'
     + offNote
     + tiersHtml
-    + '<div class="tip" style="margin:4px 0 12px">🌐 海外平台保存时手机需直连海外网络，国内网络通常连不上或很慢；国内平台不受影响。</div>'
-    + '<input id="contact" placeholder="微信号/备注，方便联系（选填）" maxlength="100">'
-    + '<button class="btn" id="go" onclick="createOrder()">立即下单</button>'
-    + '<div class="tip">保存好订单号——它是查看卡密的唯一凭证；卖家确认收款后几分钟内发卡。</div>'
+    + '<div class="tip" style="margin:4px 0 12px">' + S.O7 + '</div>'
+    + '<input id="contact" placeholder="' + S.O8 + '" maxlength="100">'
+    + '<button class="btn" id="go" onclick="createOrder()">' + S.O9 + '</button>'
+    + '<div class="tip">' + S.O11 + '</div>'
     + '</div>'
-    + '<div class="card"><div class="sect">🔍 查找我的订单</div>'
-    + '<input id="lkNo" placeholder="订单号，如 LU20261202-XXXXXX" maxlength="30" style="margin-bottom:10px">'
-    + '<input id="lkContact" placeholder="下单时填的联系方式（微信号/备注）" maxlength="100">'
-    + '<button class="btn" onclick="lookupOrder()">查询订单</button>'
+    + videoSectionHtml(lang)
+    + '<div class="card"><div class="sect">' + S.L1 + '</div>'
+    + '<input id="lkNo" placeholder="' + S.L2 + '" maxlength="30" style="margin-bottom:10px">'
+    + '<input id="lkContact" placeholder="' + S.L3 + '" maxlength="100">'
+    + '<button class="btn" onclick="lookupOrder()">' + S.L4 + '</button>'
     + '<div id="lkRes"></div>'
-    + '<div class="tip">订单号 + 下单联系方式，即可找回订单页和卡密。</div></div>'
-    + '<div class="card"><div class="sect">📖 下单前必看 · 常见问题</div>'
-    + '<details class="faq"><summary>📌 下单前必看</summary><div class="fa">选对版本：国内版只存国内平台、海外版只存海外平台、通用版全都可以。海外平台保存时手机需能直连海外网络。一卡一设备；卡密激活起 365 天，未激活不过期。</div></details>'
-    + '<details class="faq"><summary>买完怎么激活？</summary><div class="fa">把订单页的卡密粘贴到快捷指令顶部输入框，运行一次即激活，之后不用再填。</div></details>'
-    + '<details class="faq"><summary>国内网络能存 YouTube / Instagram 吗？</summary><div class="fa">解析在海外服务器完成，但保存时手机要直连海外平台，国内网络通常连不上或很慢，请在能正常访问这些平台的网络下使用；国内平台不受影响。</div></details>'
-    + '<details class="faq"><summary>能存多长的视频？</summary><div class="fa">没有写死的时长上限。iOS 快捷指令对超大文件有限制，约 35MB 以上的视频可能保存失败（与时长无关，主要看文件大小）。</div></details>'
-    + '<details class="faq"><summary>指令更新了要重新激活吗？</summary><div class="fa">不用。按提示换上新版即可，卡密和到期时间不受影响。</div></details>'
-    + '<details class="faq"><summary>一张卡能几台设备用？到期怎么办？</summary><div class="fa">一卡一设备，换设备联系卖家解绑后重新激活。到期后回本页重新下单续费，或联系卖家。</div></details>'
+    + '<div class="tip">' + S.L5 + '</div></div>'
+    + '<div class="card"><div class="sect">' + S.F0 + '</div>'
+    + faqHtml
     + '</div>'
-    + '<div class="foot"><a class="wa waGate" style="display:none" href="https://wa.me/qr/EFJ3YOGDCS3YI1" target="_blank" rel="noopener">💬 WhatsApp 联系卖家</a><br><a href="javascript:void(0)" onclick="wxCopy()">💁 联系卖家</a> · <a href="https://xhslink.com/m/4ZWouTOYhVU" target="_blank">🏪 卖家店铺</a><br>LU 保存助手 · 年卡版</div>'
-    + '</div>' + WX_MODAL + '<script>'
+    + '<div class="foot"><a class="wa waGate" style="display:none" href="https://wa.me/qr/EFJ3YOGDCS3YI1" target="_blank" rel="noopener">' + S.C1 + '</a><br><a href="javascript:void(0)" onclick="wxCopy()">' + S.C2 + '</a> · <a href="https://xhslink.com/m/4ZWouTOYhVU" target="_blank">' + S.C3 + '</a><br>' + S.C4 + '</div>'
+    + '</div>' + wxModalHtml(lang) + '<script>'
+    + 'var L=' + JSON.stringify(S).replace(/</g, '\\u003c') + ';'
+    + 'function F(t,m){return String(t).replace(/\\{(\\w+)\\}/g,function(_,k){return m&&m[k]!=null?m[k]:""})}'
     + 'var selT="all";function selTier(el){selT=el.getAttribute("data-t")||"all";var ts=document.querySelectorAll(".tier");for(var i=0;i<ts.length;i++)ts[i].classList.toggle("on",ts[i]===el)}'
-    + 'async function createOrder(){var btn=document.getElementById("go");btn.disabled=true;btn.textContent="下单中…";try{var r=await fetch("/api/buy/create",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({contact:document.getElementById("contact").value,tier:selT})});var d=await r.json();if(d.ok&&d.orderNo){location.href="/buy/"+d.orderNo}else{alert(d.error||"下单失败，请重试");btn.disabled=false;btn.textContent="立即下单"}}catch(e){alert("网络异常，请重试");btn.disabled=false;btn.textContent="立即下单"}}'
-    + 'async function lookupOrder(){var res=document.getElementById("lkRes");res.innerHTML="<div class=\\"tip\\">查询中…</div>";try{var r=await fetch("/api/buy/lookup",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({orderNo:document.getElementById("lkNo").value,contact:document.getElementById("lkContact").value})});var d=await r.json();if(d.ok){var st={pending:"待付款",paid:"已付款待发卡",issued:"已发卡",cancelled:"已作废"}[d.status]||d.status;var h="<div class=\\"tip\\" style=\\"color:#2c7a3f;font-weight:600\\">✅ 找到订单 · 状态："+st+"</div>";if(d.status!=="cancelled")h+="<a class=\\"btn\\" href=\\""+d.url+"\\">打开我的订单页</a>";res.innerHTML=h}else{res.innerHTML="<div class=\\"tip\\" style=\\"color:#c60\\">"+(d.error||"没找到这个订单，请检查订单号和联系方式，或联系卖家")+"</div>"}}catch(e){res.innerHTML="<div class=\\"tip\\" style=\\"color:#c60\\">网络异常，请重试</div>"}}'
-    + 'function waGate(){try{var tz=Intl.DateTimeFormat().resolvedOptions().timeZone||"";var lg=(navigator.language||"").toLowerCase();var dom=(tz==="Asia/Shanghai"||tz==="Asia/Chongqing")&&lg.indexOf("zh")===0;var els=document.querySelectorAll(".waGate");for(var i=0;i<els.length;i++)els[i].style.display=dom?"none":""}catch(e){}}waGate();' + WX_JS
+    + 'async function createOrder(){var btn=document.getElementById("go");btn.disabled=true;btn.textContent=L.O10;try{var r=await fetch("/api/buy/create",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({contact:document.getElementById("contact").value,tier:selT})});var d=await r.json();if(d.ok&&d.orderNo){location.href="/buy/"+d.orderNo}else{alert(d.error||L.E3);btn.disabled=false;btn.textContent=L.O9}}catch(e){alert(L.L11);btn.disabled=false;btn.textContent=L.O9}}'
+    + 'async function lookupOrder(){var res=document.getElementById("lkRes");res.innerHTML="<div class=\\"tip\\">"+L.L6+"</div>";try{var r=await fetch("/api/buy/lookup",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({orderNo:document.getElementById("lkNo").value,contact:document.getElementById("lkContact").value})});var d=await r.json();if(d.ok){var st=L.STAT[d.status]||d.status;var h="<div class=\\"tip\\" style=\\"color:#2c7a3f;font-weight:600\\">"+F(L.L8,{status:st})+"</div>";if(d.status!=="cancelled")h+="<a class=\\"btn\\" href=\\""+d.url+"\\">"+L.L9+"</a>";res.innerHTML=h}else{res.innerHTML="<div class=\\"tip\\" style=\\"color:#c60\\">"+(d.error||L.L10)+"</div>"}}catch(e){res.innerHTML="<div class=\\"tip\\" style=\\"color:#c60\\">"+L.L11+"</div>"}}'
+    + waGateJs(lang) + 'waGate();' + LANG_JS + WX_JS
     + '</' + 'script></body></html>';
 }
-function orderPageHtml(o) {
+function orderPageHtml(o, lang) {
   normalizeData();
+  const S = BUY_STR[lang];
   const cfg = data.buyConfig;
-  const state = { orderNo: o.orderNo, amount: o.amount, tier: normTier(o.tier), tierLabel: tierLabel(o.tier), status: o.status, card: o.status === 'issued' ? (o.card || '') : '', qrImg: cfg.qrImg || '', aliQrImg: cfg.aliQrImg || '', paypal: cfg.paypal || '', shortcutUrl: cfg.shortcutUrl || '', enabled: !!cfg.enabled, payMethod: o.payMethod || '', sel: o.payMethod || 'wechat' };
+  const state = { orderNo: o.orderNo, amount: o.amount, tier: normTier(o.tier), tierLabel: tierLabelL(o.tier, lang), status: o.status, card: o.status === 'issued' ? (o.card || '') : '', qrImg: cfg.qrImg || '', aliQrImg: cfg.aliQrImg || '', paypal: cfg.paypal || '', shortcutUrl: cfg.shortcutUrl || '', enabled: !!cfg.enabled, payMethod: o.payMethod || '', sel: o.payMethod || 'wechat' };
   const stateJson = JSON.stringify(state).replace(/</g, '\\u003c');
   const blobs = '<div class="blob b1"></div><div class="blob b2"></div><div class="blob b3"></div><div class="blob b4"></div>';
-  return '<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>我的订单 · LU 保存助手年卡</title>' + THEME_JS + '<style>' + BUY_STYLE + '</style></head><body>' + blobs + '<div class="wrap"><div class="card">'
-    + '<img class="mascot sm" src="/assets/lu-sleep.jpg" alt="" onerror="this.remove()"><h1 class="grad">📲 LU 保存助手 · 年卡版</h1><div id="box"></div>'
-    + '</div></div>' + WX_MODAL + '<script>'
+  return '<!doctype html><html lang="' + lang + '"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>' + S.T2 + '</title>' + THEME_JS + '<style>' + BUY_STYLE + '</style></head><body>' + blobs + '<div class="wrap">'
+    + langToggleHtml(lang)
+    + '<div class="card">'
+    + '<img class="mascot sm" src="/assets/lu-sleep.jpg" alt="" onerror="this.remove()"><h1 class="grad">' + S.D1 + '</h1><div id="box"></div>'
+    + '</div></div>' + wxModalHtml(lang) + '<script>'
     + 'var S=' + stateJson + ';'
+    + 'var L=' + JSON.stringify(S).replace(/</g, '\\u003c') + ';'
+    + 'function F(t,m){return String(t).replace(/\\{(\\w+)\\}/g,function(_,k){return m&&m[k]!=null?m[k]:""})}'
+    + 'var WXLINK=\'<a href="javascript:void(0)" onclick="wxCopy()">\'+L.CONTACT_LINK+\'</a>\';'
     + 'function esc(s){return String(s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;")}'
-    + 'function waGate(){try{var tz=Intl.DateTimeFormat().resolvedOptions().timeZone||"";var lg=(navigator.language||"").toLowerCase();var dom=(tz==="Asia/Shanghai"||tz==="Asia/Chongqing")&&lg.indexOf("zh")===0;var els=document.querySelectorAll(".waGate");for(var i=0;i<els.length;i++)els[i].style.display=dom?"none":""}catch(e){}}' + WX_JS
-    + 'function prog(){var s2="",s3="",l2="",c2="2",c3="3";if(S.status==="pending"){s2="now"}else if(S.status==="paid"){s2="done";l2="done";s3="now";c2="✓"}else if(S.status==="issued"){s2="done";l2="done";s3="done";c2="✓";c3="✓"}return \'<div class="prog"><div class="pdot done"><span class="c">✓</span><span class="t">下单</span></div><div class="pline done"></div><div class="pdot \'+s2+\'"><span class="c">\'+c2+\'</span><span class="t">付款</span></div><div class="pline \'+l2+\'"></div><div class="pdot \'+s3+\'"><span class="c">\'+c3+\'</span><span class="t">本页出卡</span></div></div>\'}'
+    + waGateJs(lang) + LANG_JS + WX_JS
+    + 'function prog(){var s2="",s3="",l2="",c2="2",c3="3";if(S.status==="pending"){s2="now"}else if(S.status==="paid"){s2="done";l2="done";s3="now";c2="✓"}else if(S.status==="issued"){s2="done";l2="done";s3="done";c2="✓";c3="✓"}return \'<div class="prog"><div class="pdot done"><span class="c">✓</span><span class="t">\'+L.D6[0]+\'</span></div><div class="pline done"></div><div class="pdot \'+s2+\'"><span class="c">\'+c2+\'</span><span class="t">\'+L.D6[1]+\'</span></div><div class="pline \'+l2+\'"></div><div class="pdot \'+s3+\'"><span class="c">\'+c3+\'</span><span class="t">\'+L.D6[2]+\'</span></div></div>\'}'
     + 'function render(){var el=document.getElementById("box");var h="";'
-    + 'h+=\'<div class="ono">订单号：\'+S.orderNo+\' · 版本：\'+S.tierLabel+\'</div><div class="amt">应付：¥\'+S.amount+\'</div>\';'
-    + 'if(S.status==="pending"||S.status==="paid"){h+=\'<div style="margin-top:10px"><button class="pm" style="padding:8px 18px" onclick="copyOno()">📋 复制订单号</button></div><div class="tip" style="margin-top:8px">请截图保存本页；凭订单号 + 联系方式可在购买页找回卡密。</div>\'}'
+    + 'h+=\'<div class="ono">\'+F(L.D2,{orderNo:S.orderNo,tierLabel:S.tierLabel})+\'</div><div class="amt">\'+F(L.D3,{amount:S.amount})+\'</div>\';'
+    + 'if(S.status==="pending"||S.status==="paid"){h+=\'<div style="margin-top:10px"><button class="pm" style="padding:8px 18px" onclick="copyOno()">\'+L.D4+\'</button></div><div class="tip" style="margin-top:8px">\'+L.D5+\'</div>\'}'
     + 'h+=prog();'
-    + 'if(S.status==="pending"){h+=\'<div class="st">待付款 · 先选付款方式</div>\';'
-    + 'h+=\'<div class="pmrow"><button class="pm\'+(S.sel==="wechat"?" on":"")+\'" data-m="wechat" onclick="setM(this)">微信支付</button><button class="pm\'+(S.sel==="alipay"?" on":"")+\'" data-m="alipay" onclick="setM(this)">支付宝</button><button class="pm\'+(S.sel==="paypal"?" on":"")+\'" data-m="paypal" onclick="setM(this)">PayPal</button></div>\';'
+    + 'if(S.status==="pending"){h+=\'<div class="st">\'+L.D8+\'</div>\';'
+    + 'h+=\'<div class="pmrow"><button class="pm\'+(S.sel==="wechat"?" on":"")+\'" data-m="wechat" onclick="setM(this)">\'+L.PM.wechat+\'</button><button class="pm\'+(S.sel==="alipay"?" on":"")+\'" data-m="alipay" onclick="setM(this)">\'+L.PM.alipay+\'</button><button class="pm\'+(S.sel==="paypal"?" on":"")+\'" data-m="paypal" onclick="setM(this)">\'+L.PM.paypal+\'</button></div>\';'
     + 'if(S.sel==="wechat"){'
-    + 'if(S.enabled&&S.qrImg){h+=\'<img class="qr" src="\'+S.qrImg+\'"><div class="tip" style="text-align:center">请用微信扫码支付 ¥\'+S.amount+\'，付完点下方按钮</div><div class="tip" style="text-align:center">🌍 海外银行卡绑定的微信付不了个人收款码？可切换到 PayPal，或<a href="javascript:void(0)" onclick="wxCopy()">联系卖家</a></div>\'}'
-    + 'else{h+=\'<div class="tip">微信收款码待卖家设置，请先 <a href="javascript:void(0)" onclick="wxCopy()">联系卖家</a> 付款，或换一种付款方式。</div>\'}}'
+    + 'if(S.enabled&&S.qrImg){h+=\'<img class="qr" src="\'+S.qrImg+\'"><div class="tip" style="text-align:center">\'+F(L.D10,{amount:S.amount})+\'</div><div class="tip" style="text-align:center">\'+L.D11.replace("{contact}",WXLINK)+\'</div>\'}'
+    + 'else{h+=\'<div class="tip">\'+L.D12.replace("{contact}",WXLINK)+\'</div>\'}}'
     + 'else if(S.sel==="alipay"){'
-    + 'if(S.aliQrImg){h+=\'<img class="qr" src="\'+S.aliQrImg+\'"><div class="tip" style="text-align:center">请用支付宝扫码支付 ¥\'+S.amount+\'，付完点下方按钮</div>\'}'
-    + 'else{h+=\'<div class="tip">支付宝收款码待卖家设置，请 <a href="javascript:void(0)" onclick="wxCopy()">联系卖家</a> 付款，或换一种付款方式。</div>\'}}'
+    + 'if(S.aliQrImg){h+=\'<img class="qr" src="\'+S.aliQrImg+\'"><div class="tip" style="text-align:center">\'+F(L.D13,{amount:S.amount})+\'</div>\'}'
+    + 'else{h+=\'<div class="tip">\'+L.D14.replace("{contact}",WXLINK)+\'</div>\'}}'
     + 'else{'
-    + 'if(S.paypal){h+=\'<a class="btn" href="\'+esc(S.paypal)+\'" target="_blank" rel="noopener">打开 PayPal 付款</a><div class="tip" style="text-align:center">付款金额 ¥\'+S.amount+\'（PayPal 里按等值外币支付即可），付完回到本页点下方按钮</div>\'}'
-    + 'else{h+=\'<div class="tip">PayPal 付款待卖家设置，请 <a href="javascript:void(0)" onclick="wxCopy()">联系卖家</a> 付款，或换一种付款方式。</div>\'}}'
-    + 'h+=\'<button class="btn" onclick="markPaid()">我已付款</button><div class="hint">💡 付完款回到本页等卡密：卖家发卡后自动显示，<b>不要关闭本页</b>，不用刷新。</div>\'}'
-    + 'else if(S.status==="paid"){h+=\'<div class="st">⏳ 已确认付款，等待卖家发卡</div>\';if(S.payMethod)h+=\'<div class="tip">付款方式：\'+({wechat:"微信",alipay:"支付宝",paypal:"PayPal"}[S.payMethod]||S.payMethod)+\'，卖家会到对应渠道核对到账。</div>\';h+=\'<div class="hint">💡 本页每 5 秒自动刷新，<b>不要关闭</b>；卡密出现后粘贴到快捷指令即可激活，订单号请保存好。</div>\'}'
-    + 'else if(S.status==="issued"){h+=\'<div class="st">✅ 你的年卡卡密</div><div class="keybox">\'+esc(S.card)+\'</div><button class="btn" onclick="copyCard()">点此复制卡密</button>\';'
-    + 'if(S.shortcutUrl){h+=\'<div class="sect" style="margin-top:22px">📥 下一步：添加快捷指令</div><a class="btn" style="margin-top:4px" href="\'+esc(S.shortcutUrl)+\'" target="_blank" rel="noopener">📥 点此添加快捷指令</a><div class="step"><div class="sno">1</div><div class="stx">点上方按钮，把指令添加到「快捷指令」App。</div></div><div class="step"><div class="sno">2</div><div class="stx">回到本页，复制上面的卡密。</div></div><div class="step"><div class="sno">3</div><div class="stx">打开指令，把卡密粘贴到顶部输入框，运行一次即可激活（激活起 365 天，未激活不过期）。</div></div>\'}'
-    + 'else{h+=\'<div class="tip">指令下载链接请点下方「联系卖家」向卖家索取。</div><div class="tip">使用方法：打开快捷指令，把卡密粘贴到顶部输入框，运行一次即可激活（激活起 365 天，未激活不过期）。</div>\'}}'
-    + 'else{h+=\'<div class="st">订单已作废</div><div class="tip">如需购买请回购买页重新下单，或联系卖家。</div>\'}'
-    + 'h+=\'<div class="foot" style="margin-top:16px">有问题？<a href="javascript:void(0)" onclick="wxCopy()">💁 联系卖家</a><br><a class="wa waGate" style="display:none" href="https://wa.me/qr/EFJ3YOGDCS3YI1" target="_blank" rel="noopener">💬 WhatsApp 联系卖家</a></div>\';'
+    + 'if(S.paypal){h+=\'<a class="btn" href="\'+esc(S.paypal)+\'" target="_blank" rel="noopener">\'+L.D15BTN+\'</a><div class="tip" style="text-align:center">\'+F(L.D15,{amount:S.amount})+\'</div>\'}'
+    + 'else{h+=\'<div class="tip">\'+L.D16.replace("{contact}",WXLINK)+\'</div>\'}}'
+    + 'h+=\'<button class="btn" onclick="markPaid()">\'+L.D17+\'</button><div class="hint">\'+L.D18+\'</div>\'}'
+    + 'else if(S.status==="paid"){h+=\'<div class="st">\'+L.D19+\'</div>\';if(S.payMethod)h+=\'<div class="tip">\'+F(L.D20,{method:(L.PMS[S.payMethod]||S.payMethod)})+\'</div>\';h+=\'<div class="hint">\'+L.D21+\'</div>\'}'
+    + 'else if(S.status==="issued"){h+=\'<div class="st">\'+L.D22+\'</div><div class="keybox">\'+esc(S.card)+\'</div><button class="btn" onclick="copyCard()">\'+L.D23+\'</button>\';'
+    + 'if(S.shortcutUrl){h+=\'<div class="sect" style="margin-top:22px">\'+L.D25+\'</div><a class="btn" style="margin-top:4px" href="\'+esc(S.shortcutUrl)+\'" target="_blank" rel="noopener">\'+L.D26+\'</a><div class="step"><div class="sno">1</div><div class="stx">\'+L.D27+\'</div></div><div class="step"><div class="sno">2</div><div class="stx">\'+L.D28+\'</div></div><div class="step"><div class="sno">3</div><div class="stx">\'+L.D29+\'</div></div>\'}'
+    + 'else{h+=\'<div class="tip">\'+L.D30+\'</div><div class="tip">\'+L.D31+\'</div>\'}}'
+    + 'else{h+=\'<div class="st">\'+L.D32+\'</div><div class="tip">\'+L.D33+\'</div>\'}'
+    + 'h+=\'<div class="foot" style="margin-top:16px">\'+L.D34A+\'<a href="javascript:void(0)" onclick="wxCopy()">\'+L.C2+\'</a><br><a class="wa waGate" style="display:none" href="https://wa.me/qr/EFJ3YOGDCS3YI1" target="_blank" rel="noopener">\'+L.C1+\'</a></div>\';'
     + 'el.innerHTML=h;waGate()}'
     + 'function setM(el){S.sel=el.getAttribute("data-m")||"wechat";render()}'
     + 'async function markPaid(){try{await fetch("/api/buy/paid",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({orderNo:S.orderNo,payMethod:S.sel})})}catch(e){}S.payMethod=S.sel;S.status="paid";render()}'
-    + 'function copyCard(){var t=S.card;function done(){alert("卡密已复制")}function fb(){var ta=document.createElement("textarea");ta.value=t;document.body.appendChild(ta);ta.select();try{document.execCommand("copy");done()}catch(e){alert("复制失败，请长按卡密手动复制")}document.body.removeChild(ta)}if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t).then(done).catch(fb)}else fb()}'
-    + 'function copyOno(){var t=S.orderNo;function done(){alert("订单号已复制")}function fb(){var ta=document.createElement("textarea");ta.value=t;ta.style.position="fixed";ta.style.opacity="0";document.body.appendChild(ta);ta.select();try{document.execCommand("copy");done()}catch(e){alert("复制失败，请长按订单号手动复制")}document.body.removeChild(ta)}if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t).then(done).catch(fb)}else fb()}'
+    + 'function copyCard(){var t=S.card;function done(){alert(L.D24A)}function fb(){var ta=document.createElement("textarea");ta.value=t;document.body.appendChild(ta);ta.select();try{document.execCommand("copy");done()}catch(e){alert(L.D24B)}document.body.removeChild(ta)}if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t).then(done).catch(fb)}else fb()}'
+    + 'function copyOno(){var t=S.orderNo;function done(){alert(L.D7A)}function fb(){var ta=document.createElement("textarea");ta.value=t;ta.style.position="fixed";ta.style.opacity="0";document.body.appendChild(ta);ta.select();try{document.execCommand("copy");done()}catch(e){alert(L.D7B)}document.body.removeChild(ta)}if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t).then(done).catch(fb)}else fb()}'
     + 'async function poll(){try{var r=await fetch("/api/buy/status?orderNo="+encodeURIComponent(S.orderNo));var d=await r.json();if(d.ok){var ch=d.status!==S.status||(d.card||"")!==S.card;S.status=d.status;if(d.card)S.card=d.card;if(d.payMethod!==undefined)S.payMethod=d.payMethod;if(ch)render()}}catch(e){}if(S.status!=="issued"&&S.status!=="cancelled")setTimeout(poll,5000)}'
     + 'render();setTimeout(poll,5000);'
     + '</' + 'script></body></html>';
 }
-function orderNotFoundHtml() {
-  return '<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>订单不存在</title>' + THEME_JS + '<style>' + BUY_STYLE + '</style></head><body><div class="wrap"><div class="card"><h1>找不到这个订单</h1><div class="tip">请核对订单号是否完整（下单后订单页地址里的那串编号），或回 <a href="/buy">购买页</a> 重新下单。</div></div></div></body></html>';
+function orderNotFoundHtml(lang) {
+  const S = BUY_STR[lang];
+  return '<!doctype html><html lang="' + lang + '"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>' + S.T3 + '</title>' + THEME_JS + '<style>' + BUY_STYLE + '</style></head><body><div class="wrap">' + langToggleHtml(lang) + '<div class="card"><h1>' + S.N1 + '</h1><div class="tip">' + S.N2.replace('{buypage}', '<a href="/buy">' + S.BUY_PAGE_LINK + '</a>') + '</div></div></div><script>' + LANG_JS + '</' + 'script></body></html>';
 }
-
 // ===== B站 DASH 合流代理：令牌里带视频/音频两条 CDN 直链，ffmpeg -c copy 无损合并成
 // 单个 MP4 流式返回（frag MP4 才能边写边播/边下）。并发上限 3（Render 免费版资源有限，
 // 超了直接 503，好过把服务拖死）。ffmpeg 在吐出第一个字节前失败 → 502；中途失败只能断流。
@@ -4072,7 +4372,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     // ===== 自建购买（v8.7）公开路由 =====
-    if (req.method === 'GET' && u.pathname === '/buy') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(buyPageHtml()); }
+    if (req.method === 'GET' && u.pathname === '/buy') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(buyPageHtml(buyLangOf(req))); }
     // 跳转路由：指令里「去购买/联系卖家」只打开本站 /shop、/contact，真实地址在后台 linkCfg 里改
     if (req.method === 'GET' && u.pathname === '/shop') { normalizeData(); res.writeHead(302, { 'Location': data.linkCfg.shop, 'Cache-Control': 'no-store' }); return res.end(); }
     if (req.method === 'GET' && u.pathname === '/contact') { normalizeData(); res.writeHead(302, { 'Location': data.linkCfg.contact, 'Cache-Control': 'no-store' }); return res.end(); }
@@ -4084,18 +4384,18 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && buyM) {
       normalizeData();
       const o = findOrder(decodeURIComponent(buyM[1]));
-      if (!o) { res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(orderNotFoundHtml()); }
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(orderPageHtml(o));
+      if (!o) { res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(orderNotFoundHtml(buyLangOf(req))); }
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(orderPageHtml(o, buyLangOf(req)));
     }
     if (req.method === 'POST' && u.pathname === '/api/buy/create') {
       const ip = (req.socket && req.socket.remoteAddress) || '';
-      if (!buyRateOk(ip)) return json(res, 429, { ok: false, error: '下单太频繁，请稍后再试' });
+      if (!buyRateOk(ip)) return json(res, 429, { ok: false, error: BUY_STR[buyLangOf(req)].E1 });
       const b = await readBody(req);
       normalizeData();
       let orderNo = genOrderNo();
       while (findOrder(orderNo)) orderNo = genOrderNo();
       const rawTier = (b.tier === undefined || b.tier === null || b.tier === '') ? 'all' : String(b.tier);
-      if (rawTier !== 'cn' && rawTier !== 'global' && rawTier !== 'all') return json(res, 400, { ok: false, error: '版本选择不正确，请重新选择' });
+      if (rawTier !== 'cn' && rawTier !== 'global' && rawTier !== 'all') return json(res, 400, { ok: false, error: BUY_STR[buyLangOf(req)].E2 });
       const amount = rawTier === 'cn' ? data.buyConfig.priceCn : rawTier === 'global' ? data.buyConfig.priceGlobal : data.buyConfig.priceAll;
       const order = { orderNo, amount, tier: rawTier, contact: String(b.contact || '').slice(0, 100), status: 'pending', payMethod: '', card: null, createdAt: new Date().toISOString(), paidAt: null, issuedAt: null };
       data.orders.push(order);
@@ -4107,7 +4407,7 @@ const server = http.createServer(async (req, res) => {
       const b = await readBody(req);
       normalizeData();
       const o = findOrder(b.orderNo);
-      if (!o) return json(res, 404, { ok: false, error: '订单不存在' });
+      if (!o) return json(res, 404, { ok: false, error: BUY_STR[buyLangOf(req)].E6 });
       // 记录买家选的付款方式，卖家据此去对应渠道核对到账再发卡
       if (['wechat', 'alipay', 'paypal'].includes(b.payMethod)) o.payMethod = b.payMethod;
       // 幂等：已 paid/issued 时重复点不改状态（但付款方式可补记）
@@ -4121,7 +4421,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && u.pathname === '/api/buy/status') {
       normalizeData();
       const o = findOrder(u.searchParams.get('orderNo'));
-      if (!o) return json(res, 404, { ok: false, error: '订单不存在' });
+      if (!o) return json(res, 404, { ok: false, error: BUY_STR[buyLangOf(req)].E6 });
       const out = { ok: true, status: o.status, amount: o.amount, payMethod: o.payMethod || '' };
       // 卡密只在已发卡后才下发，之前任何人都拿不到
       if (o.status === 'issued' && o.card) out.card = o.card;
@@ -4129,7 +4429,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'POST' && u.pathname === '/api/buy/lookup') {
       const ip = (req.socket && req.socket.remoteAddress) || '';
-      if (!lookupRateOk(ip)) return json(res, 429, { ok: false, error: '查询太频繁，请稍后再试' });
+      if (!lookupRateOk(ip)) return json(res, 429, { ok: false, error: BUY_STR[buyLangOf(req)].E4 });
       const b = await readBody(req);
       normalizeData();
       const contact = String(b.contact || '').trim();
@@ -4137,7 +4437,7 @@ const server = http.createServer(async (req, res) => {
       // 订单号与下单时填的联系方式必须同时对上才给订单页地址；失败统一一句话，不透露是哪一项错（防枚举）
       // 只回状态和订单页地址，绝不回卡密——卡密仍只在订单页凭订单号查看
       if (o && String(o.contact || '').trim() === contact) return json(res, 200, { ok: true, url: '/buy/' + o.orderNo, status: o.status });
-      return json(res, 200, { ok: false, error: '没找到这个订单，请检查订单号和联系方式，或联系卖家' });
+      return json(res, 200, { ok: false, error: BUY_STR[buyLangOf(req)].L10 });
     }
 
     if (req.method === 'POST' && u.pathname === '/api/activate') {
@@ -4354,6 +4654,10 @@ const server = http.createServer(async (req, res) => {
         // 跳转链接：请求没带字段就不动；带了就 trim 后截断 500，是 http(s) 地址才存，否则该项回落默认
         if (b.shopUrl !== undefined) { const v = String(b.shopUrl || '').trim().slice(0, 500); data.linkCfg.shop = /^https?:\/\//i.test(v) ? v : 'https://xhslink.com/m/4ZWouTOYhVU'; }
         if (b.contactUrl !== undefined) { const v = String(b.contactUrl || '').trim().slice(0, 500); data.linkCfg.contact = /^https?:\/\//i.test(v) ? v : 'https://vlink.cc/yelan'; }
+        // 教程视频链接：没带字段不动；带了的是 http(s) 才存，否则存空（= 购买页该条不显示）
+        for (const vk of ['videoInstallBili', 'videoInstallYt', 'videoUsageBili', 'videoUsageYt']) {
+          if (b[vk] !== undefined) { const v = String(b[vk] || '').trim().slice(0, 500); data.linkCfg[vk] = /^https?:\/\//i.test(v) ? v : ''; }
+        }
         data.buyConfig = { price: priceAll, priceCn, priceGlobal, priceAll, qrImg: qr, aliQrImg: aliQr, paypal: pp, shortcutUrl: sc, pushKey: pk, enabled: b.enabled === undefined ? !!curCfg.enabled : !!b.enabled };
         saveData(data);
         return json(res, 200, { ok: true, buyConfig: data.buyConfig });
