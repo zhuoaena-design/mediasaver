@@ -564,6 +564,204 @@ async function youtubeAllInOneFallback(url, f) {
   } catch { return null; }
 }
 
+// ===== YouTube Innertube 分离流 + 合流代理（2026-12-07 新增）：既有链（Saver 专用端点 /
+// all-in-one / TikHub）只能给音画合成档，实测封顶 1080p 且专用端点不稳。Innertube 播放器
+// 接口用当前版 ANDROID 客户端匿名调用即可拿到 adaptiveFormats 直链（无签名加密、无需
+// 账号/PO token，2026-12-07 原型实测）：1080 档取 AVC-in-MP4（itag 299/137 形态），
+// 2160 档取 AV1-in-MP4（701/401 形态——1080 以上没有 AVC/HEVC，AV1 是唯一能合进 MP4
+// 的轨，iPhone 15 Pro 起原生可播），音频取 AAC-in-MP4（itag 140 形态）。挑好的两条
+// googlevideo 直链签进本站 /api/yt-proxy 短时令牌，代理端与 B站代理同款 Node 取流喂
+// ffmpeg -c copy 合流。任一步失败 parse 层直接回落既有链，行为与旧版一致。
+// 命门：客户端版本号写旧了接口会回 HTTP 400——这条路开始整段失败时，先 bump 下面两个
+// 版本常量（YT_ANDROID_CLIENT_VERSION / YT_IOS_CLIENT_VERSION）。
+const YT_ANDROID_CLIENT_VERSION = '20.10.38';
+const YT_IOS_CLIENT_VERSION = '20.10.4';
+const YT_INNERTUBE_CLIENTS = [
+  {
+    key: 'AIzaSyA8eiZmM1FaDVjRy-df2KTyQ_vz_yYM39w', nameHeader: '3',
+    ua: 'com.google.android.youtube/' + YT_ANDROID_CLIENT_VERSION + ' (Linux; U; Android 12; Pixel 6) gzip',
+    client: { clientName: 'ANDROID', clientVersion: YT_ANDROID_CLIENT_VERSION, deviceMake: 'Google', deviceModel: 'Pixel 6', androidSdkVersion: 31, osName: 'Android', osVersion: '12', hl: 'en', gl: 'US' },
+  },
+  {
+    key: 'AIzaSyB-63vPrdThhKuerbB2N_l7Kwwcxj6yUAc', nameHeader: '5',
+    ua: 'com.google.ios.youtube/' + YT_IOS_CLIENT_VERSION + ' (iPhone16,2; U; CPU iOS 18_2_0 like Mac OS X;)',
+    client: { clientName: 'IOS', clientVersion: YT_IOS_CLIENT_VERSION, deviceMake: 'Apple', deviceModel: 'iPhone16,2', osName: 'iPhone', osVersion: '18.2.0.22C152', hl: 'en', gl: 'US' },
+  },
+];
+async function ytInnertubeTryClient(c, videoId) {
+  const ctl = new AbortController();
+  const to = setTimeout(() => ctl.abort(), 15000);
+  try {
+    const r = await fetch('https://www.youtube.com/youtubei/v1/player?key=' + c.key + '&prettyPrint=false', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'User-Agent': c.ua, 'X-YouTube-Client-Name': c.nameHeader, 'X-YouTube-Client-Version': c.client.clientVersion },
+      body: JSON.stringify({
+        context: { client: { ...c.client, userAgent: c.ua }, user: { lockedSafetyMode: false } },
+        videoId,
+        playbackContext: { contentPlaybackContext: { vis: 0, splay: false, lactMilliseconds: '-1' } },
+        racyCheckOk: true, contentCheckOk: true,
+      }),
+      signal: ctl.signal,
+    });
+    if (!r.ok) return null;
+    const d = await r.json().catch(() => null);
+    if (!d || !d.playabilityStatus || d.playabilityStatus.status !== 'OK') return null;
+    if (!d.streamingData || !Array.isArray(d.streamingData.adaptiveFormats)) return null;
+    return d;
+  } catch { return null; }
+  finally { clearTimeout(to); }
+}
+// 先 ANDROID 后 IOS，第一个返回可播 + 分离流清单的客户端胜出；都失败返回 null
+async function ytInnertubePlayer(videoId) {
+  for (const c of YT_INNERTUBE_CLIENTS) {
+    const d = await ytInnertubeTryClient(c, videoId);
+    if (d) return d;
+  }
+  return null;
+}
+// 把 adaptiveFormats 归一成挑档要用的形状；只收带直链 url 的条目（signatureCipher 的跳过）
+function ytFormatsFromPlayer(d) {
+  const af = (d && d.streamingData && Array.isArray(d.streamingData.adaptiveFormats)) ? d.streamingData.adaptiveFormats : [];
+  const out = [];
+  for (const f of af) {
+    if (!f || typeof f.url !== 'string' || !/^https:\/\//i.test(f.url)) continue;
+    const mt = String(f.mimeType || '');
+    const cm = mt.match(/codecs="([^"]+)"/);
+    out.push({
+      itag: Number(f.itag) || 0, mimeType: mt, codecs: cm ? cm[1] : '',
+      width: Number(f.width) || 0, height: Number(f.height) || 0, fps: Number(f.fps) || 0,
+      bitrate: Number(f.bitrate) || 0, url: f.url,
+      contentLength: f.contentLength !== undefined ? (Number(f.contentLength) || 0) : 0,
+    });
+  }
+  return out;
+}
+async function youtubeInnertubeStreams(videoId) {
+  const d = await ytInnertubePlayer(videoId);
+  if (!d) return null;
+  const fmts = ytFormatsFromPlayer(d);
+  return fmts.length ? fmts : null;
+}
+// 挑档（纯函数）：2160 只认 AV1-in-MP4 且高度 ≥2000（按高度→帧率→码率取最佳），没有就
+// 落回 1080 挑法并如实报实际高度；1080 取 AVC-in-MP4 且高度 ≤1080 的最佳（299/137 形态），
+// 没有 AVC 退任意 MP4 ≤1080，再退任意容器 ≤1080。音频优先 audio/mp4（140 形态）最高码率，
+// 没有退任意音频最高码率。任一侧缺失返回 null。
+function pickYtPair(formats, tier) {
+  if (!Array.isArray(formats)) return null;
+  const vids = formats.filter(f => f && f.url && /^video\//i.test(f.mimeType || '') && (f.height || 0) > 0);
+  const auds = formats.filter(f => f && f.url && /^audio\//i.test(f.mimeType || ''));
+  if (!vids.length || !auds.length) return null;
+  const isMp4 = f => /^video\/mp4/i.test(f.mimeType);
+  const byH = (a, b) => ((b.height || 0) - (a.height || 0)) || ((b.fps || 0) - (a.fps || 0)) || ((b.bitrate || 0) - (a.bitrate || 0));
+  let video = null;
+  if (String(tier) === '2160') {
+    const av1 = vids.filter(f => isMp4(f) && /av01/i.test(f.mimeType) && f.height >= 2000).sort(byH);
+    if (av1.length) video = av1[0];
+  }
+  if (!video) {
+    const avc = vids.filter(f => isMp4(f) && /avc1/i.test(f.mimeType) && f.height <= 1080).sort(byH);
+    if (avc.length) video = avc[0];
+    else {
+      const mp4 = vids.filter(f => isMp4(f) && f.height <= 1080).sort(byH);
+      if (mp4.length) video = mp4[0];
+      else {
+        const any = vids.filter(f => f.height <= 1080).sort(byH);
+        if (any.length) video = any[0];
+      }
+    }
+  }
+  if (!video) return null;
+  const aMp4 = auds.filter(f => /^audio\/mp4/i.test(f.mimeType)).sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+  const audio = aMp4.length ? aMp4[0] : [...auds].sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))[0];
+  if (!audio) return null;
+  return { video, audio, height: video.height || 0 };
+}
+// yt-proxy 令牌：与 biliProxySign 同款 HMAC-SHA256 + 2 小时有效期，载荷多带 videoId 与
+// 两条流的 itag——代理端取流中途地址失效时靠它们重新铸址续传（见 handleYtProxy）。
+function ytProxySign(o) {
+  const payload = Buffer.from(JSON.stringify({ videoId: o.videoId, vItag: o.vItag, aItag: o.aItag, v: o.v, a: o.a, e: Date.now() + 2 * 3600 * 1000 }), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', proxySecret()).update(payload).digest('hex');
+  return payload + '.' + sig;
+}
+function ytProxyVerify(t) {
+  try {
+    const parts = String(t || '').split('.');
+    if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+    const expect = crypto.createHmac('sha256', proxySecret()).update(parts[0]).digest('hex');
+    const got = Buffer.from(parts[1], 'utf8');
+    const want = Buffer.from(expect, 'utf8');
+    if (got.length !== want.length || !crypto.timingSafeEqual(got, want)) return null;
+    const p = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8'));
+    if (!p || typeof p.v !== 'string' || typeof p.a !== 'string' || !/^https:\/\//i.test(p.v) || !/^https:\/\//i.test(p.a)) return null;
+    if (typeof p.videoId !== 'string' || !p.videoId) return null;
+    if (typeof p.e !== 'number' || !(p.e > Date.now())) return null;
+    return p;
+  } catch { return null; }
+}
+// 可拉取性探针（2026-12-07 晚补）：个别标题的 googlevideo 地址只肯给开头一段字节窗口
+// （实测 Costa Rica 4K 的音轨 itag140 停在 1MiB、Big Buck Bunny 的 itag258 停在 2MiB，
+// 普通标题如 Rick Astley 则整段可拉），且重新铸址拿到的还是同一个窗口——代理端跨不过去，
+// 买家会下载到一半慢慢失败。与其那样，不如解析期先探每条选中流的尾部：探不过就把这次
+// Innertube 尝试整条作废、落回既有链（Saver/TikHub），失败模式和其它 Innertube 失败一致。
+// 探法：已知总长探最后 512KB；未知总长探 8MiB 处一段，此时 416 = 文件比探针起点还小、
+// 整段可达，算 PASS。PASS = 206 / 200（不认 Range、整段直吐）/ 上述 416；403、404、
+// 其它状态、网络错误、超时一律 FAIL。单次尝试、15 秒超时、跟随重定向、普通浏览器 UA；
+// 响应头一到就取消 body，不把尾巴数据真拉下来。两条流并发探，任一 FAIL 整条路作废。
+const YT_PROBE_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+async function ytProbeStream(f) {
+  const len = Number(f && f.contentLength) || 0;
+  let start, end;
+  if (len > 0) { start = Math.max(0, len - 524288); end = len - 1; }
+  else { start = 8388608; end = 9437183; }
+  const ctl = new AbortController();
+  const to = setTimeout(() => ctl.abort(), 15000);
+  try {
+    const r = await fetch(f.url, { headers: { 'User-Agent': YT_PROBE_UA, 'Range': 'bytes=' + start + '-' + end }, redirect: 'follow', signal: ctl.signal });
+    try { if (r.body) await r.body.cancel(); } catch {}
+    if (r.status === 206 || r.status === 200) return { ok: true, status: r.status };
+    if (r.status === 416 && len <= 0) return { ok: true, status: r.status };
+    return { ok: false, status: r.status };
+  } catch (e) {
+    return { ok: false, status: 0, err: (e && e.message ? e.message : String(e)).slice(0, 120) };
+  } finally { clearTimeout(to); }
+}
+// Innertube 解析入口：成功返回 {media, text}（视频走本站合流代理 + 官方封面，与既有
+// YouTube 通道的返回形状一致）；任何失败返回 null，parse 层回落既有链。
+async function parseYouTubeViaInnertube(url, tier) {
+  if (!FFMPEG_BIN) return null;
+  const vid = (String(url).match(/(?:v=|youtu\.be\/|shorts\/|embed\/|live\/)([\w-]{6,})/) || [])[1];
+  if (!vid) return null; // 社区帖子等链接抽不出视频 ID，不在这条路上（既有链会处理）
+  const d = await ytInnertubePlayer(vid);
+  if (!d) return null;
+  const pick = pickYtPair(ytFormatsFromPlayer(d), tier);
+  if (!pick) return null;
+  // 尾部可拉取性探针：任一条流探不过（字节窗口受限等）整条 Innertube 路作废、落回既有链
+  const probes = await Promise.all([ytProbeStream(pick.video), ytProbeStream(pick.audio)]);
+  let probeBad = false;
+  [pick.video, pick.audio].forEach((f, i) => {
+    if (!probes[i].ok) {
+      probeBad = true;
+      console.log('[yt-innertube] probe failed for itag' + f.itag + ' status ' + probes[i].status + (probes[i].err ? ' (' + probes[i].err + ')' : '') + ' — falling back');
+    }
+  });
+  if (probeBad) return null;
+  const t = ytProxySign({ videoId: vid, vItag: pick.video.itag, aItag: pick.audio.itag, v: pick.video.url, a: pick.audio.url });
+  const out = [{ url: SITE_BASE + '/api/yt-proxy?t=' + t, type: 'video' }];
+  // 封面与既有 YouTube 通道同规则：官方最高清封面优先（maxresdefault），占位小图按大小排除，再退 hqdefault
+  for (const q of ['maxresdefault', 'hqdefault']) {
+    try {
+      const cu = `https://i.ytimg.com/vi/${vid}/${q}.jpg`;
+      const cr = await fetch(cu, { headers: { 'User-Agent': 'Mozilla/5.0' } });
+      if (!cr.ok) continue;
+      const buf = Buffer.from(await cr.arrayBuffer());
+      if (buf.length > 8000) { out.push({ url: cu, type: 'image', role: 'cover' }); break; }
+    } catch {}
+  }
+  console.log('[yt] innertube tier=' + tier + ' pick v=itag' + pick.video.itag + ' ' + pick.video.width + 'x' + pick.video.height + ' a=itag' + pick.audio.itag);
+  const vd = d.videoDetails || {};
+  return { media: out, text: makeText({ title: typeof vd.title === 'string' ? vd.title : '', author: typeof vd.author === 'string' ? vd.author : '' }, url) };
+}
+
 async function parseViaSaver(url, farmat) {
   // YouTube 走专用下载端点 /api/youtube-api（参数名官方就拼作 farmat），文件直链在返回的 url 字段
   if (/(youtube\.com|youtu\.be)/i.test(url)) {
@@ -2784,6 +2982,18 @@ async function parseMediaCore(url, farmat) {
     console.log('[parse] via=tikhub-big3 ok n=' + m.length, m.map(x => x.type + ':' + x.url.slice(0, 60)).join(' | '));
     return { media: m, text: r.text };
   };
+  // YouTube 高画质（2026-12-07 新增）：买家选 1080/2160 时先试 Innertube 分离流 + 本站
+  // 合流代理（1080 AVC / 2160 AV1，都是带声单文件）；任何失败直接落回下面的既有链
+  // （Saver 专用端点 → all-in-one → TikHub），行为与旧版一致。mp3 与 720 以下不走这条路。
+  if (/(youtube\.com|youtu\.be)/i.test(url)) {
+    const fNorm = ['144', '240', '360', '480', '720', '1080', '1440', '2160', 'mp3'].includes(String(farmat)) ? String(farmat) : '1080';
+    if (fNorm === '1080' || fNorm === '2160') {
+      try {
+        const r = await parseYouTubeViaInnertube(url, fNorm);
+        if (r) { console.log('[parse] via=innertube ok n=' + r.media.length, r.media.map(x => x.type).join(',')); return r; }
+      } catch (e) { console.log('[parse] via=innertube FAIL', e.message || ''); }
+    }
+  }
   const attempts = [];
   if (igPrimary) {
     if (TIKHUB_KEY && BIG3_HOSTS.test(url)) attempts.push(['tikhub-big3', tryBig3, e => { big3Msg = e.message || ''; }]);
@@ -3032,7 +3242,7 @@ const PLAT_CAPS = [
     ['zhihu', '知乎', ['图文', '文案']],
     ['wechat', '微信公众号', ['图文', '视频 720p', '音频', '封面', '文案']],
     ['pipixia', '皮皮虾', ['视频 720p', '封面']],
-    ['bilibili', 'B站', ['图文', '视频 720p', '封面', '文案']]
+    ['bilibili', 'B站', ['图文', '视频 1080p', '封面', '文案']]
   ] },
   { g: '海外平台', items: [
     ['youtube', 'YouTube', ['视频 1080p', 'MP3 音频', '封面', '文案']],
@@ -3349,6 +3559,201 @@ function handleBiliProxy(req, res, t) {
   })().catch(e => { try { fail('internal error: ' + emsg(e)); } catch {} });
 }
 
+// ===== YouTube 分离流合流代理：与 /api/bili-proxy 同款骨架（签名令牌、并发上限 3、
+// 首字节门、10 分钟看门狗、客户端断开杀进程、诊断版 502），差别只有三处：
+// ① 取流走 googlevideo：普通浏览器 UA，不需要 Cookie/Referer，fetch 自动跟随重定向；
+// ② 每块（1MiB）整体缓冲后才下灌，单块带 30 秒超时（覆盖读完 body）+ 最多 2 次重试
+//    ——实测 googlevideo 偶发中途停滞，整块缓冲让重试不会灌进半块坏数据；块大小取
+//    1MiB 是实测出来的安全值：部分音轨的节点对大区间 Range 直接回 403（8MiB 必挂、
+//    1MiB 稳定 206），视频轨大小区间都行、跟着用 1MiB 不吃亏（B站 CDN 不挑，仍用 8MiB）；
+// ③ 某条流一块在重试后仍失败时，允许重新向 Innertube 铸一次新地址续传（每条流最多
+//    1 次、两条合计最多 2 次）：googlevideo 地址与请求方 IP 绑定且约 6 小时过期，
+//    长视频/慢网络中途换址是常态。换址后仍失败才按诊断 502 / 断流收尾。
+let ytRemuxActive = 0;
+function handleYtProxy(req, res, t) {
+  const p = ytProxyVerify(t);
+  if (!p) { res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('forbidden'); }
+  // 诊断版 502 与 bili-proxy 同格式：remux failed [<diag>] 且 <600 字
+  let errBuf = '', spawnErr = '', exitInfo = '', timedOut = false, responded = false;
+  const send502 = why => {
+    if (responded) return; responded = true;
+    const parts = ['bin=' + (FFMPEG_BIN || 'none')];
+    if (why) parts.push(why);
+    if (spawnErr) parts.push('spawn: ' + spawnErr);
+    if (exitInfo) parts.push(exitInfo);
+    const tail = errBuf.replace(/\s+/g, ' ').trim().slice(-200);
+    if (tail) parts.push('stderr: ' + tail);
+    let body = 'remux failed [' + parts.join(' | ') + ']';
+    if (body.length > 580) body = body.slice(0, 580);
+    console.log('[yt-proxy] ' + body);
+    if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
+    try { res.end(body); } catch {}
+  };
+  if (!FFMPEG_BIN) return send502('no usable ffmpeg on this host');
+  if (ytRemuxActive >= 3) { res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('busy, retry later'); }
+  ytRemuxActive++;
+  const os = require('os');
+  const { Readable, Transform } = require('stream');
+  const { pipeline } = require('stream/promises');
+  const { once } = require('events');
+  const fetchHeaders = { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36' };
+  const emsg = e => {
+    let m = e && e.message ? e.message : String(e);
+    if (e && e.cause && e.cause.message) m += ' (' + e.cause.message + ')';
+    return m.slice(0, 180);
+  };
+  let ff = null;
+  let sent = false, done = false;
+  let tmpAudio = '', failWhy = '';
+  const ctl = new AbortController();
+  const cleanupTmp = () => { if (tmpAudio) { const f = tmpAudio; tmpAudio = ''; fs.unlink(f, () => {}); } };
+  const finish = () => { if (!done) { done = true; ytRemuxActive--; cleanupTmp(); } };
+  const watchdog = setTimeout(() => { timedOut = true; try { ctl.abort(); } catch {} try { if (ff) ff.kill('SIGKILL'); } catch {} }, 600000);
+  const fail = why => { clearTimeout(watchdog); finish(); send502(timedOut ? 'watchdog timeout (10min)' : why); };
+  res.on('close', () => { if (!done) { try { ctl.abort(); } catch {} try { if (ff) ff.kill('SIGKILL'); } catch {} } });
+  // 重新铸址：按 itag 在新清单里找同一条流的新地址；计数在函数内统一管
+  let remintV = 0, remintA = 0;
+  async function remintUrl(kind) {
+    if (kind === 'v' ? (remintV >= 1 || remintV + remintA >= 2) : (remintA >= 1 || remintV + remintA >= 2)) return '';
+    let fmts = null;
+    try { fmts = await youtubeInnertubeStreams(p.videoId); } catch {}
+    if (!fmts) return '';
+    const want = kind === 'v' ? p.vItag : p.aItag;
+    const f = fmts.find(x => x.itag === want && x.url);
+    if (!f) return '';
+    if (kind === 'v') remintV++; else remintA++;
+    console.log('[yt-proxy] remint ' + kind + ' itag=' + want + ' used v=' + remintV + ' a=' + remintA);
+    return f.url;
+  }
+  const CHUNK = 1 * 1024 * 1024;
+  // 单块取流：整块缓冲，30 秒超时（含读完 body），失败最多重试 2 次（主控已中止时不重试）。
+  // 返回 {buf,total} / {eof}（416 越尾）/ {whole,release}（起点回 200 不认 Range，整段直吐：
+  // 此形态没有单块时限、看门狗兜底，但主控联动保留到读完为止）。
+  async function fetchOneChunk(url, start) {
+    let lastErr = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const c2 = new AbortController();
+      const timer = setTimeout(() => c2.abort(), 30000);
+      const onMaster = () => c2.abort();
+      if (ctl.signal.aborted) c2.abort(); else ctl.signal.addEventListener('abort', onMaster, { once: true });
+      const detach = () => { clearTimeout(timer); ctl.signal.removeEventListener('abort', onMaster); };
+      try {
+        const r = await fetch(url, { headers: { ...fetchHeaders, 'Range': 'bytes=' + start + '-' + (start + CHUNK - 1) }, signal: c2.signal, redirect: 'follow' });
+        if (r.status === 200 && start === 0 && r.body) {
+          clearTimeout(timer);
+          return { whole: r, release: () => ctl.signal.removeEventListener('abort', onMaster) };
+        }
+        if (r.status === 416 && start > 0) { try { if (r.body) await r.body.cancel(); } catch {} detach(); return { eof: true }; }
+        if (r.status !== 206 || !r.body) throw new Error('fetch HTTP ' + r.status + ' @' + start);
+        const m = (r.headers.get('content-range') || '').match(/bytes (\d+)-(\d+)\/(\d+)/);
+        if (m && Number(m[1]) !== start) throw new Error('range mismatch @' + start);
+        const buf = Buffer.from(await r.arrayBuffer());
+        if (!buf.length) throw new Error('empty chunk @' + start);
+        detach();
+        return { buf, total: m ? Number(m[3]) : -1 };
+      } catch (e) {
+        detach();
+        lastErr = e;
+        if (ctl.signal.aborted) throw e;
+      }
+    }
+    throw lastErr || new Error('chunk fetch failed @' + start);
+  }
+  // 分块取流生成器：逐块 206 校验 Content-Range 连续性；一块在重试后仍失败时先换址
+  // 从同一偏移续传，换址后再失败才抛错，由调用方收敛成诊断 502。
+  async function* ytChunks(kind, startUrl) {
+    let url = startUrl, start = 0, total = -1;
+    for (;;) {
+      let got;
+      try { got = await fetchOneChunk(url, start); }
+      catch (e) {
+        const nu = await remintUrl(kind);
+        if (!nu) throw e;
+        url = nu;
+        got = await fetchOneChunk(url, start);
+      }
+      if (got.eof) return;
+      if (got.whole) {
+        try { yield* Readable.fromWeb(got.whole.body); } finally { got.release(); }
+        return;
+      }
+      if (got.total >= 0) total = got.total;
+      yield got.buf;
+      start += got.buf.length;
+      if (total >= 0 && start >= total) return;
+      if (total < 0 && got.buf.length < CHUNK) return; // 无总量信息：短块即最后一块
+    }
+  }
+  (async () => {
+    // 第一步：音频完整下载到临时文件（与 bili-proxy 同款，上限 ~80MB）
+    tmpAudio = path.join(os.tmpdir(), 'yt-audio-' + process.pid + '-' + Date.now() + '-' + crypto.randomBytes(6).toString('hex') + '.m4a');
+    try {
+      let n = 0;
+      const counter = new Transform({ transform(chunk, enc, cb) { n += chunk.length; if (n > 80 * 1024 * 1024) cb(new Error('audio exceeds 80MB')); else cb(null, chunk); } });
+      await pipeline(Readable.from(ytChunks('a', p.a)), counter, fs.createWriteStream(tmpAudio));
+    } catch (e) {
+      return fail('audio download failed: ' + emsg(e));
+    }
+    if (done) return; // 保险：下载期间已收尾就不再往下走
+    // 第二步：视频先取到第一块确认上游活着再 spawn，之后逐块灌 stdin，每块等 drain
+    const vgen = ytChunks('v', p.v);
+    let first;
+    try {
+      first = await vgen.next();
+      if (first.done) throw new Error('empty video stream');
+    } catch (e) {
+      return fail('video fetch failed: ' + emsg(e));
+    }
+    try {
+      ff = spawn(FFMPEG_BIN, ['-hide_banner', '-loglevel', 'error',
+        '-i', 'pipe:0', '-i', tmpAudio,
+        '-map', '0:v:0', '-map', '1:a:0', '-c', 'copy',
+        '-f', 'mp4', '-movflags', 'frag_keyframe+empty_moov+default_base_moof', 'pipe:1']);
+    } catch (e) {
+      clearTimeout(watchdog); finish();
+      spawnErr = e && e.message ? e.message : String(e);
+      try { ctl.abort(); } catch {}
+      return send502('spawn threw synchronously');
+    }
+    ff.stdout.on('data', chunk => {
+      if (!sent) { sent = true; res.writeHead(200, { 'Content-Type': 'video/mp4', 'Cache-Control': 'no-store' }); }
+      if (!res.write(chunk)) { ff.stdout.pause(); res.once('drain', () => { try { ff.stdout.resume(); } catch {} }); }
+    });
+    ff.stderr.on('data', d => { errBuf = (errBuf + d.toString()).slice(-2048); });
+    ff.stdin.on('error', () => {}); // ffmpeg 先死时 stdin 会 EPIPE：忽略，统一由 close 事件出诊断
+    ff.on('error', err => {
+      clearTimeout(watchdog); finish();
+      spawnErr = err && err.message ? err.message : String(err);
+      try { ctl.abort(); } catch {}
+      if (!sent && !res.headersSent) send502('spawn error event');
+      else { console.log('[yt-proxy] ffmpeg error after bytes sent: ' + spawnErr); try { res.destroy(); } catch {} }
+    });
+    ff.on('close', (code, signal) => {
+      clearTimeout(watchdog); finish();
+      exitInfo = 'exit=' + code + (signal ? ' signal=' + signal : '');
+      if (!sent) send502(failWhy || (timedOut ? 'watchdog timeout (10min)' : 'ffmpeg exited before first byte'));
+      else { try { res.end(); } catch {} }
+    });
+    (async () => {
+      try {
+        let cur = first;
+        while (!cur.done) {
+          if (cur.value && cur.value.length) { if (!ff.stdin.write(cur.value)) await once(ff.stdin, 'drain'); }
+          cur = await vgen.next();
+        }
+        try { ff.stdin.end(); } catch {}
+      } catch (e) {
+        // 视频流中途出错（含换址续传也救不回来）：还没吐字节就杀掉 ffmpeg，让 close
+        // 事件带着 failWhy 出诊断 502；已经在吐字节了只能断流收尾。ffmpeg 自己先死
+        // 引发的 EPIPE / premature close 不算取流失败，不写 failWhy。
+        const m = e && e.message ? e.message : String(e);
+        if (!/EPIPE|ERR_STREAM_PREMATURE_CLOSE/.test(m)) failWhy = 'video stream error: ' + emsg(e);
+        try { if (ff) ff.kill('SIGKILL'); } catch {}
+      }
+    })();
+  })().catch(e => { try { fail('internal error: ' + emsg(e)); } catch {} });
+}
+
 const server = http.createServer(async (req, res) => {
   const u = new URL(req.url, 'http://x');
   try {
@@ -3378,6 +3783,8 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && u.pathname === '/contact') { normalizeData(); res.writeHead(302, { 'Location': data.linkCfg.contact, 'Cache-Control': 'no-store' }); return res.end(); }
     // B站 DASH 合流代理（签名令牌校验在 handleBiliProxy 内，无需卡密——令牌本身就是凭证）
     if (req.method === 'GET' && u.pathname === '/api/bili-proxy') return handleBiliProxy(req, res, u.searchParams.get('t'));
+    // YouTube 分离流合流代理（同款：签名令牌即凭证，无需卡密）
+    if (req.method === 'GET' && u.pathname === '/api/yt-proxy') return handleYtProxy(req, res, u.searchParams.get('t'));
     const buyM = u.pathname.match(/^\/buy\/([A-Za-z0-9-]+)$/);
     if (req.method === 'GET' && buyM) {
       normalizeData();
