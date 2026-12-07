@@ -678,8 +678,10 @@ function pickYtPair(formats, tier) {
 }
 // yt-proxy 令牌：与 biliProxySign 同款 HMAC-SHA256 + 2 小时有效期，载荷多带 videoId 与
 // 两条流的 itag——代理端取流中途地址失效时靠它们重新铸址续传（见 handleYtProxy）。
+// src 记录流地址来源（'innertube' / 'tikhub'）：换址时按来源走对应的重新铸址路径；
+// 老令牌没有 src 字段，一律按 'innertube' 验（verify 里归一）。
 function ytProxySign(o) {
-  const payload = Buffer.from(JSON.stringify({ videoId: o.videoId, vItag: o.vItag, aItag: o.aItag, v: o.v, a: o.a, e: Date.now() + 2 * 3600 * 1000 }), 'utf8').toString('base64url');
+  const payload = Buffer.from(JSON.stringify({ videoId: o.videoId, vItag: o.vItag, aItag: o.aItag, v: o.v, a: o.a, src: o.src === 'tikhub' ? 'tikhub' : 'innertube', e: Date.now() + 2 * 3600 * 1000 }), 'utf8').toString('base64url');
   const sig = crypto.createHmac('sha256', proxySecret()).update(payload).digest('hex');
   return payload + '.' + sig;
 }
@@ -695,6 +697,7 @@ function ytProxyVerify(t) {
     if (!p || typeof p.v !== 'string' || typeof p.a !== 'string' || !/^https:\/\//i.test(p.v) || !/^https:\/\//i.test(p.a)) return null;
     if (typeof p.videoId !== 'string' || !p.videoId) return null;
     if (typeof p.e !== 'number' || !(p.e > Date.now())) return null;
+    p.src = p.src === 'tikhub' ? 'tikhub' : 'innertube'; // 老令牌无 src → innertube
     return p;
   } catch { return null; }
 }
@@ -760,6 +763,143 @@ async function parseYouTubeViaInnertube(url, tier) {
   console.log('[yt] innertube tier=' + tier + ' pick v=itag' + pick.video.itag + ' ' + pick.video.width + 'x' + pick.video.height + ' a=itag' + pick.audio.itag);
   const vd = d.videoDetails || {};
   return { media: out, text: makeText({ title: typeof vd.title === 'string' ? vd.title : '', author: typeof vd.author === 'string' ? vd.author : '' }, url) };
+}
+
+// ===== YouTube TikHub 自适应流（2026-12-07 新增，排在 Innertube 之前）：Innertube 路
+// 本地全通、但从 Render 出口不接管（2026-12-07 线上实测：解析全部回落既有链；疑为
+// YouTube 对机房出口的机器人校验 / googlevideo 地址绑 IP 与 Render 出口不合）。改走
+// 付费的 TikHub：web_v2/get_video_streams 的返回里同时有 formats（合成档）与
+// adaptive_formats（分离档），分离档条目 url 常为空、靠 has_signature 标记，再按 itag
+// 调 web_v2/get_signed_stream_url 换直链——与既有 parseYouTubeViaTikHub 给合成档签名
+// 的是同一接口、同一 deepFindUrl 取址法。挑档仍用 pickYtPair（与 Innertube 完全同规），
+// 选中的两条先换址、再过同一道尾部可拉取性探针（ytProbeStream）：探不过整条作废、
+// 落回 Innertube / 既有链——这样就算 TikHub 签出的地址从本服务器拉不动，买家也只是
+// 退回今天的行为，不会更糟。令牌带 src='tikhub'，代理端中途换址时按来源重新签名。
+// 把 get_video_streams 载荷归一成 pickYtPair 用的形状：遍历法与 collectYtFormats 同款
+// （整棵树深找 itag 条目），字段多读蛇形命名（mime_type / quality_label / content_length
+// 等，TikHub 与 YouTube 原生字段混用），codecs 若是独立字段就并回 mimeType——pickYtPair
+// 靠 mimeType 里的 av01/avc1 判编码。比 collectYtFormats 多收音频条目与「只有签名标记、
+// 还没有 url」的条目（这类条目挑中后才去换址，不能在收集时丢掉）。
+function collectYtAdaptiveFormats(node, out, depth) {
+  if (!node || (depth || 0) > 8 || out.length >= 120) return;
+  if (Array.isArray(node)) { node.forEach(n => collectYtAdaptiveFormats(n, out, (depth || 0) + 1)); return; }
+  if (typeof node === 'object') {
+    const itag = Number(node.itag);
+    const hasUrl = typeof node.url === 'string' && /^https?:\/\//i.test(node.url);
+    const cipher = typeof node.signatureCipher === 'string' ? node.signatureCipher
+      : (typeof node.cipher === 'string' ? node.cipher
+      : (typeof node.signature_cipher === 'string' ? node.signature_cipher : ''));
+    const hasSignature = node.has_signature !== undefined ? !!node.has_signature
+      : (node.hasSignature !== undefined ? !!node.hasSignature : !!cipher);
+    let mt = String(node.mimeType || node.mime_type || '');
+    const codecsRaw = node.codecs !== undefined ? node.codecs : node.codec;
+    if (codecsRaw && !/codecs=/i.test(mt)) {
+      const cs = Array.isArray(codecsRaw) ? codecsRaw.join(', ') : String(codecsRaw);
+      if (cs) mt = mt ? mt + '; codecs="' + cs + '"' : cs;
+    }
+    if (Number.isFinite(itag) && itag > 0 && (hasUrl || cipher || hasSignature)
+      && (/video/i.test(mt) || /audio/i.test(mt) || node.qualityLabel !== undefined || node.quality_label !== undefined || node.height !== undefined || node.quality !== undefined)) {
+      const ql = String(node.qualityLabel || node.quality_label || node.quality || '');
+      let h = Number(node.height) || 0;
+      if (!h) { const qm = ql.match(/(\d{3,4})p/); if (qm) h = Number(qm[1]); }
+      let fps = Number(node.fps) || 0;
+      if (!fps) { const fm = ql.match(/\d{3,4}p(\d{2,3})/); if (fm) fps = Number(fm[1]); }
+      out.push({
+        itag, mimeType: mt, codecs: (mt.match(/codecs="([^"]+)"/) || [])[1] || '',
+        width: Number(node.width) || 0, height: h, fps,
+        bitrate: Number(node.bitrate) || 0, url: hasUrl ? node.url : '',
+        contentLength: (node.contentLength !== undefined ? Number(node.contentLength) : (node.content_length !== undefined ? Number(node.content_length) : 0)) || 0,
+        hasSignature,
+      });
+    }
+    for (const v of Object.values(node)) collectYtAdaptiveFormats(v, out, (depth || 0) + 1);
+  }
+}
+// 拉一次流清单：主端点失败退 _v2（与既有 parseYouTubeViaTikHub 同款两段尝试）；
+// 归一后按 itag 去重（同 itag 优先留带直链的那条）。返回 {data, formats} 或 null。
+async function ytTikHubAdaptiveFetch(videoId, url) {
+  const q = videoId ? 'video_id=' + encodeURIComponent(videoId) : 'video_url=' + encodeURIComponent(url);
+  let data = null, lastErr = null;
+  try { data = await tikhub('/api/v1/youtube/web_v2/get_video_streams?' + q); } catch (e) { lastErr = e; }
+  if (!data) { try { data = await tikhub('/api/v1/youtube/web_v2/get_video_streams_v2?' + q); } catch (e) { lastErr = e; } }
+  if (!data) { console.log('[yt-tikhub] streams fetch failed: ' + (lastErr ? (lastErr.message || '') : 'empty')); return null; }
+  const raw = [];
+  collectYtAdaptiveFormats(data, raw);
+  const byItag = new Map();
+  for (const f of raw) {
+    const prev = byItag.get(f.itag);
+    if (!prev || (!prev.url && f.url)
+      || (Boolean(prev.url) === Boolean(f.url) && (f.bitrate || 0) > (prev.bitrate || 0))) byItag.set(f.itag, f);
+  }
+  const formats = [...byItag.values()];
+  return formats.length ? { data, formats } : null;
+}
+// 对外入口（与 youtubeInnertubeStreams 同款签名）：返回归一清单或 null；
+// 原始载荷挂在清单的 .data 上，供解析入口取标题/作者，省一次付费调用。
+async function youtubeTikHubAdaptiveStreams(videoId) {
+  const r = await ytTikHubAdaptiveFetch(videoId, '');
+  if (!r) return null;
+  r.formats.data = r.data;
+  return r.formats;
+}
+// 按 itag 向 TikHub 签名接口换一条可播直链（与既有合成档签名同一取址法）；失败返回 ''
+async function ytTikHubSignUrl(videoId, itag) {
+  try {
+    const sd = await tikhub('/api/v1/youtube/web_v2/get_signed_stream_url?video_id=' + encodeURIComponent(videoId) + '&itag=' + encodeURIComponent(itag));
+    return deepFindUrl(sd) || '';
+  } catch { return ''; }
+}
+// TikHub 自适应解析入口：成功返回 {media, text}（形状与 Innertube 入口一致，视频走
+// 本站合流代理 + 官方封面）；任何失败返回 null，parse 层继续往下落 Innertube / 既有链。
+async function parseYouTubeViaTikHubAdaptive(url, tier) {
+  if (!FFMPEG_BIN || !TIKHUB_KEY) return null;
+  const vid = (String(url).match(/(?:v=|youtu\.be\/|shorts\/|embed\/|live\/)([\w-]{6,})/) || [])[1];
+  if (!vid) return null; // 社区帖子等链接抽不出视频 ID，不在这条路上（既有链会处理）
+  const formats = await youtubeTikHubAdaptiveStreams(vid);
+  if (!formats) { console.log('[yt-tikhub] no adaptive formats — falling back'); return null; }
+  // pickYtPair 只认带 url 的条目：签名条目先垫一个占位 url 进挑档视图（_src 指回原
+  // 条目），挑中后立刻换真址——占位串绝不进令牌、绝不被请求。
+  const view = formats.map(f => ({ ...f, url: f.url || ('sig:itag:' + f.itag), _src: f }));
+  const pick = pickYtPair(view, tier);
+  if (!pick) { console.log('[yt-tikhub] no pair for tier=' + tier + ' — falling back'); return null; }
+  const resolved = {};
+  for (const [kind, entry] of [['v', pick.video], ['a', pick.audio]]) {
+    const src = entry._src || entry;
+    let u = src.url || '';
+    if (!u) {
+      u = await ytTikHubSignUrl(vid, src.itag);
+      if (!u) { console.log('[yt-tikhub] sign failed for itag' + src.itag + ' — falling back'); return null; }
+    }
+    resolved[kind] = { src, url: u };
+  }
+  // 尾部可拉取性探针（与 Innertube 路同一道）：任一条探不过整条作废、落回下一级
+  const probes = await Promise.all([
+    ytProbeStream({ url: resolved.v.url, contentLength: resolved.v.src.contentLength }),
+    ytProbeStream({ url: resolved.a.url, contentLength: resolved.a.src.contentLength }),
+  ]);
+  let probeBad = false;
+  [resolved.v, resolved.a].forEach((r, i) => {
+    if (!probes[i].ok) {
+      probeBad = true;
+      console.log('[yt-tikhub] probe failed for itag' + r.src.itag + ' status ' + probes[i].status + (probes[i].err ? ' (' + probes[i].err + ')' : '') + ' — falling back');
+    }
+  });
+  if (probeBad) return null;
+  const t = ytProxySign({ videoId: vid, vItag: resolved.v.src.itag, aItag: resolved.a.src.itag, v: resolved.v.url, a: resolved.a.url, src: 'tikhub' });
+  const out = [{ url: SITE_BASE + '/api/yt-proxy?t=' + t, type: 'video' }];
+  // 封面与 Innertube 入口同规则：官方最高清封面优先（maxresdefault），占位小图按大小排除，再退 hqdefault
+  for (const q of ['maxresdefault', 'hqdefault']) {
+    try {
+      const cu = `https://i.ytimg.com/vi/${vid}/${q}.jpg`;
+      const cr = await fetch(cu, { headers: { 'User-Agent': 'Mozilla/5.0' } });
+      if (!cr.ok) continue;
+      const buf = Buffer.from(await cr.arrayBuffer());
+      if (buf.length > 8000) { out.push({ url: cu, type: 'image', role: 'cover' }); break; }
+    } catch {}
+  }
+  console.log('[yt-tikhub] tier=' + tier + ' pick v=itag' + resolved.v.src.itag + ' ' + resolved.v.src.width + 'x' + resolved.v.src.height + ' a=itag' + resolved.a.src.itag);
+  const text = makeText({ title: strFieldDeep(formats.data, ['title']), author: strFieldDeep(formats.data, ['author', 'channel_name', 'ownerChannelName']) }, url);
+  return { media: out, text };
 }
 
 async function parseViaSaver(url, farmat) {
@@ -2982,12 +3122,18 @@ async function parseMediaCore(url, farmat) {
     console.log('[parse] via=tikhub-big3 ok n=' + m.length, m.map(x => x.type + ':' + x.url.slice(0, 60)).join(' | '));
     return { media: m, text: r.text };
   };
-  // YouTube 高画质（2026-12-07 新增）：买家选 1080/2160 时先试 Innertube 分离流 + 本站
-  // 合流代理（1080 AVC / 2160 AV1，都是带声单文件）；任何失败直接落回下面的既有链
-  // （Saver 专用端点 → all-in-one → TikHub），行为与旧版一致。mp3 与 720 以下不走这条路。
+  // YouTube 高画质（2026-12-07 新增）：买家选 1080/2160 时先试分离流 + 本站合流代理
+  // （1080 AVC / 2160 AV1，都是带声单文件），顺序 TikHub 自适应流 → Innertube——
+  // Innertube 本地通但从 Render 出口不接管，故 TikHub 排前；任何失败直接落回下面的
+  // 既有链（Saver 专用端点 → all-in-one → TikHub 合成档），行为与旧版一致。
+  // mp3 与 720 以下不走这条路。
   if (/(youtube\.com|youtu\.be)/i.test(url)) {
     const fNorm = ['144', '240', '360', '480', '720', '1080', '1440', '2160', 'mp3'].includes(String(farmat)) ? String(farmat) : '1080';
     if (fNorm === '1080' || fNorm === '2160') {
+      try {
+        const r = await parseYouTubeViaTikHubAdaptive(url, fNorm);
+        if (r) { console.log('[parse] via=yt-tikhub ok n=' + r.media.length, r.media.map(x => x.type).join(',')); return r; }
+      } catch (e) { console.log('[parse] via=yt-tikhub FAIL', e.message || ''); }
       try {
         const r = await parseYouTubeViaInnertube(url, fNorm);
         if (r) { console.log('[parse] via=innertube ok n=' + r.media.length, r.media.map(x => x.type).join(',')); return r; }
@@ -3611,19 +3757,27 @@ function handleYtProxy(req, res, t) {
   const watchdog = setTimeout(() => { timedOut = true; try { ctl.abort(); } catch {} try { if (ff) ff.kill('SIGKILL'); } catch {} }, 600000);
   const fail = why => { clearTimeout(watchdog); finish(); send502(timedOut ? 'watchdog timeout (10min)' : why); };
   res.on('close', () => { if (!done) { try { ctl.abort(); } catch {} try { if (ff) ff.kill('SIGKILL'); } catch {} } });
-  // 重新铸址：按 itag 在新清单里找同一条流的新地址；计数在函数内统一管
+  // 重新铸址：按令牌来源（src）走对应路径拿同一 itag 的新地址——innertube 令牌重拉
+  // 播放器清单找同 itag，tikhub 令牌按 itag 重新向 TikHub 签名接口换址；计数在函数内统一管
   let remintV = 0, remintA = 0;
   async function remintUrl(kind) {
     if (kind === 'v' ? (remintV >= 1 || remintV + remintA >= 2) : (remintA >= 1 || remintV + remintA >= 2)) return '';
-    let fmts = null;
-    try { fmts = await youtubeInnertubeStreams(p.videoId); } catch {}
-    if (!fmts) return '';
     const want = kind === 'v' ? p.vItag : p.aItag;
-    const f = fmts.find(x => x.itag === want && x.url);
-    if (!f) return '';
+    let nu = '';
+    if (p.src === 'tikhub') {
+      nu = await ytTikHubSignUrl(p.videoId, want);
+    } else {
+      let fmts = null;
+      try { fmts = await youtubeInnertubeStreams(p.videoId); } catch {}
+      if (!fmts) return '';
+      const f = fmts.find(x => x.itag === want && x.url);
+      if (!f) return '';
+      nu = f.url;
+    }
+    if (!nu) return '';
     if (kind === 'v') remintV++; else remintA++;
-    console.log('[yt-proxy] remint ' + kind + ' itag=' + want + ' used v=' + remintV + ' a=' + remintA);
-    return f.url;
+    console.log('[yt-proxy] remint ' + kind + ' src=' + (p.src || 'innertube') + ' itag=' + want + ' used v=' + remintV + ' a=' + remintA);
+    return nu;
   }
   const CHUNK = 1 * 1024 * 1024;
   // 单块取流：整块缓冲，30 秒超时（含读完 body），失败最多重试 2 次（主控已中止时不重试）。
