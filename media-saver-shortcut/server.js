@@ -256,7 +256,7 @@ const PLATFORMS = [
   { id: 'snapchat', name: 'Snapchat', channel: '海外通道', hosts: /snapchat\.com/i },
   { id: 'likee', name: 'Likee', channel: '海外通道', hosts: /likee\.video/i },
   { id: 'douyin', name: '抖音', channel: '国内通道', hosts: /douyin\.com|iesdouyin\.com/i },
-  { id: 'xiaohongshu', name: '小红书', channel: '已关闭', hosts: /xiaohongshu\.com|xhslink\.com/i, off: true },
+  { id: 'xiaohongshu', name: '小红书', channel: '已关闭', hosts: /xiaohongshu\.com|xhslink\.com|xhslink\.cn|rednote\.com/i, off: true },
   { id: 'kuaishou', name: '快手', channel: '国内通道', hosts: /kuaishou\.com|gifshow\.com/i },
   { id: 'bilibili', name: 'Bilibili（仅标清）', channel: '国内通道', hosts: /bilibili\.com|b23\.tv/i },
   { id: 'weibo', name: '微博', channel: '国内通道', hosts: /weibo\.com|weibo\.cn/i },
@@ -1152,7 +1152,7 @@ async function parseViaSaver(url, farmat) {
 // ===== 国内解析通道（TikHub）：抖音/小红书/快手/B站/微博/西瓜/头条/皮皮虾/知乎/公众号，失败自动回落到免费解析 =====
 const TIKHUB_KEY = process.env.TIKHUB_KEY || '';
 const TIKHUB_BASE = process.env.TIKHUB_BASE || 'https://api.tikhub.io';
-const DOMESTIC_HOSTS = new RegExp(CN_HOST_SRC + '|xiaohongshu\\.com|xhslink\\.com', 'i');
+const DOMESTIC_HOSTS = new RegExp(CN_HOST_SRC + '|xiaohongshu\\.com|xhslink\\.com|xhslink\\.cn|rednote\\.com', 'i');
 // TikHub 的海外平台（Reddit/Lemon8/Telegram）：档位归属是海外（global），只是解析通道借 TikHub
 // Telegram 的 t.me 不在 CN_TIER_HOSTS 里，channelOfUrl 自动归 global——国内版卡会被档位拦截（与 Reddit/Lemon8 同）
 const TIKHUB_GLOBAL_HOSTS = /(reddit\.com|redd\.it|lemon8|t\.me|telegram\.me)/i;
@@ -1274,16 +1274,15 @@ function bytedanceAuthor(data) {
 
 // ===== 视频多档位（variants）：只用详情里已有的多档地址，单档平台不造假档位 =====
 // 档位标签：有高度用高度（如 1080P），没有就从档位名里找数字兜底
-function variantLabel(height, name) {
-  const h = Number(height) || 0;
-  if (h) return h + 'P';
-  const n = String(name || '');
-  const m = n.match(/(2160|1440|1080|720|540|480|360)/);
-  if (m) return m[1] + 'P';
-  if (/4k|uhd/i.test(n)) return '2160P';
-  if (/高清/.test(n)) return '高清';
-  if (/标清/.test(n)) return '标清';
-  return n ? n.slice(0, 12) : '视频';
+function variantLabel(width, height, name) {
+  // 以短边定档（竖屏视频短边才是大家熟悉的 720/1080/2160），配中文档名，买家一眼能懂
+  let s = 0;
+  const w = Number(width) || 0, h = Number(height) || 0;
+  if (w > 0 && h > 0) s = Math.min(w, h); else s = h || w;
+  if (!s && name) { const mm = String(name).match(/(\d{3,4})\s*p/i); if (mm) s = parseInt(mm[1], 10); }
+  if (!s) return '默认';
+  const tier = s >= 2000 ? '4K' : s >= 1300 ? '2K' : s >= 950 ? '超清' : s >= 650 ? '高清' : s >= 400 ? '标清' : '流畅';
+  return tier + ' ' + s + 'P';
 }
 
 // 多档列表统一处理：按 score（分辨率/码率）降序（稳定排序）、按 URL 去重；第一档与旧版选档结果一致
@@ -1301,7 +1300,11 @@ function sortedRenditions(rends) {
 function variantsFromRends(rends) {
   const s = sortedRenditions(rends);
   if (s.length < 2) return null;
-  return s.map(r => ({ label: variantLabel(r.height, r.name), url: r.url, width: Number(r.width) || 0, height: Number(r.height) || 0 }));
+  const all = s.map(r => ({ label: variantLabel(r.width, r.height, r.name), url: r.url, width: Number(r.width) || 0, height: Number(r.height) || 0 }));
+  // 同一高度抖音会给十几档不同码率，菜单里同名重复会让买家无从选：按标签去重，只留每档分数最高的一条（列表已按分数降序）
+  const seenL = new Set(); const out = [];
+  for (const v of all) { if (seenL.has(v.label)) continue; seenL.add(v.label); out.push(v); }
+  return out.length >= 2 ? out : null;
 }
 
 function extractDouyin(data) {
@@ -3081,7 +3084,7 @@ async function parseViaTikHub(url) {
     out = extractDouyin(data);
     if (!out.length) collectMedia(data, out);
     text = douyinText(data, url);
-  } else if (/(xiaohongshu\.com|xhslink\.com)/i.test(url)) {
+  } else if (/(xiaohongshu\.com|xhslink\.com|xhslink\.cn|rednote\.com)/i.test(url)) {
     const r = await parseXiaohongshu(url);
     out = r.media; text = r.text;
   } else if (/(kuaishou\.com|gifshow\.com)/i.test(url)) {
@@ -3232,7 +3235,7 @@ async function parseMediaCore(url, farmat) {
   if (!/^https?:\/\//i.test(url)) throw new Error('链接格式不对');
   // 不提供小红书解析（2026-11-30 用户决定）：其接口单价是其他国内平台的约 15 倍，
   // 在走任何付费通道之前直接拒绝，避免买家误贴被扣费；TikHub 的小红书解析代码保留但不会被走到
-  if (/xiaohongshu\.com|xhslink\.com/i.test(url)) throw new Error('暂不支持小红书链接');
+  if (/xiaohongshu\.com|xhslink\.com|xhslink\.cn|rednote\.com/i.test(url)) throw new Error('暂不支持小红书链接');
   // 直链媒体
   if (/\.(mp4|mov|m4v|webm|jpg|jpeg|png|webp|gif|heic)(\?|$)/i.test(url)) {
     const isVideo = /\.(mp4|mov|m4v|webm)(\?|$)/i.test(url);
@@ -4209,7 +4212,7 @@ const server = http.createServer(async (req, res) => {
       if (!v.card.activatedAt) { recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: false, ms: Date.now() - parseT0, error: '卡密尚未激活，请先激活' }); return json(res, 403, { ok: false, error: '卡密尚未激活，请先激活' }); }
       // 档位拦截：小红书拒绝优先（与 parseMedia 内一致）；再按卡档位判平台归属，越界直接拒绝，不调用任何解析通道（不花钱）
       const purl = purl0;
-      if (/xiaohongshu\.com|xhslink\.com/i.test(purl)) { recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: 'xiaohongshu', ok: false, ms: Date.now() - parseT0, error: '暂不支持小红书链接' }); return json(res, 422, { ok: false, error: '暂不支持小红书链接' }); }
+      if (/xiaohongshu\.com|xhslink\.com|xhslink\.cn|rednote\.com/i.test(purl)) { recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: 'xiaohongshu', ok: false, ms: Date.now() - parseT0, error: '暂不支持小红书链接' }); return json(res, 422, { ok: false, error: '暂不支持小红书链接' }); }
       const ctier = normTier(v.card.tier), cchan = channelOfUrl(purl);
       if (ctier === 'cn' && cchan === 'global') { recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: false, ms: Date.now() - parseT0, error: '该链接是海外平台，国内版不包含海外保存；升级通用版即可使用，可联系卖家补差价换卡' }); return json(res, 403, { ok: false, error: '该链接是海外平台，国内版不包含海外保存；升级通用版即可使用，可联系卖家补差价换卡' }); }
       if (ctier === 'global' && cchan === 'cn') { recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: false, ms: Date.now() - parseT0, error: '该链接是国内平台，海外版不包含国内保存；升级通用版即可使用，可联系卖家补差价换卡' }); return json(res, 403, { ok: false, error: '该链接是国内平台，海外版不包含国内保存；升级通用版即可使用，可联系卖家补差价换卡' }); }
