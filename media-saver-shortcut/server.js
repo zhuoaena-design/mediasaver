@@ -2712,6 +2712,114 @@ function igShortcodeToMediaId(code) {
   for (const ch of String(code)) { const v = alpha.indexOf(ch); if (v < 0) return ''; id = id * 64n + BigInt(v); }
   return id.toString();
 }
+// ---- IG 会话 phase 2（2026-12-08）：App 口味 + DASH 清单冲 1080p ----
+// 网页口味（x-ig-app-id 936619743392459 + 桌面 UA）实测 video_versions 封顶
+// 720p，与 TikHub 同顶。假设：同一 /media/{id}/info/ 接口换「手机 App」口味
+// （安卓 App ID 567067343352427 + IG 安卓 UA）会多返回 video_dash_manifest
+// （MPD XML 字符串），清单里才有 1080x1920 的分离轨——第三方工具拿 IG 1080p
+// 走的就是这条。两口味都查清单：清单最高视频轨面积超过渐进档（video_versions）
+// 最高面积时，改走本站 /api/ig-proxy 合流代理（与 bili/yt 代理同款：签名令牌 +
+// Node 分块取流喂 ffmpeg -c copy，不落盘、不转码）；清单缺席或不更高时行为与
+// phase 1 逐字节一致。phase 2 的任何失败只记日志回落，绝不抛进解析主流程。
+const IG_WEB_APP_ID = '936619743392459';
+const IG_APP_APP_ID = '567067343352427';
+const IG_WEB_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const IG_ANDROID_UA = 'Instagram 269.0.0.18.75 Android (33/13; 480dpi; 1080x2400; samsung; SM-G991B; o1s; exynos2100; en_US; 463215745)';
+// MPD 解析：零依赖正则。结构按 Period → AdaptationSet → Representation 三层走，
+// mimeType 可在 Representation 或 AdaptationSet 上，BaseURL 可在轨内、组内或
+// Period 内（就近继承）；URL 里的 &amp; 等 XML 实体必须还原。解析不出来返回
+// null，上层一律按「无 DASH」处理。
+function igXmlUnescape(s) {
+  return String(s).replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&#(\d+);/g, (m, n) => String.fromCharCode(Number(n))).replace(/&amp;/g, '&');
+}
+function igMpdAttr(tag, name) {
+  const m = String(tag).match(new RegExp('\\b' + name + '\\s*=\\s*"([^"]*)"')) || String(tag).match(new RegExp("\\b" + name + "\\s*=\\s*'([^']*)'"));
+  return m ? m[1] : '';
+}
+function igMpdBaseUrl(xml) {
+  const m = String(xml).match(/<BaseURL>([\s\S]*?)<\/BaseURL>/);
+  return m ? igXmlUnescape(m[1].trim()) : '';
+}
+function parseIgDashManifest(mpd) {
+  if (typeof mpd !== 'string' || mpd.indexOf('<MPD') < 0) return null;
+  const videos = [], audios = [];
+  const grabBlocks = (xml, tag) => {
+    const out = [];
+    const re = new RegExp('<' + tag + '(\\s[^>]*)?>([\\s\\S]*?)</' + tag + '>', 'g');
+    let m; while ((m = re.exec(xml))) out.push({ attrs: m[1] || '', body: m[2] });
+    return out;
+  };
+  const periods = grabBlocks(mpd, 'Period');
+  const periodList = periods.length ? periods : [{ attrs: '', body: mpd }];
+  for (const period of periodList) {
+    const periodBase = igMpdBaseUrl(period.body.split('<AdaptationSet')[0]);
+    const sets = grabBlocks(period.body, 'AdaptationSet');
+    const setList = sets.length ? sets : [{ attrs: '', body: period.body }];
+    for (const set of setList) {
+      const setBase = igMpdBaseUrl(set.body.split('<Representation')[0]) || periodBase;
+      const setMime = igMpdAttr(set.attrs, 'mimeType');
+      const repRe = /<Representation(\s[^]*?)\/>|<Representation(\s[^]*?)>([\s\S]*?)<\/Representation>/g;
+      let rm;
+      while ((rm = repRe.exec(set.body))) {
+        const attrs = rm[1] || rm[2] || '';
+        const body = rm[3] || '';
+        const mime = igMpdAttr(attrs, 'mimeType') || setMime;
+        const url = igMpdBaseUrl(body) || setBase;
+        if (!url || !/^https?:\/\//i.test(url)) continue;
+        const bw = Number(igMpdAttr(attrs, 'bandwidth')) || 0;
+        if (/^video\//i.test(mime)) videos.push({ url, width: Number(igMpdAttr(attrs, 'width')) || 0, height: Number(igMpdAttr(attrs, 'height')) || 0, bandwidth: bw, codecs: igMpdAttr(attrs, 'codecs') });
+        else if (/^audio\//i.test(mime)) audios.push({ url, bandwidth: bw, codecs: igMpdAttr(attrs, 'codecs') });
+      }
+    }
+  }
+  if (!videos.length && !audios.length) return null;
+  return { videos, audios };
+}
+// 清单挑选：视频按面积优先、同面积 AVC（iOS 原生兼容）→ HEVC → AV1 → 其它，
+// 再比码率；音频直接取最大码率（可缺省——无音频轨时代理只合视频一条）。
+function igDashPick(parsed) {
+  if (!parsed || !Array.isArray(parsed.videos) || !parsed.videos.length) return null;
+  const rank = c => /^avc1/i.test(c || '') ? 0 : /^(hev1|hvc1)/i.test(c || '') ? 1 : /^av01/i.test(c || '') ? 2 : 3;
+  const vids = [...parsed.videos].sort((a, b) => ((b.width * b.height) - (a.width * a.height)) || (rank(a.codecs) - rank(b.codecs)) || ((b.bandwidth || 0) - (a.bandwidth || 0)));
+  const v = vids[0];
+  if (!v || !(v.width > 0 && v.height > 0)) return null;
+  const auds = [...(parsed.audios || [])].sort((a, b) => (b.bandwidth || 0) - (a.bandwidth || 0));
+  return { v: v.url, a: auds.length ? auds[0].url : '', vw: v.width, vh: v.height, area: v.width * v.height };
+}
+// 单个 media 对象上的清单挑选。轮播帖直接跳过：清单挂在子条目上、形状未实测，
+// 保持既有轮播提取行为不动。
+function igNodeDashPick(node) {
+  if (!node || typeof node !== 'object') return null;
+  if (Array.isArray(node.carousel_media) && node.carousel_media.length) return null;
+  return igDashPick(parseIgDashManifest(node.video_dash_manifest));
+}
+// DASH 胜出条件：清单最高轨面积严格大于渐进档最高面积（同档不折腾代理）。
+function igDashWins(dashPick, progTopArea) {
+  return !!(dashPick && dashPick.area > (Number(progTopArea) || 0));
+}
+// ig-proxy 令牌：与 biliProxySign 同款 HMAC-SHA256 + base64url 载荷 + 2 小时有效
+// 期；差别仅在音频轨可为空串（清单无音频轨时只合视频），verify 相应放宽 a。
+function igProxySign(v, a) {
+  const payload = Buffer.from(JSON.stringify({ v, a: a || '', e: Date.now() + 2 * 3600 * 1000 }), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', proxySecret()).update(payload).digest('hex');
+  return payload + '.' + sig;
+}
+function igProxyVerify(t) {
+  try {
+    const parts = String(t || '').split('.');
+    if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+    const expect = crypto.createHmac('sha256', proxySecret()).update(parts[0]).digest('hex');
+    const got = Buffer.from(parts[1], 'utf8');
+    const want = Buffer.from(expect, 'utf8');
+    if (got.length !== want.length || !crypto.timingSafeEqual(got, want)) return null;
+    const p = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8'));
+    if (!p || typeof p.v !== 'string' || !/^https:\/\//i.test(p.v)) return null;
+    if (typeof p.a !== 'string' || (p.a && !/^https:\/\//i.test(p.a))) return null;
+    if (typeof p.e !== 'number' || !(p.e > Date.now())) return null;
+    return p;
+  } catch { return null; }
+}
+
 async function parseInstagramViaSession(url) {
   const cookie = process.env.IG_COOKIE || '';
   if (!cookie) throw new Error('IG 会话未配置');
@@ -2720,11 +2828,12 @@ async function parseInstagramViaSession(url) {
   const mediaId = igShortcodeToMediaId(cm[1]);
   if (!mediaId) throw new Error('IG 短码解码失败');
   const csrf = (cookie.match(/csrftoken=([^;]+)/) || [])[1] || '';
-  const r = await fetch('https://www.instagram.com/api/v1/media/' + mediaId + '/info/', {
+  const infoUrl = 'https://www.instagram.com/api/v1/media/' + mediaId + '/info/';
+  const r = await fetch(infoUrl, {
     headers: {
       'Cookie': cookie,
-      'x-ig-app-id': '936619743392459',
-      'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      'x-ig-app-id': IG_WEB_APP_ID,
+      'User-Agent': IG_WEB_UA,
       'Referer': 'https://www.instagram.com/',
       ...(csrf ? { 'x-csrftoken': csrf } : {}),
     },
@@ -2733,13 +2842,64 @@ async function parseInstagramViaSession(url) {
   const data = await r.json().catch(() => null);
   const node = data && Array.isArray(data.items) ? data.items[0] : null;
   if (!node) { console.log('[ig-session] no items in payload'); throw new Error('IG 会话通道没有返回帖子'); }
-  const out = [];
-  extractIgNode(node, out);
-  const seen = new Set(); const media = out.filter(x => x && x.url && !seen.has(x.url) && seen.add(x.url));
+  // phase 2：同一接口再走一遍 App 口味（安卓 App ID + IG 安卓 UA、同 Cookie/csrf）。
+  // 目的只有两个：它那份 video_versions 可能更高、它可能带 video_dash_manifest。
+  // 任何失败（状态码/无条目/网络错）只记日志，appNode 留 null，下方按网页口味走完。
+  let appNode = null;
+  try {
+    const ra = await fetch(infoUrl, {
+      headers: {
+        'Cookie': cookie,
+        'x-ig-app-id': IG_APP_APP_ID,
+        'User-Agent': IG_ANDROID_UA,
+        ...(csrf ? { 'x-csrftoken': csrf } : {}),
+      },
+    });
+    if (!ra.ok) console.log('[ig-session] app info status=' + ra.status);
+    else {
+      const da = await ra.json().catch(() => null);
+      appNode = da && Array.isArray(da.items) ? da.items[0] : null;
+      if (!appNode) console.log('[ig-session] app no items in payload');
+    }
+  } catch (e) { console.log('[ig-session] app flavour failed: ' + (e && e.message ? e.message : String(e)).slice(0, 120)); }
+  const topAreaOf = n => {
+    const vv2 = n && Array.isArray(n.video_versions) ? n.video_versions : [];
+    return vv2.reduce((mx, c) => Math.max(mx, (Number(c && c.width) || 0) * (Number(c && c.height) || 0)), 0);
+  };
+  // 渐进档来源：两口味谁的 video_versions 最高面积大就用谁提取；同分或 App 缺席
+  // 用网页口味（= phase 1 行为）。App 提取万一为空（档位有尺寸没直链等怪形状），
+  // 退回网页口味再提一次，绝不让 phase 2 把本来能成的解析弄失败。
+  let srcNode = node, progTop = topAreaOf(node);
+  if (appNode && topAreaOf(appNode) > progTop) { srcNode = appNode; progTop = topAreaOf(appNode); }
+  const extractDedup = n => {
+    const o = [];
+    extractIgNode(n, o);
+    const sn = new Set();
+    return o.filter(x => x && x.url && !sn.has(x.url) && sn.add(x.url));
+  };
+  let media = extractDedup(srcNode);
+  if (!media.length && srcNode !== node) media = extractDedup(node);
   if (!media.length) throw new Error('IG 会话通道没有返回媒体');
   const vv = Array.isArray(node.video_versions) ? node.video_versions : [];
   const topV = vv.reduce((mx, c) => Math.max(mx, (Number(c && c.width) || 0) * (Number(c && c.height) || 0)), 0);
   console.log('[ig-session] ok n=' + media.length + ' topVideoArea=' + topV + ' versions=' + vv.length);
+  // DASH 清单：两口味各查一次并记日志；胜出且 ffmpeg 可用时把视频项换成本站
+  // ig-proxy 合流链接（封面/文案仍用渐进档那份）。清单挑选/签名/代理全在 try 里，
+  // 任何异常都只记日志、保留渐进档结果。
+  const dashWeb = igNodeDashPick(node);
+  console.log('[ig-session] web dash=' + (dashWeb ? 'yes' : 'no') + ' dashTop=' + (dashWeb ? dashWeb.vw + 'x' + dashWeb.vh : '0x0'));
+  const dashApp = igNodeDashPick(appNode);
+  console.log('[ig-session] app dash=' + (dashApp ? 'yes' : 'no') + ' dashTop=' + (dashApp ? dashApp.vw + 'x' + dashApp.vh : '0x0'));
+  const dashPick = dashWeb && dashApp ? (dashApp.area > dashWeb.area ? dashApp : dashWeb) : (dashWeb || dashApp);
+  if (igDashWins(dashPick, progTop) && FFMPEG_BIN) {
+    try {
+      const vi = media.findIndex(m => m.type === 'video');
+      if (vi >= 0) {
+        media[vi] = { ...media[vi], url: SITE_BASE + '/api/ig-proxy?t=' + igProxySign(dashPick.v, dashPick.a || '') };
+        console.log('[ig-session] dash wins ' + dashPick.vw + 'x' + dashPick.vh + ' over progressive top area=' + progTop + ' — serving via ig-proxy (audio=' + (dashPick.a ? 'yes' : 'no') + ')');
+      }
+    } catch (e) { console.log('[ig-session] dash proxy setup failed: ' + (e && e.message ? e.message : String(e)).slice(0, 120)); }
+  }
   const cap = node.caption && typeof node.caption === 'object' ? node.caption.text : '';
   const usr = node.user && typeof node.user === 'object' ? node.user : null;
   const text = makeText({ body: typeof cap === 'string' ? cap : '', author: usr ? (usr.username || usr.full_name || '') : '' }, url);
@@ -3256,8 +3416,8 @@ function probeReferer(u) {
 
 async function verifyMedia(media) {
   const check = async (m) => {
-    // 本站 B站合流代理链接不能探测：一探就会白白启动一次 ffmpeg 合流，直接放行
-    if (m && typeof m.url === 'string' && m.url.includes('/api/bili-proxy?')) return true;
+    // 本站合流代理链接不能探测：一探就会白白启动一次 ffmpeg 合流，直接放行
+    if (m && typeof m.url === 'string' && (m.url.includes('/api/bili-proxy?') || m.url.includes('/api/ig-proxy?'))) return true;
     try {
       const ctl = new AbortController();
       const to = setTimeout(() => ctl.abort(), 8000);
@@ -4146,6 +4306,149 @@ function handleBiliProxy(req, res, t) {
   })().catch(e => { try { fail('internal error: ' + emsg(e)); } catch {} });
 }
 
+// ===== Instagram DASH 分离流合流代理：与 /api/bili-proxy 同款骨架（签名令牌、
+// 并发上限 3、首字节门、10 分钟看门狗、客户端断开杀进程、诊断版 502、音频先落
+// 临时文件、视频分块 Range 取流灌 stdin、ffmpeg 只见管道+本地文件永不碰网络），
+// 差别只有两处：① 取流走 IG CDN：带 IG_COOKIE + IG 安卓 UA，不需要 Referer；
+// ② 音频轨可缺省（清单无音频轨时令牌 a 为空串）——此时单输入只合视频一条。
+let igRemuxActive = 0;
+function handleIgProxy(req, res, t) {
+  const p = igProxyVerify(t);
+  if (!p) { res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('forbidden'); }
+  // 诊断版 502 与 bili-proxy 同格式：remux failed [<diag>] 且 <600 字
+  let errBuf = '', spawnErr = '', exitInfo = '', timedOut = false, responded = false;
+  const send502 = why => {
+    if (responded) return; responded = true;
+    const parts = ['bin=' + (FFMPEG_BIN || 'none')];
+    if (why) parts.push(why);
+    if (spawnErr) parts.push('spawn: ' + spawnErr);
+    if (exitInfo) parts.push(exitInfo);
+    const tail = errBuf.replace(/\s+/g, ' ').trim().slice(-200);
+    if (tail) parts.push('stderr: ' + tail);
+    let body = 'remux failed [' + parts.join(' | ') + ']';
+    if (body.length > 580) body = body.slice(0, 580);
+    console.log('[ig-proxy] ' + body);
+    if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
+    try { res.end(body); } catch {}
+  };
+  if (!FFMPEG_BIN) return send502('no usable ffmpeg on this host');
+  if (igRemuxActive >= 3) { res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('busy, retry later'); }
+  igRemuxActive++;
+  const cookie = process.env.IG_COOKIE || '';
+  const os = require('os');
+  const { Readable, Transform } = require('stream');
+  const { pipeline } = require('stream/promises');
+  const { once } = require('events');
+  const fetchHeaders = { 'User-Agent': IG_ANDROID_UA };
+  if (cookie) fetchHeaders['Cookie'] = cookie;
+  const emsg = e => {
+    let m = e && e.message ? e.message : String(e);
+    if (e && e.cause && e.cause.message) m += ' (' + e.cause.message + ')';
+    return m.slice(0, 180);
+  };
+  let ff = null;
+  let sent = false, done = false;
+  let tmpAudio = '', failWhy = '';
+  const ctl = new AbortController();
+  const cleanupTmp = () => { if (tmpAudio) { const f = tmpAudio; tmpAudio = ''; fs.unlink(f, () => {}); } };
+  const finish = () => { if (!done) { done = true; igRemuxActive--; cleanupTmp(); } };
+  const watchdog = setTimeout(() => { timedOut = true; try { ctl.abort(); } catch {} try { if (ff) ff.kill('SIGKILL'); } catch {} }, 600000);
+  const fail = why => { clearTimeout(watchdog); finish(); send502(timedOut ? 'watchdog timeout (10min)' : why); };
+  res.on('close', () => { if (!done) { try { ctl.abort(); } catch {} try { if (ff) ff.kill('SIGKILL'); } catch {} } });
+  // 分块 Range 取流：与 bili-proxy 同款（逐块 206 校验 Content-Range 连续性；
+  // 上游不认 Range 回 200 时只接受第一块整段直吐；416 越尾 = 正常结束）。
+  const CHUNK = 8 * 1024 * 1024;
+  async function* fetchChunks(url) {
+    let start = 0, total = -1;
+    for (;;) {
+      const r = await fetch(url, { headers: { ...fetchHeaders, 'Range': 'bytes=' + start + '-' + (start + CHUNK - 1) }, signal: ctl.signal });
+      if (r.status === 200 && start === 0 && r.body) { yield* Readable.fromWeb(r.body); return; }
+      if (r.status === 416 && start > 0) return; // 已越过文件尾 = 正常结束（无总量信息时）
+      if (r.status !== 206 || !r.body) throw new Error('fetch HTTP ' + r.status + ' @' + start);
+      const m = (r.headers.get('content-range') || '').match(/bytes (\d+)-(\d+)\/(\d+)/);
+      if (m) { if (Number(m[1]) !== start) throw new Error('range mismatch @' + start); total = Number(m[3]); }
+      let got = 0;
+      for await (const c of Readable.fromWeb(r.body)) { got += c.length; yield c; }
+      if (got === 0) throw new Error('empty chunk @' + start);
+      start += got;
+      if (total >= 0 && start >= total) return;
+      if (total < 0 && got < CHUNK) return; // 无总量信息：短块即最后一块
+    }
+  }
+  (async () => {
+    // 第一步（仅有音频轨时）：音频完整下载到临时文件（与 bili-proxy 同款上限 80MB）
+    if (p.a) {
+      tmpAudio = path.join(os.tmpdir(), 'ig-audio-' + process.pid + '-' + Date.now() + '-' + crypto.randomBytes(6).toString('hex') + '.m4a');
+      try {
+        let n = 0;
+        const counter = new Transform({ transform(chunk, enc, cb) { n += chunk.length; if (n > 80 * 1024 * 1024) cb(new Error('audio exceeds 80MB')); else cb(null, chunk); } });
+        await pipeline(Readable.from(fetchChunks(p.a)), counter, fs.createWriteStream(tmpAudio));
+      } catch (e) {
+        return fail('audio download failed: ' + emsg(e));
+      }
+      if (done) return; // 保险：下载期间已收尾就不再往下走
+    }
+    // 第二步：视频先取到第一块（上游活着、区间正常）再 spawn，之后逐块灌 stdin
+    const vgen = fetchChunks(p.v);
+    let first;
+    try {
+      first = await vgen.next();
+      if (first.done) throw new Error('empty video stream');
+    } catch (e) {
+      return fail('video fetch failed: ' + emsg(e));
+    }
+    const ffArgs = ['-hide_banner', '-loglevel', 'error', '-i', 'pipe:0'];
+    if (p.a) ffArgs.push('-i', tmpAudio);
+    ffArgs.push('-map', '0:v:0');
+    if (p.a) ffArgs.push('-map', '1:a:0');
+    ffArgs.push('-c', 'copy', '-f', 'mp4', '-movflags', 'frag_keyframe+empty_moov+default_base_moof', 'pipe:1');
+    try {
+      ff = spawn(FFMPEG_BIN, ffArgs);
+    } catch (e) {
+      clearTimeout(watchdog); finish();
+      spawnErr = e && e.message ? e.message : String(e);
+      try { ctl.abort(); } catch {}
+      return send502('spawn threw synchronously');
+    }
+    ff.stdout.on('data', chunk => {
+      if (!sent) { sent = true; res.writeHead(200, { 'Content-Type': 'video/mp4', 'Cache-Control': 'no-store' }); }
+      if (!res.write(chunk)) { ff.stdout.pause(); res.once('drain', () => { try { ff.stdout.resume(); } catch {} }); }
+    });
+    ff.stderr.on('data', d => { errBuf = (errBuf + d.toString()).slice(-2048); });
+    ff.stdin.on('error', () => {}); // ffmpeg 先死时 stdin 会 EPIPE：忽略，统一由 close 事件出诊断
+    ff.on('error', err => {
+      clearTimeout(watchdog); finish();
+      spawnErr = err && err.message ? err.message : String(err);
+      try { ctl.abort(); } catch {}
+      if (!sent && !res.headersSent) send502('spawn error event');
+      else { console.log('[ig-proxy] ffmpeg error after bytes sent: ' + spawnErr); try { res.destroy(); } catch {} }
+    });
+    ff.on('close', (code, signal) => {
+      clearTimeout(watchdog); finish();
+      exitInfo = 'exit=' + code + (signal ? ' signal=' + signal : '');
+      if (!sent) send502(failWhy || (timedOut ? 'watchdog timeout (10min)' : 'ffmpeg exited before first byte'));
+      else { try { res.end(); } catch {} }
+    });
+    (async () => {
+      try {
+        let cur = first;
+        while (!cur.done) {
+          if (cur.value && cur.value.length) { if (!ff.stdin.write(cur.value)) await once(ff.stdin, 'drain'); }
+          cur = await vgen.next();
+        }
+        try { ff.stdin.end(); } catch {}
+      } catch (e) {
+        // 视频流中途出错：还没吐字节就杀掉 ffmpeg，让 close 事件带着 failWhy 出诊断
+        // 502；已经在吐字节了只能断流收尾。ffmpeg 自己先死引发的 EPIPE / premature
+        // close 不算取流失败，不写 failWhy——让 close 事件按退出码/信号报真实死因。
+        const m = e && e.message ? e.message : String(e);
+        if (!/EPIPE|ERR_STREAM_PREMATURE_CLOSE/.test(m)) failWhy = 'video stream error: ' + emsg(e);
+        try { if (ff) ff.kill('SIGKILL'); } catch {}
+      }
+    })();
+  })().catch(e => { try { fail('internal error: ' + emsg(e)); } catch {} });
+}
+
 // ===== YouTube 分离流合流代理：与 /api/bili-proxy 同款骨架（签名令牌、并发上限 3、
 // 首字节门、10 分钟看门狗、客户端断开杀进程、诊断版 502），差别只有三处：
 // ① 取流走 googlevideo：普通浏览器 UA，不需要 Cookie/Referer，fetch 自动跟随重定向；
@@ -4380,6 +4683,8 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && u.pathname === '/api/bili-proxy') return handleBiliProxy(req, res, u.searchParams.get('t'));
     // YouTube 分离流合流代理（同款：签名令牌即凭证，无需卡密）
     if (req.method === 'GET' && u.pathname === '/api/yt-proxy') return handleYtProxy(req, res, u.searchParams.get('t'));
+    // Instagram DASH 分离流合流代理（同款：签名令牌即凭证，无需卡密）
+    if (req.method === 'GET' && u.pathname === '/api/ig-proxy') return handleIgProxy(req, res, u.searchParams.get('t'));
     const buyM = u.pathname.match(/^\/buy\/([A-Za-z0-9-]+)$/);
     if (req.method === 'GET' && buyM) {
       normalizeData();
