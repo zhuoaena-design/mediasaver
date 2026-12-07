@@ -3228,40 +3228,125 @@ function handleBiliProxy(req, res, t) {
   if (biliRemuxActive >= 3) { res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('busy, retry later'); }
   biliRemuxActive++;
   const cookie = process.env.BILI_COOKIE || '';
-  const hdr = 'Referer: https://www.bilibili.com/\r\nUser-Agent: ' + BILI_UA + '\r\n' + (cookie ? 'Cookie: ' + cookie + '\r\n' : '');
+  // ===== proxy v2（2026-12-07 深夜重构）：静态版 ffmpeg 一打开网络输入就 SIGSEGV
+  // （Render 线上与本地 VM 双双实测复现；同一二进制跑 -version、读本地文件、读管道
+  // 都正常，系统 ffmpeg 读网络也正常——是静态二进制自己的网络栈在作怪）。改成
+  // ffmpeg 永不碰网络：Node 用 fetch 取流（请求头与 v1 传给 ffmpeg 的 -headers 一致）
+  // ——音频先完整下到临时文件（上限 ~80MB，超限中止报错），视频先取到第一块确认
+  // 上游活着再 spawn，之后逐块灌进 ffmpeg 的 stdin；ffmpeg 只见 pipe:0 + 本地文件。
+  // 取流必须用分块 Range（每块 8MiB）：B站 CDN 对不带 Range 的整段 GET 回风控页
+  // （本地实测 567），Akamai 镜像对 bytes=0- 和超大区间回 403，只有有界分块区间在
+  // 两家 CDN 上都稳定 206（本地逐项实测）。令牌、并发上限、首字节门、10 分钟看门
+  // 狗、客户端断开杀进程、诊断版 502 全部沿用 v1；临时文件请求收尾时必删。
+  const os = require('os');
+  const { Readable, Transform } = require('stream');
+  const { pipeline } = require('stream/promises');
+  const { once } = require('events');
+  const fetchHeaders = { 'Referer': 'https://www.bilibili.com/', 'User-Agent': BILI_UA };
+  if (cookie) fetchHeaders['Cookie'] = cookie;
+  const emsg = e => {
+    let m = e && e.message ? e.message : String(e);
+    if (e && e.cause && e.cause.message) m += ' (' + e.cause.message + ')';
+    return m.slice(0, 180);
+  };
   let ff = null;
   let sent = false, done = false;
-  const finish = () => { if (!done) { done = true; biliRemuxActive--; } };
-  const watchdog = setTimeout(() => { timedOut = true; try { if (ff) ff.kill('SIGKILL'); } catch {} }, 600000);
-  try {
-    ff = spawn(FFMPEG_BIN, ['-hide_banner', '-loglevel', 'error',
-      '-headers', hdr, '-i', p.v,
-      '-headers', hdr, '-i', p.a,
-      '-map', '0:v:0', '-map', '1:a:0', '-c', 'copy',
-      '-f', 'mp4', '-movflags', 'frag_keyframe+empty_moov+default_base_moof', 'pipe:1']);
-  } catch (e) {
-    clearTimeout(watchdog); finish();
-    spawnErr = e && e.message ? e.message : String(e);
-    return send502('spawn threw synchronously');
+  let tmpAudio = '', failWhy = '';
+  const ctl = new AbortController();
+  const cleanupTmp = () => { if (tmpAudio) { const f = tmpAudio; tmpAudio = ''; fs.unlink(f, () => {}); } };
+  const finish = () => { if (!done) { done = true; biliRemuxActive--; cleanupTmp(); } };
+  const watchdog = setTimeout(() => { timedOut = true; try { ctl.abort(); } catch {} try { if (ff) ff.kill('SIGKILL'); } catch {} }, 600000);
+  const fail = why => { clearTimeout(watchdog); finish(); send502(timedOut ? 'watchdog timeout (10min)' : why); };
+  res.on('close', () => { if (!done) { try { ctl.abort(); } catch {} try { if (ff) ff.kill('SIGKILL'); } catch {} } });
+  // 分块 Range 取流：逐块 206 校验 Content-Range 连续性；上游不认 Range 回 200 时
+  // 只接受第一块（整段直吐）。任何一块失败都抛错，由调用方收敛成诊断 502。
+  const CHUNK = 8 * 1024 * 1024;
+  async function* fetchChunks(url) {
+    let start = 0, total = -1;
+    for (;;) {
+      const r = await fetch(url, { headers: { ...fetchHeaders, 'Range': 'bytes=' + start + '-' + (start + CHUNK - 1) }, signal: ctl.signal });
+      if (r.status === 200 && start === 0 && r.body) { yield* Readable.fromWeb(r.body); return; }
+      if (r.status === 416 && start > 0) return; // 已越过文件尾 = 正常结束（无总量信息时）
+      if (r.status !== 206 || !r.body) throw new Error('fetch HTTP ' + r.status + ' @' + start);
+      const m = (r.headers.get('content-range') || '').match(/bytes (\d+)-(\d+)\/(\d+)/);
+      if (m) { if (Number(m[1]) !== start) throw new Error('range mismatch @' + start); total = Number(m[3]); }
+      let got = 0;
+      for await (const c of Readable.fromWeb(r.body)) { got += c.length; yield c; }
+      if (got === 0) throw new Error('empty chunk @' + start);
+      start += got;
+      if (total >= 0 && start >= total) return;
+      if (total < 0 && got < CHUNK) return; // 无总量信息：短块即最后一块
+    }
   }
-  ff.stdout.on('data', chunk => {
-    if (!sent) { sent = true; res.writeHead(200, { 'Content-Type': 'video/mp4', 'Cache-Control': 'no-store' }); }
-    if (!res.write(chunk)) { ff.stdout.pause(); res.once('drain', () => { try { ff.stdout.resume(); } catch {} }); }
-  });
-  ff.stderr.on('data', d => { errBuf = (errBuf + d.toString()).slice(-2048); });
-  ff.on('error', err => {
-    clearTimeout(watchdog); finish();
-    spawnErr = err && err.message ? err.message : String(err);
-    if (!sent && !res.headersSent) send502('spawn error event');
-    else { console.log('[bili-proxy] ffmpeg error after bytes sent: ' + spawnErr); try { res.destroy(); } catch {} }
-  });
-  ff.on('close', (code, signal) => {
-    clearTimeout(watchdog); finish();
-    exitInfo = 'exit=' + code + (signal ? ' signal=' + signal : '');
-    if (!sent) send502(timedOut ? 'watchdog timeout (10min)' : 'ffmpeg exited before first byte');
-    else { try { res.end(); } catch {} }
-  });
-  res.on('close', () => { if (!done) { try { ff.kill('SIGKILL'); } catch {} } });
+  (async () => {
+    // 第一步：音频完整下载到临时文件（静态 ffmpeg 读本地文件是稳的，读网络必崩）
+    tmpAudio = path.join(os.tmpdir(), 'bili-audio-' + process.pid + '-' + Date.now() + '-' + crypto.randomBytes(6).toString('hex') + '.m4a');
+    try {
+      let n = 0;
+      const counter = new Transform({ transform(chunk, enc, cb) { n += chunk.length; if (n > 80 * 1024 * 1024) cb(new Error('audio exceeds 80MB')); else cb(null, chunk); } });
+      await pipeline(Readable.from(fetchChunks(p.a)), counter, fs.createWriteStream(tmpAudio));
+    } catch (e) {
+      return fail('audio download failed: ' + emsg(e));
+    }
+    if (done) return; // 保险：下载期间已收尾就不再往下走
+    // 第二步：视频先取到第一块（上游活着、区间正常）再 spawn，之后逐块灌 stdin，
+    // 每块都等 drain，背压不积压。
+    const vgen = fetchChunks(p.v);
+    let first;
+    try {
+      first = await vgen.next();
+      if (first.done) throw new Error('empty video stream');
+    } catch (e) {
+      return fail('video fetch failed: ' + emsg(e));
+    }
+    try {
+      ff = spawn(FFMPEG_BIN, ['-hide_banner', '-loglevel', 'error',
+        '-i', 'pipe:0', '-i', tmpAudio,
+        '-map', '0:v:0', '-map', '1:a:0', '-c', 'copy',
+        '-f', 'mp4', '-movflags', 'frag_keyframe+empty_moov+default_base_moof', 'pipe:1']);
+    } catch (e) {
+      clearTimeout(watchdog); finish();
+      spawnErr = e && e.message ? e.message : String(e);
+      try { ctl.abort(); } catch {}
+      return send502('spawn threw synchronously');
+    }
+    ff.stdout.on('data', chunk => {
+      if (!sent) { sent = true; res.writeHead(200, { 'Content-Type': 'video/mp4', 'Cache-Control': 'no-store' }); }
+      if (!res.write(chunk)) { ff.stdout.pause(); res.once('drain', () => { try { ff.stdout.resume(); } catch {} }); }
+    });
+    ff.stderr.on('data', d => { errBuf = (errBuf + d.toString()).slice(-2048); });
+    ff.stdin.on('error', () => {}); // ffmpeg 先死时 stdin 会 EPIPE：忽略，统一由 close 事件出诊断
+    ff.on('error', err => {
+      clearTimeout(watchdog); finish();
+      spawnErr = err && err.message ? err.message : String(err);
+      try { ctl.abort(); } catch {}
+      if (!sent && !res.headersSent) send502('spawn error event');
+      else { console.log('[bili-proxy] ffmpeg error after bytes sent: ' + spawnErr); try { res.destroy(); } catch {} }
+    });
+    ff.on('close', (code, signal) => {
+      clearTimeout(watchdog); finish();
+      exitInfo = 'exit=' + code + (signal ? ' signal=' + signal : '');
+      if (!sent) send502(failWhy || (timedOut ? 'watchdog timeout (10min)' : 'ffmpeg exited before first byte'));
+      else { try { res.end(); } catch {} }
+    });
+    (async () => {
+      try {
+        let cur = first;
+        while (!cur.done) {
+          if (cur.value && cur.value.length) { if (!ff.stdin.write(cur.value)) await once(ff.stdin, 'drain'); }
+          cur = await vgen.next();
+        }
+        try { ff.stdin.end(); } catch {}
+      } catch (e) {
+        // 视频流中途出错：还没吐字节就杀掉 ffmpeg，让 close 事件带着 failWhy 出诊断
+        // 502；已经在吐字节了只能断流收尾。ffmpeg 自己先死引发的 EPIPE / premature
+        // close 不算取流失败，不写 failWhy——让 close 事件按退出码/信号报真实死因。
+        const m = e && e.message ? e.message : String(e);
+        if (!/EPIPE|ERR_STREAM_PREMATURE_CLOSE/.test(m)) failWhy = 'video stream error: ' + emsg(e);
+        try { if (ff) ff.kill('SIGKILL'); } catch {}
+      }
+    })();
+  })().catch(e => { try { fail('internal error: ' + emsg(e)); } catch {} });
 }
 
 const server = http.createServer(async (req, res) => {
@@ -3471,63 +3556,6 @@ const server = http.createServer(async (req, res) => {
       }
       saveData(data);
       return json(res, 200, { ok: true, message: '已收到反馈，卖家会尽快处理' });
-    }
-    if (req.method === 'POST' && u.pathname === '/api/raw-ig2') {
-      // TEMP 调试路由（IG 1080p 档位调查）：验卡 + 口令；调查完即删
-      const b = await readBody(req); const v = validateCard(b, clientIpOf(req));
-      if (v.error || b.k !== 'dbg-1216') return json(res, 404, { ok: false });
-      const url = String(b.url || '');
-      const digest = (root) => {
-        const versions = [], dims = []; let dash = false;
-        const walk = (n, d) => {
-          if (!n || d > 12) return;
-          if (Array.isArray(n)) { n.forEach(x => walk(x, d + 1)); return; }
-          if (typeof n === 'object') {
-            for (const [k, val] of Object.entries(n)) {
-              if (k === 'video_versions' && Array.isArray(val)) versions.push(val.map(c => (c && c.width) + 'x' + (c && c.height)));
-              if (/dash/i.test(k) && typeof val === 'string' && val.length > 50) dash = true;
-              if ((k === 'url' || k === 'src') && typeof val === 'string' && n.width && n.height) dims.push(n.width + 'x' + n.height);
-              walk(val, d + 1);
-            }
-          }
-        };
-        walk(root, 0);
-        return { versions: versions.slice(0, 6), dims: [...new Set(dims)].slice(0, 40), dashManifest: dash };
-      };
-      let th = null, sv = null, thErr = '', svErr = '';
-      try { th = digest(await tikhub('/api/v1/instagram/v2/fetch_post_info?code_or_url=' + encodeURIComponent(url))); } catch (e) { thErr = String((e && e.message) || e).slice(0, 200); }
-      try {
-        const r = await fetch(`${SAVER_BASE}/api/all-in-one-downloader-api?url=${encodeURIComponent(url)}`, { headers: { 'x-api-key': SAVER_KEY, 'Accept': 'application/json' } });
-        sv = digest(await r.json());
-      } catch (e) { svErr = String((e && e.message) || e).slice(0, 200); }
-      return json(res, 200, { ok: true, tikhub: th, tikhubErr: thErr, saver: sv, saverErr: svErr });
-    }
-    if (req.method === 'POST' && u.pathname === '/api/raw-tg') {
-      // TEMP 调试路由（Telegram 嵌入页兜底在 Render 上不生效调查）：验卡 + 口令，门禁与 /api/raw-ig2 完全一致；调查完即删。
-      // 两种嵌入页形态各抓一次，只回状态码/HTML 长度/有无视频/视频主机名——绝不回带 token 的完整文件地址。
-      const b = await readBody(req); const v = validateCard(b, clientIpOf(req));
-      if (v.error || b.k !== 'dbg-1216') return json(res, 404, { ok: false });
-      const url = String(b.url || '');
-      const m = url.match(/(?:t\.me|telegram\.me)\/(?:s\/)?([^/?#\s]+)\/(\d+)/i);
-      if (!m) return json(res, 200, { ok: false, error: 'not a t.me post link' });
-      const probe = async (form) => {
-        const r = { status: 0, htmlLen: 0, hasVideo: false, videoHost: '', err: '' };
-        try {
-          const er = await fetch('https://t.me/' + encodeURIComponent(m[1]) + '/' + encodeURIComponent(m[2]) + form, {
-            headers: { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15' },
-            redirect: 'follow',
-          });
-          r.status = er.status;
-          const html = await er.text();
-          r.htmlLen = html.length;
-          const vm = html.match(/<video[^>]+src="([^"]+)"/i);
-          if (vm) { r.hasVideo = true; try { r.videoHost = new URL(vm[1].replace(/&amp;/g, '&')).host; } catch {} }
-        } catch (e) { r.err = String((e && e.message) || e).slice(0, 200); }
-        return r;
-      };
-      const tme = await probe('?embed=1&mode=tme');
-      const plain = await probe('?embed=1');
-      return json(res, 200, { ok: true, tme, plain });
     }
     // admin
     if (req.method === 'POST' && u.pathname === '/api/admin/login') {
