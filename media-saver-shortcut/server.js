@@ -3186,7 +3186,7 @@ const server = http.createServer(async (req, res) => {
         const r = await parseMedia(String(b.url || ''), String(b.farmat || ''));
         v.card.useCount++; v.card.lastUsedAt = new Date().toISOString(); saveData(data);
         recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: true, ms: Date.now() - parseT0 });
-        const resp = { ok: true, media: r.media, daysLeft: daysLeftOf(v.card), expiresAt: v.card.expiresAt };
+        const resp = { ok: true, media: r.media, platform: pPlat, daysLeft: daysLeftOf(v.card), expiresAt: v.card.expiresAt };
         if (r.text) resp.text = r.text; // 帖子正文（备忘录备份用）：没正文就不带这个字段，老版指令无感
         return json(res, 200, resp);
       } catch (e) {
