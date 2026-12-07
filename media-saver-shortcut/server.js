@@ -4118,6 +4118,52 @@ const server = http.createServer(async (req, res) => {
       saveData(data);
       return json(res, 200, { ok: true, message: '已收到反馈，卖家会尽快处理' });
     }
+    if (req.method === 'POST' && u.pathname === '/api/raw-yt3') {
+      // TEMP 调试路由（YouTube TikHub 自适应格式调查）：验卡 + 口令，门禁与已删的 /api/raw-ig2 完全一致；调查完即删。
+      // 线上日志显示 collectYtAdaptiveFormats 在真实 get_video_streams 载荷上收不到自适应条目——先量结构再修，不猜。
+      // 只回两个端点返回的「结构摘要」：键名、数组路径/长度、首元素键名/itag/有无 url/有无签名字段；
+      // 绝不回任何媒体地址、签名值或 token。注意 tikhub() 已拆信封，摘要对象就是解析代码实际消费的那一层。
+      const b = await readBody(req); const v = validateCard(b, clientIpOf(req));
+      if (v.error || b.k !== 'dbg-1216') return json(res, 404, { ok: false });
+      const urlIn = String(b.url || '');
+      const vid = (urlIn.match(/(?:v=|youtu\.be\/|shorts\/|embed\/|live\/)([\w-]{6,})/) || [])[1]
+        || (/^[\w-]{6,}$/.test(urlIn.trim()) ? urlIn.trim() : '');
+      if (!vid && !urlIn) return json(res, 200, { ok: false, error: 'missing url' });
+      const q = vid ? 'video_id=' + encodeURIComponent(vid) : 'video_url=' + encodeURIComponent(urlIn);
+      const ytDigest = (root) => {
+        const dig = { err: '', httpOk: true, topKeys: [], dataKeys: [], arrays: {}, adaptiveKeyPresent: false };
+        if (!root || typeof root !== 'object') return dig;
+        dig.topKeys = Object.keys(root).slice(0, 30);
+        if (root.data && typeof root.data === 'object' && !Array.isArray(root.data)) dig.dataKeys = Object.keys(root.data).slice(0, 30);
+        const keyHit = (o) => !!o && typeof o === 'object' && (Object.prototype.hasOwnProperty.call(o, 'adaptive_formats') || Object.prototype.hasOwnProperty.call(o, 'adaptiveFormats'));
+        dig.adaptiveKeyPresent = keyHit(root) || Object.values(root).some(keyHit);
+        const walk = (node, pth, depth) => {
+          if (!node || typeof node !== 'object' || depth > 3) return;
+          if (Array.isArray(node)) {
+            const f = node[0];
+            if (f && typeof f === 'object' && Object.keys(dig.arrays).length < 20) {
+              dig.arrays[pth || '(root)'] = {
+                len: node.length,
+                firstKeys: Object.keys(f).slice(0, 30),
+                firstItag: (f.itag === undefined || f.itag === null) ? null : ((typeof f.itag === 'number' || typeof f.itag === 'string') ? f.itag : String(f.itag).slice(0, 30)),
+                firstHasUrl: typeof f.url === 'string' && f.url.length > 0,
+                firstHasSig: !!(f.has_signature || f.signatureCipher || f.signature_cipher),
+              };
+            }
+            return;
+          }
+          if (depth === 3) return;
+          for (const [k, val] of Object.entries(node)) walk(val, pth ? pth + '.' + k : k, depth + 1);
+        };
+        walk(root, '', 0);
+        return dig;
+      };
+      const ytDigestErr = (e) => ({ err: String((e && e.message) || e).slice(0, 200), httpOk: false, topKeys: [], dataKeys: [], arrays: {}, adaptiveKeyPresent: false });
+      let dA = null, dB = null;
+      try { dA = ytDigest(await tikhub('/api/v1/youtube/web_v2/get_video_streams?' + q)); } catch (e) { dA = ytDigestErr(e); }
+      try { dB = ytDigest(await tikhub('/api/v1/youtube/web_v2/get_video_streams_v2?' + q)); } catch (e) { dB = ytDigestErr(e); }
+      return json(res, 200, { ok: true, streams: dA, streamsV2: dB });
+    }
     // admin
     if (req.method === 'POST' && u.pathname === '/api/admin/login') {
       const b = await readBody(req);
