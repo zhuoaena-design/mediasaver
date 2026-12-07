@@ -3016,6 +3016,103 @@ function igProxyVerify(t) {
   } catch { return null; }
 }
 
+// ---- IG 会话 phase 5（2026-12-08）：家庭中转传输 + legacy 口味 ----
+// 中转：IG 对机房出口 IP 的信任度天然低（四口味同问同顶 720、无清单，共同点
+// 只剩出口）。配了 IG_RELAY_URL + IG_RELAY_TOKEN 时，会话口味的请求先 POST 到
+// 中转端点（Jn 家里 Mac 上的小中转，从家庭宽带出口去问 IG），中转回
+// {ok,status,headers,body}（body 为响应原文）。只有四个会话口味（网页 /info/、
+// 帖子页、claimed、legacy）走 igFetch；App 口味、媒体/CDN、ig-proxy、
+// TikHub/Saver 一律直连，不浪费中转流量。中转失败/超时/回 ok:false → 该次调用
+// 直连兜底，日志每解析最多记一行。中转模式每解析记一行 relay=on。
+// 每解析日志去重状态：parseInstagramViaSession 入口重置（与 igWwwClaim 同款
+// 模块级状态，并发解析下偶有串扰，可接受）。
+let igRelayState = { onLogged: false, failLogged: false };
+// 中转响应适配器：把 {status,headers,body} 包成调用点在用的 fetch Response
+// 子集（status / ok / headers.get（大小写不敏感）/ text() / json()），
+// igNoteWwwClaim 读 x-ig-set-www-claim 也走这层，握手在中转模式下照常工作。
+function igRelayResponse(status, headersObj, bodyText) {
+  const lower = {};
+  if (headersObj && typeof headersObj === 'object') {
+    for (const k of Object.keys(headersObj)) {
+      const v = headersObj[k];
+      lower[String(k).toLowerCase()] = Array.isArray(v) ? v.map(String).join(', ') : String(v);
+    }
+  }
+  return {
+    status,
+    ok: status >= 200 && status < 300,
+    headers: { get: name => { const v = lower[String(name || '').toLowerCase()]; return v === undefined ? null : v; } },
+    text: async () => bodyText,
+    json: async () => JSON.parse(bodyText),
+  };
+}
+async function igFetch(url, headers) {
+  const relayUrl = process.env.IG_RELAY_URL || '';
+  const relayToken = process.env.IG_RELAY_TOKEN || '';
+  if (relayUrl && relayToken) {
+    if (!igRelayState.onLogged) { igRelayState.onLogged = true; console.log('[ig-session] relay=on'); }
+    try {
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), 20000);
+      let rr, payload;
+      try {
+        rr = await fetch(relayUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token: relayToken, url, headers }),
+          signal: ctl.signal,
+        });
+        payload = await rr.json().catch(() => null);
+      } finally { clearTimeout(timer); }
+      if (!rr.ok || !payload || payload.ok !== true) throw new Error('relay not ok');
+      const bodyText = typeof payload.body === 'string' ? payload.body : (payload.body == null ? '' : JSON.stringify(payload.body));
+      return igRelayResponse(Number(payload.status) || 0, payload.headers || {}, bodyText);
+    } catch (e) {
+      if (!igRelayState.failLogged) { igRelayState.failLogged = true; console.log('[ig-session] relay failed, direct fallback'); }
+    }
+  }
+  return fetch(url, { headers });
+}
+// legacy 端点（?__a=1&__d=dis）载荷 → media 节点：{items:[…]} 直接取
+// items[0]（与网页口味同形）；GraphQL 形在一层浅查里找媒体节点（已知键
+// xdt_shortcode_media / shortcode_media，或任一同时带 video_url 与 owner 的
+// 直接子对象），命中后合成 {video_versions, image_versions2,
+// video_dash_manifest, carousel_media}；GraphQL 节点只有 video_url 没有
+// video_versions 时，用 video_url + dimensions 合成单档 video_versions，让
+// 提取/竞争逻辑有档可用。找不到返回 null。
+function igLegacyNode(data) {
+  if (!data || typeof data !== 'object') return null;
+  if (Array.isArray(data.items) && data.items.length && data.items[0] && typeof data.items[0] === 'object') return data.items[0];
+  const scopes = [data];
+  if (data.data && typeof data.data === 'object') scopes.push(data.data);
+  if (data.graphql && typeof data.graphql === 'object') scopes.push(data.graphql);
+  const cands = [];
+  for (const s of scopes) {
+    if (s.xdt_shortcode_media && typeof s.xdt_shortcode_media === 'object') cands.push(s.xdt_shortcode_media);
+    if (s.shortcode_media && typeof s.shortcode_media === 'object') cands.push(s.shortcode_media);
+  }
+  for (const s of scopes) for (const v of Object.values(s)) if (v && typeof v === 'object' && !Array.isArray(v)) cands.push(v);
+  for (const c of cands) {
+    if (!c || typeof c !== 'object') continue;
+    const hasDash = typeof c.video_dash_manifest === 'string' && !!c.video_dash_manifest;
+    const hasVV = Array.isArray(c.video_versions) && c.video_versions.length > 0;
+    const hasVU = typeof c.video_url === 'string' && !!c.video_url && c.owner && typeof c.owner === 'object';
+    if (!hasDash && !hasVV && !hasVU) continue;
+    let vv = hasVV ? c.video_versions : undefined;
+    if (!vv && hasVU) {
+      const dim = c.dimensions && typeof c.dimensions === 'object' ? c.dimensions : {};
+      vv = [{ url: c.video_url, width: Number(dim.width) || 0, height: Number(dim.height) || 0, type: 101 }];
+    }
+    return {
+      video_versions: vv,
+      image_versions2: c.image_versions2,
+      video_dash_manifest: hasDash ? c.video_dash_manifest : undefined,
+      carousel_media: Array.isArray(c.carousel_media) ? c.carousel_media : undefined,
+    };
+  }
+  return null;
+}
+
 async function parseInstagramViaSession(url) {
   const cookie = process.env.IG_COOKIE || '';
   if (!cookie) throw new Error('IG 会话未配置');
@@ -3023,16 +3120,15 @@ async function parseInstagramViaSession(url) {
   if (!cm) throw new Error('IG 会话通道只处理帖子/ Reel 链接');
   const mediaId = igShortcodeToMediaId(cm[1]);
   if (!mediaId) throw new Error('IG 短码解码失败');
+  igRelayState = { onLogged: false, failLogged: false };
   const csrf = (cookie.match(/csrftoken=([^;]+)/) || [])[1] || '';
   const infoUrl = 'https://www.instagram.com/api/v1/media/' + mediaId + '/info/';
-  const r = await fetch(infoUrl, {
-    headers: {
-      'Cookie': cookie,
-      'x-ig-app-id': IG_WEB_APP_ID,
-      'User-Agent': IG_WEB_UA,
-      'Referer': 'https://www.instagram.com/',
-      ...(csrf ? { 'x-csrftoken': csrf } : {}),
-    },
+  const r = await igFetch(infoUrl, {
+    'Cookie': cookie,
+    'x-ig-app-id': IG_WEB_APP_ID,
+    'User-Agent': IG_WEB_UA,
+    'Referer': 'https://www.instagram.com/',
+    ...(csrf ? { 'x-csrftoken': csrf } : {}),
   });
   igNoteWwwClaim(r);
   if (!r.ok) { console.log('[ig-session] info status=' + r.status); throw new Error('IG 会话通道返回 ' + r.status); }
@@ -3086,14 +3182,12 @@ async function parseInstagramViaSession(url) {
       const pm = String(url).match(/instagram\.com\/(reel|reels|p|tv)\/([A-Za-z0-9_-]+)/i);
       if (pm) {
         const seg = /^reels?$/i.test(pm[1]) ? 'reel' : pm[1].toLowerCase();
-        const rp = await fetch('https://www.instagram.com/' + seg + '/' + pm[2] + '/', {
-          headers: {
-            'Cookie': cookie,
-            'User-Agent': IG_WEB_UA,
-            'Accept': 'text/html',
-            'Accept-Language': 'en-US',
-            'Referer': 'https://www.instagram.com/',
-          },
+        const rp = await igFetch('https://www.instagram.com/' + seg + '/' + pm[2] + '/', {
+          'Cookie': cookie,
+          'User-Agent': IG_WEB_UA,
+          'Accept': 'text/html',
+          'Accept-Language': 'en-US',
+          'Referer': 'https://www.instagram.com/',
         });
         igNoteWwwClaim(rp);
         if (!rp.ok) console.log('[ig-session] page status=' + rp.status);
@@ -3113,16 +3207,14 @@ async function parseInstagramViaSession(url) {
   // （状态码/无条目/网络错）只记日志，两变量留 null，下方选择逻辑完全不变。
   let claimedNode = null, claimedDashPick = null;
   try {
-    const rc = await fetch(infoUrl, {
-      headers: {
-        'Cookie': cookie,
-        'x-ig-app-id': IG_WEB_APP_ID,
-        'User-Agent': IG_WEB_UA,
-        'Referer': 'https://www.instagram.com/',
-        'x-ig-www-claim': igWwwClaim || '0',
-        'x-asbd-id': '129477',
-        ...(csrf ? { 'x-csrftoken': csrf } : {}),
-      },
+    const rc = await igFetch(infoUrl, {
+      'Cookie': cookie,
+      'x-ig-app-id': IG_WEB_APP_ID,
+      'User-Agent': IG_WEB_UA,
+      'Referer': 'https://www.instagram.com/',
+      'x-ig-www-claim': igWwwClaim || '0',
+      'x-asbd-id': '129477',
+      ...(csrf ? { 'x-csrftoken': csrf } : {}),
     });
     igNoteWwwClaim(rc);
     if (!rc.ok) console.log('[ig-session] claimed status=' + rc.status);
@@ -3142,6 +3234,35 @@ async function parseInstagramViaSession(url) {
     const vv2 = n && Array.isArray(n.video_versions) ? n.video_versions : [];
     return vv2.reduce((mx, c) => Math.max(mx, (Number(c && c.width) || 0) * (Number(c && c.height) || 0)), 0);
   };
+  // phase 5：legacy 口味——老式 ?__a=1&__d=dis 端点，同会话问帖子页路径
+  // （段/短码与网页载荷口味同法推导）。它配合时返回整包帖子数据：media-API 形
+  // {items:[…]} 或 GraphQL 形短码媒体节点，节点定位/合成在 igLegacyNode 里。
+  // 轮播帖整口味跳过（同网页载荷口径）。走 igFetch（中转模式时经家庭出口）。
+  // 任何失败（状态码/无节点/网络错）只记日志，两变量留 null。
+  let legacyNode = null, legacyDashPick = null;
+  if (!isCarousel) {
+    try {
+      const lm = String(url).match(/instagram\.com\/(reel|reels|p|tv)\/([A-Za-z0-9_-]+)/i);
+      if (lm) {
+        const lseg = /^reels?$/i.test(lm[1]) ? 'reel' : lm[1].toLowerCase();
+        const rl = await igFetch('https://www.instagram.com/' + lseg + '/' + lm[2] + '/?__a=1&__d=dis', {
+          'Cookie': cookie,
+          'User-Agent': IG_WEB_UA,
+          'Accept': 'application/json',
+          'Referer': 'https://www.instagram.com/',
+        });
+        igNoteWwwClaim(rl);
+        if (!rl.ok) console.log('[ig-session] legacy status=' + rl.status);
+        else {
+          const dl = await rl.json().catch(() => null);
+          legacyNode = igLegacyNode(dl);
+          legacyDashPick = igNodeDashPick(legacyNode);
+          const lTop = topAreaOf(legacyNode);
+          console.log('[ig-session] legacy ok topArea=' + lTop + ' dash=' + (legacyDashPick ? 'yes' : 'no') + ' dashTop=' + (legacyDashPick ? legacyDashPick.vw + 'x' + legacyDashPick.vh : '0x0'));
+        }
+      }
+    } catch (e) { console.log('[ig-session] legacy flavour failed: ' + (e && e.message ? e.message : String(e)).slice(0, 120)); }
+  }
   // 渐进档来源：两口味谁的 video_versions 最高面积大就用谁提取；同分或 App 缺席
   // 用网页口味（= phase 1 行为）。App 提取万一为空（档位有尺寸没直链等怪形状），
   // 退回网页口味再提一次，绝不让 phase 2 把本来能成的解析弄失败。
@@ -3156,6 +3277,12 @@ async function parseInstagramViaSession(url) {
   // claimed 口味若档位更高也参与竞争；它是完整的 media 节点，可直接作
   // srcNode，提取万一为空时下方既有回退会退回网页口味节点，不弄坏解析。
   if (claimedNode && topAreaOf(claimedNode) > progTop) { srcNode = claimedNode; progTop = topAreaOf(claimedNode); }
+  // legacy 口味同理参与竞争；合成节点（GraphQL 形态）可能缺 image_versions2，
+  // 缺时借当前最优节点的封面候选（同网页载荷口径），保住封面行为。
+  if (legacyNode && topAreaOf(legacyNode) > progTop) {
+    srcNode = legacyNode.image_versions2 ? legacyNode : { ...legacyNode, image_versions2: srcNode.image_versions2 };
+    progTop = topAreaOf(legacyNode);
+  }
   const extractDedup = n => {
     const o = [];
     extractIgNode(n, o);
@@ -3168,7 +3295,7 @@ async function parseInstagramViaSession(url) {
   const vv = Array.isArray(node.video_versions) ? node.video_versions : [];
   const topV = vv.reduce((mx, c) => Math.max(mx, (Number(c && c.width) || 0) * (Number(c && c.height) || 0)), 0);
   console.log('[ig-session] ok n=' + media.length + ' topVideoArea=' + topV + ' versions=' + vv.length);
-  // DASH 清单：四口味（网页 API / App API / 网页载荷 / claimed）各查一次并记日志，取面积最大者；胜出且 ffmpeg 可用时把视频项换成本站
+  // DASH 清单：五口味（网页 API / App API / 网页载荷 / claimed / legacy）各查一次并记日志，取面积最大者；胜出且 ffmpeg 可用时把视频项换成本站
   // ig-proxy 合流链接（封面/文案仍用渐进档那份）。清单挑选/签名/代理全在 try 里，
   // 任何异常都只记日志、保留渐进档结果。
   const dashWeb = igNodeDashPick(node);
@@ -3177,9 +3304,10 @@ async function parseInstagramViaSession(url) {
   console.log('[ig-session] app dash=' + (dashApp ? 'yes' : 'no') + ' dashTop=' + (dashApp ? dashApp.vw + 'x' + dashApp.vh : '0x0'));
   const dashPage = pageDashPick;
   console.log('[ig-session] page dash=' + (dashPage ? 'yes' : 'no') + ' dashTop=' + (dashPage ? dashPage.vw + 'x' + dashPage.vh : '0x0'));
-  // claimed 口味的清单挑选已在其 ok 日志行里报过（dash=/dashTop=），这里只入围竞争。
+  // claimed / legacy 口味的清单挑选已在各自 ok 日志行里报过（dash=/dashTop=），这里只入围竞争。
   const dashClaimed = claimedDashPick;
-  const dashPick = [dashWeb, dashApp, dashPage, dashClaimed].filter(Boolean).sort((a, b) => b.area - a.area)[0] || null;
+  const dashLegacy = legacyDashPick;
+  const dashPick = [dashWeb, dashApp, dashPage, dashClaimed, dashLegacy].filter(Boolean).sort((a, b) => b.area - a.area)[0] || null;
   if (igDashWins(dashPick, progTop) && FFMPEG_BIN) {
     try {
       const vi = media.findIndex(m => m.type === 'video');
