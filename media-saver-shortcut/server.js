@@ -64,6 +64,8 @@ const genKey = () => {
   const seg = () => crypto.randomBytes(2).toString('hex').toUpperCase();
   return `MS-${seg()}-${seg()}-${seg()}`;
 };
+// 设备码由服务器生成（激活时下发，指令存进本地许可文件）；轮换时也用同一个生成器
+const genDeviceId = () => 'dev-' + crypto.randomUUID();
 const daysLeftOf = c => c.expiresAt ? Math.max(0, Math.ceil((new Date(c.expiresAt) - Date.now()) / 86400000)) : null;
 
 // ===== 自建购买（v8.7）：订单号 LU+日期+6 位无歧义随机字符（去掉 0/O/1/I/L），
@@ -176,7 +178,14 @@ function normalizeData() {
   if (!Array.isArray(data.usageEvents)) data.usageEvents = [];
   if (!data.appConfig || typeof data.appConfig !== 'object') data.appConfig = { latestVer: 0, updateNote: '', updateUrl: '' };
   if (!Array.isArray(data.orders)) data.orders = [];
-  for (const c of data.cards) c.tier = normTier(c.tier);
+  for (const c of data.cards) {
+    c.tier = normTier(c.tier);
+    // 设备码轮换（防分享转卖）：旧数据没有这几个字段时补默认值——轮换起点按激活时间算，首次验卡即达标轮换
+    if (c.prevDeviceId === undefined) c.prevDeviceId = null;
+    if (typeof c.deviceRotatedAt !== 'number' || !Number.isFinite(c.deviceRotatedAt)) c.deviceRotatedAt = c.activatedAt ? (Date.parse(c.activatedAt) || 0) : 0;
+    if (typeof c.shareSuspect !== 'boolean') c.shareSuspect = false;
+    if (c.lastCurrentIp === undefined) c.lastCurrentIp = null;
+  }
   for (const o of data.orders) o.tier = normTier(o.tier);
   if (!data.buyConfig || typeof data.buyConfig !== 'object') data.buyConfig = { price: 23, priceCn: 15, priceGlobal: 19, priceAll: 29, qrImg: '', aliQrImg: '', paypal: '', shortcutUrl: '', pushKey: '', enabled: true };
   if (typeof data.buyConfig.price !== 'number') data.buyConfig.price = 23;
@@ -352,6 +361,7 @@ function computeStats() {
     if (!c.activatedAt && !base) continue;
     let p = per[c.key];
     if (!p) { p = per[c.key] = { card: c.key, note: c.note || '', deviceId: c.deviceId || '', ip: c.lastIp || '', model: c.lastModel || '', runs: 0, saves: 0, failures: 0, lastAt: c.lastUsedAt || c.activatedAt || '', _pc: {} }; }
+    if (c.shareSuspect) p.shareSuspect = true;
     if (!p.note && c.note) p.note = c.note;
     if (!p.deviceId && c.deviceId) p.deviceId = c.deviceId;
     if (!p.ip && c.lastIp) p.ip = c.lastIp;
@@ -382,15 +392,37 @@ function computeStats() {
   };
 }
 
-function validateCard(body) {
+// 设备码轮换校验（防「卡密+许可文件」固定组合转卖）：
+// - 出示当前设备码 → 通过（devMatch='current'），顺手记下本次 IP 作为正牌设备基准（lastCurrentIp）；
+// - 出示上一代设备码 → 宽限通过（devMatch='prev'）：同 IP（或还没基准 IP）时回 healDeviceId，
+//   check 接口会把它作为 newDeviceId 下发，让回写失败的正牌文件自愈；
+//   若旧码来自与基准不同的 IP，判为疑似分享：本次放行，但立即作废旧码并打标 shareSuspect，副本从此进不来；
+// - 其他设备码 → 沿用原拒绝文案。不带设备码时不查绑定（内部诊断口径不变）。
+function validateCard(body, ip) {
   const card = findCard(body.card);
   if (!card) return { error: '卡密不存在，请检查后重试', code: 404 };
   if (card.status === 'revoked') return { error: '该卡密已被作废，请联系卖家', code: 403 };
-  if (card.activatedAt && card.deviceId && body.deviceId && card.deviceId !== body.deviceId)
-    return { error: '该卡密已绑定其他设备，一人一卡', code: 403 };
+  const out = { card };
+  if (card.activatedAt && card.deviceId && body.deviceId) {
+    if (body.deviceId === card.deviceId) {
+      out.devMatch = 'current';
+      if (ip) card.lastCurrentIp = ip;
+    } else if (card.prevDeviceId && body.deviceId === card.prevDeviceId) {
+      out.devMatch = 'prev';
+      if (ip && card.lastCurrentIp && ip !== card.lastCurrentIp) {
+        card.prevDeviceId = null;
+        card.shareSuspect = true;
+        out.devPrevRetired = true;
+      } else {
+        out.healDeviceId = card.deviceId;
+      }
+    } else {
+      return { error: '该卡密已绑定其他设备，一人一卡', code: 403 };
+    }
+  }
   if (card.expiresAt && Date.now() > new Date(card.expiresAt).getTime())
     return { error: '年卡已到期，请联系卖家续费', code: 403, expiresAt: card.expiresAt, daysLeft: 0 };
-  return { card };
+  return out;
 }
 
 // ===== 付费解析通道（SaverAPI）：海外平台优先走它，失败自动回落到下面的免费解析 =====
@@ -2743,7 +2775,7 @@ async function api(u,o={}){const r=await fetch(u,{headers:{'Content-Type':'appli
 async function login(){const d=await api('/api/admin/login',{method:'POST',body:JSON.stringify({password:pw.value})});if(d.ok){loginBox.style.display='none';main.style.display='block';refresh();loadPlats();loadCfg();loadOrders(true);startOrdPoll();loadStats();startStatsPoll()}else alert(d.error||'口令错误')}
 async function loadCfg(){const d=await api('/api/admin/app-config');if(d.ok&&d.config){cfgVer.value=d.config.latestVer||0;cfgUrl.value=d.config.updateUrl||'';cfgNote.value=d.config.updateNote||''}}
 async function saveCfg(){const d=await api('/api/admin/app-config',{method:'POST',body:JSON.stringify({latestVer:+cfgVer.value||0,updateUrl:cfgUrl.value.trim(),updateNote:cfgNote.value})});cfgTip.textContent=d.ok?'已保存 ✅ 买家下次运行旧版就会看到更新提示':'保存失败';if(d.ok)setTimeout(()=>cfgTip.textContent='',4000)}
-async function refresh(){const d=await api('/api/admin/cards');list.innerHTML='<div class="tscroll"><table style="min-width:900px"><tr><th>卡密</th><th>档位</th><th>备注</th><th>状态</th><th>激活</th><th>到期</th><th>剩余</th><th>次数</th><th>操作</th></tr>'+d.cards.map(c=>'<tr><td>'+c.key+'</td><td>'+({cn:'国内版',global:'海外版'}[c.tier]||'通用版')+'</td><td>'+(c.note||'')+'</td><td>'+(c.status==='revoked'?'已作废':!c.activatedAt?'未激活':(c.daysLeft===0?'已过期':'使用中'))+'</td><td>'+(c.activatedAt||'-')+'</td><td>'+(c.expiresAt||'-')+'</td><td>'+(c.daysLeft==null?'-':c.daysLeft+'天')+'</td><td>'+c.useCount+'</td><td><button onclick="rev(\\''+c.key+'\\')">'+(c.status==='revoked'?'恢复':'作废')+'</button>'+(c.activatedAt&&c.deviceId?' <button onclick="unb(\\''+c.key+'\\')">解绑</button>':'')+'</td></tr>').join('')+'</table></div>'}
+async function refresh(){const d=await api('/api/admin/cards');list.innerHTML='<div class="tscroll"><table style="min-width:900px"><tr><th>卡密</th><th>档位</th><th>备注</th><th>状态</th><th>激活</th><th>到期</th><th>剩余</th><th>次数</th><th>操作</th></tr>'+d.cards.map(c=>'<tr><td>'+c.key+'</td><td>'+({cn:'国内版',global:'海外版'}[c.tier]||'通用版')+'</td><td>'+(c.note||'')+'</td><td>'+(c.status==='revoked'?'已作废':!c.activatedAt?'未激活':(c.daysLeft===0?'已过期':'使用中'))+(c.shareSuspect?' <span style=\"color:#E53917;font-weight:700\">⚠️疑似分享</span>':'')+'</td><td>'+(c.activatedAt||'-')+'</td><td>'+(c.expiresAt||'-')+'</td><td>'+(c.daysLeft==null?'-':c.daysLeft+'天')+'</td><td>'+c.useCount+'</td><td><button onclick="rev(\\''+c.key+'\\')">'+(c.status==='revoked'?'恢复':'作废')+'</button>'+(c.activatedAt&&c.deviceId?' <button onclick="unb(\\''+c.key+'\\')">解绑</button>':'')+'</td></tr>').join('')+'</table></div>'}
 async function gen(){const d=await api('/api/admin/generate',{method:'POST',body:JSON.stringify({count:+n.value,note:note.value,tier:genTier.value})});newKeys.textContent=d.keys.join('\\n');refresh()}
 async function rev(k){await api('/api/admin/revoke',{method:'POST',body:JSON.stringify({key:k})});refresh()}
 async function unb(k){if(!confirm('解绑这张卡的设备？解绑后买家可在任意设备上重新激活，到期日不变。'))return;await api('/api/admin/unbind',{method:'POST',body:JSON.stringify({key:k})});refresh()}
@@ -2762,7 +2794,7 @@ function cpReply(i){var t=(statFailData[i]||{}).reply||'';if(!t)return;if(naviga
 function cpTxt(t){if(!t)return;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t)}else{var ta=document.createElement('textarea');ta.value=t;ta.style.position='fixed';ta.style.opacity='0';document.body.appendChild(ta);ta.select();try{document.execCommand('copy')}catch(e){}document.body.removeChild(ta)}}
 function cpCard(btn){cpTxt(btn.getAttribute('data-card')||'');var old=btn.textContent;btn.textContent='已复制';setTimeout(function(){btn.textContent=old},1500)}
 function renderBuyerRows(){var wrap=document.getElementById('buyerRows');if(!wrap)return;var q=(buyerQuery||'').trim().toLowerCase();var list=statBuyerData.filter(function(p){if(!q)return true;return [p.note||'',p.card||'',p.deviceId||'',p.model||'',p.ip||''].join(' ').toLowerCase().indexOf(q)>=0});
-wrap.innerHTML=list.length?'<div class=\"tscroll\"><table style=\"min-width:1020px\"><tr><th>买家</th><th>卡</th><th>设备</th><th>最近 IP</th><th>解析次数</th><th>保存成功</th><th>失败</th><th>保存平台</th><th>最近使用</th></tr>'+list.map(function(p){var lt='';try{lt=new Date(p.lastAt).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false})}catch(e){lt=p.lastAt||''}var dev=String(p.deviceId||'');return '<tr><td>'+escH(p.note||'—')+'</td><td><span style=\"font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px\">'+escH(p.card||'')+'</span> <button onclick=\"cpCard(this)\" data-card=\"'+escH(p.card||'')+'\">复制</button></td><td>'+escH(p.model||'型号待上报')+'<br><span style=\"color:#5f666e;font-size:12px\">'+escH(dev.slice(0,13))+(dev.length>13?'…':'')+'</span></td><td><span style=\"font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px\">'+escH(p.ip||'—')+'</span></td><td>'+p.runs+'</td><td>'+p.saves+'</td><td>'+p.failures+'</td><td>'+(p.platforms&&p.platforms.length?p.platforms.map(function(x){return escH(x.name)+'×'+x.count}).join(' · '):'—')+'</td><td>'+lt+'</td></tr>'}).join('')+'</table></div>':'<span style=\"color:#5f666e;font-size:13px\">没有匹配的买家，换个关键词试试。</span>'}
+wrap.innerHTML=list.length?'<div class=\"tscroll\"><table style=\"min-width:1020px\"><tr><th>买家</th><th>卡</th><th>设备</th><th>最近 IP</th><th>解析次数</th><th>保存成功</th><th>失败</th><th>保存平台</th><th>最近使用</th></tr>'+list.map(function(p){var lt='';try{lt=new Date(p.lastAt).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false})}catch(e){lt=p.lastAt||''}var dev=String(p.deviceId||'');return '<tr><td>'+escH(p.note||'—')+(p.shareSuspect?' <span style="color:#E53917;font-weight:700">⚠️疑似分享</span>':'')+'</td><td><span style=\"font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px\">'+escH(p.card||'')+'</span> <button onclick=\"cpCard(this)\" data-card=\"'+escH(p.card||'')+'\">复制</button></td><td>'+escH(p.model||'型号待上报')+'<br><span style=\"color:#5f666e;font-size:12px\">'+escH(dev.slice(0,13))+(dev.length>13?'…':'')+'</span></td><td><span style=\"font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px\">'+escH(p.ip||'—')+'</span></td><td>'+p.runs+'</td><td>'+p.saves+'</td><td>'+p.failures+'</td><td>'+(p.platforms&&p.platforms.length?p.platforms.map(function(x){return escH(x.name)+'×'+x.count}).join(' · '):'—')+'</td><td>'+lt+'</td></tr>'}).join('')+'</table></div>':'<span style=\"color:#5f666e;font-size:13px\">没有匹配的买家，换个关键词试试。</span>'}
 async function loadStats(){try{const d=await api('/api/admin/stats');if(!d.ok)return;const t=d.totals;const cell=function(v,l){return '<div class="stat-tile"><div class="stat-num">'+v+'</div><div class="stat-lab">'+l+'</div></div>'};
 statsBox.innerHTML='<div style="display:flex;flex-wrap:wrap;gap:10px">'+cell(t.users,'累计用户')+cell(t.devices,'设备数')+cell(t.runs,'总解析人次')+cell(t.todayUsers,'今日使用人数')+cell(t.todayRuns,'今日人次')+cell(t.active24hUsers,'24h 活跃')+cell((t.avgParseMs/1000).toFixed(2)+' 秒','平均解析耗时')+cell(t.parseSuccessRate+'%','解析成功率')+'</div>';
 statBuyerData=d.perBuyer||[];
@@ -3076,10 +3108,13 @@ const server = http.createServer(async (req, res) => {
         card.activatedAt = new Date().toISOString();
         card.expiresAt = new Date(Date.now() + 365 * 86400000).toISOString();
         // 设备码由服务器生成并回传，快捷指令只需把它存进本地卡密文件，下次带回来即可
-        card.deviceId = b.deviceId || ('dev-' + crypto.randomUUID());
+        card.deviceId = b.deviceId || genDeviceId();
+        // 轮换状态从零开始：无上一代码、轮换时钟从激活时刻起算、无疑似分享标记
+        card.prevDeviceId = null; card.deviceRotatedAt = Date.now(); card.shareSuspect = false; card.lastCurrentIp = null;
       } else if (!card.deviceId) {
         // 卖家在后台解绑后重新绑定新设备：只换设备码，激活时间/到期日保持不变
-        card.deviceId = b.deviceId || ('dev-' + crypto.randomUUID());
+        card.deviceId = b.deviceId || genDeviceId();
+        card.prevDeviceId = null; card.deviceRotatedAt = Date.now(); card.shareSuspect = false; card.lastCurrentIp = null;
       } else if (b.deviceId && card.deviceId !== b.deviceId) {
         return json(res, 403, { ok: false, error: '该卡密已绑定其他设备，一人一卡' });
       } else if (!b.deviceId) {
@@ -3087,17 +3122,29 @@ const server = http.createServer(async (req, res) => {
         return json(res, 403, { ok: false, error: '该卡密已激活并绑定其他设备，如是本人换机/重装，请联系卖家解绑后重试' });
       }
       touchCardMeta(card, { ip: cIp, model: cModel, os: cOs });
-      const v = validateCard(b); if (v.error) return json(res, v.code, { ok: false, error: v.error, expiresAt: v.expiresAt, daysLeft: v.daysLeft });
+      const v = validateCard(b, cIp); if (v.error) return json(res, v.code, { ok: false, error: v.error, expiresAt: v.expiresAt, daysLeft: v.daysLeft });
       saveData(data);
       recordUsage({ kind: 'activate', card: card.key, deviceId: card.deviceId, ok: true, ip: cIp, model: cModel, os: cOs });
       return json(res, 200, { ok: true, deviceId: card.deviceId, activatedAt: card.activatedAt, expiresAt: card.expiresAt, daysLeft: daysLeftOf(card), message: `激活成功，年卡剩余 ${daysLeftOf(card)} 天` });
     }
     if (req.method === 'POST' && u.pathname === '/api/check') {
-      const b = await readBody(req); const v = validateCard(b);
+      const b = await readBody(req);
       const cIp = clientIpOf(req), cModel = typeof b.model === 'string' ? b.model : '', cOs = typeof b.os === 'string' ? b.os : '';
+      const v = validateCard(b, cIp);
       if (v.error) return json(res, v.code, { ok: false, error: v.error, daysLeft: v.daysLeft ?? null, expiresAt: v.expiresAt ?? null });
       if (!v.card.activatedAt) return json(res, 403, { ok: false, error: '卡密尚未激活，请先激活' });
       const out = { ok: true, expiresAt: v.card.expiresAt, daysLeft: daysLeftOf(v.card), latestVer: (data.appConfig && data.appConfig.latestVer) || 0, updateNote: (data.appConfig && data.appConfig.updateNote) || '', updateUrl: (data.appConfig && data.appConfig.updateUrl) || '', tier: normTier(v.card.tier), tierLabel: tierLabel(v.card.tier) };
+      // 设备码轮换（仅 check、仅出示当前码时）：距上次轮换满 24 小时就换新码，旧码降为上一代宽限码，
+      // 响应带 newDeviceId 让指令回写许可文件——转卖出去的固定副本最多活一天就作废。
+      // 宽限码自愈（validateCard 给了 healDeviceId）时也带 newDeviceId=当前码；其余情况不带这个字段，老版指令响应形状不变。
+      if (v.devMatch === 'current' && Date.now() - (v.card.deviceRotatedAt || 0) >= 24 * 3600000) {
+        v.card.prevDeviceId = v.card.deviceId;
+        v.card.deviceId = genDeviceId();
+        v.card.deviceRotatedAt = Date.now();
+        out.newDeviceId = v.card.deviceId;
+      } else if (v.healDeviceId) {
+        out.newDeviceId = v.healDeviceId;
+      }
       // 附带「更新口令」：更新中心把 LU 的自动口令（30 分钟轮换）发布在共享 Redis 的 uc:update-code:lu-saver，
       // 每次 check 都现读一次，指令把它显示在更新弹窗里给买家。读不到就不带这个字段，绝不影响验卡本身。
       if (USE_REDIS) {
@@ -3112,8 +3159,9 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'POST' && u.pathname === '/api/parse') {
       const parseT0 = Date.now();
-      const b = await readBody(req); const v = validateCard(b);
+      const b = await readBody(req);
       const cIp = clientIpOf(req), cModel = typeof b.model === 'string' ? b.model : '', cOs = typeof b.os === 'string' ? b.os : '';
+      const v = validateCard(b, cIp);
       const purl0 = String(b.url || '');
       const pPlat = purl0 ? platformOf(purl0).id : '';
       const pCard = v.card ? v.card.key : String(b.card || '');
@@ -3154,7 +3202,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'POST' && u.pathname === '/api/feedback') {
       // 买家在快捷指令里反馈存不下来的链接；需有效卡，防灌水。卖家在后台「买家问题反馈」里看
-      const b = await readBody(req); const v = validateCard(b);
+      const b = await readBody(req); const v = validateCard(b, clientIpOf(req));
       if (v.error) return json(res, v.code, { ok: false, error: v.error });
       if (!v.card.activatedAt) return json(res, 403, { ok: false, error: '卡密尚未激活，请先激活' });
       normalizeData();
@@ -3206,7 +3254,7 @@ const server = http.createServer(async (req, res) => {
         saveData(data); return json(res, 200, { ok: true, keys });
       }
       if (u.pathname === '/api/admin/revoke') { const c = findCard(b.key); if (c) { c.status = c.status === 'revoked' ? 'active' : 'revoked'; saveData(data); } return json(res, 200, { ok: true }); }
-      if (u.pathname === '/api/admin/unbind') { const c = findCard(b.key); if (c) { c.deviceId = null; saveData(data); } return json(res, 200, { ok: true }); }
+      if (u.pathname === '/api/admin/unbind') { const c = findCard(b.key); if (c) { c.deviceId = null; c.prevDeviceId = null; c.shareSuspect = false; c.deviceRotatedAt = 0; c.lastCurrentIp = null; saveData(data); } return json(res, 200, { ok: true }); }
       if (u.pathname === '/api/admin/test-parse') {
         // 平台状态页的实测：不查卡，直接跑一遍真实解析，结果记进 platformStatus 存云端
         normalizeData();
