@@ -1050,6 +1050,110 @@ async function parseYouTubeViaTikHubAdaptive(url, tier) {
   return { media: out, text };
 }
 
+// ===== TEMP 诊断捕获（/api/diag-renditions 专用，普查完随路由一并删）：诊断进行中时，
+// 通道助手（tikhub/tikhubPost）与 Saver all-in-one 在返回载荷前把「第一条成功载荷」记到这里；
+// 平时 diagCap 恒为 null，diagCapture 直接返回，对正常解析零影响。并发诊断不在支持范围（卖家单人调试）。
+let diagCap = null;
+function diagCapture(channel, payload) {
+  if (diagCap && !diagCap.channel && payload && typeof payload === 'object') {
+    diagCap.channel = channel;
+    diagCap.data = payload;
+  }
+}
+
+// 原始载荷档位扫描：递归走一遍通道返回的 JSON（深度/节点数双上限），把每一处「像媒体直链」的
+// 字符串连同它所在对象（及父对象，bit_rate 数组条目把 gear_name/bit_rate 放在父级）的
+// 宽/高/码率/标签/fps 一起收下，按 URL 去重、按面积降序（无尺寸垫底），最多回 80 条。
+function scanRenditions(root) {
+  const byUrl = new Map();
+  let visited = 0;
+  const MAX_DEPTH = 16, MAX_NODES = 60000, MAX_OUT = 80;
+  const EXT_RE = /\.(mp4|m3u8|mov|webm)([?#]|$)/i;
+  const KEY_RE = /play|download|video|media|src|url/i;
+  const posNum = v => { const n = Number(v); return Number.isFinite(n) && n > 0 ? Math.round(n) : 0; };
+  const pickFrom = (objs, keys) => {
+    for (const o of objs) {
+      if (!o || typeof o !== 'object') continue;
+      for (const k of keys) { const n = posNum(o[k]); if (n) return n; }
+    }
+    return 0;
+  };
+  const metaOf = (o, parent) => {
+    const objs = [o, parent];
+    let w = pickFrom(objs, ['width', 'video_width', 'frame_width', 'pixel_width']);
+    let h = pickFrom(objs, ['height', 'video_height', 'frame_height', 'pixel_height']);
+    if (!w || !h) {
+      for (const src of objs) {
+        if (!src || typeof src !== 'object') continue;
+        for (const k of ['resolution', 'size', 'dimensions', 'gear_name', 'quality', 'label']) {
+          const s = src[k];
+          if (typeof s !== 'string') continue;
+          const mm = s.match(/(\d{3,4})\s*[x×*]\s*(\d{3,4})/);
+          if (mm) { if (!w) w = +mm[1]; if (!h) h = +mm[2]; break; }
+        }
+        if (w && h) break;
+      }
+    }
+    const bitrate = pickFrom(objs, ['bit_rate', 'bitrate', 'bitRate', 'bandwidth', 'br']);
+    const fps = pickFrom(objs, ['fps', 'frame_rate', 'framerate']);
+    let label = '';
+    for (const src of objs) {
+      if (!src || typeof src !== 'object') continue;
+      for (const k of ['gear_name', 'quality_name', 'quality_label', 'quality', 'definition', 'label', 'desc', 'name']) {
+        const s = src[k];
+        if (typeof s === 'string' && s.trim() && s.length <= 60) { label = s.trim(); break; }
+      }
+      if (label) break;
+    }
+    return { w, h, bitrate, fps, label };
+  };
+  const consider = (val, path, keyName, container, parent) => {
+    if (val.length > 4096 || !/^https?:\/\//i.test(val) || byUrl.has(val)) return;
+    let ok = EXT_RE.test(val);
+    if (!ok && KEY_RE.test(keyName || '')) {
+      if (/video|play|media|stream|mime_type=video/i.test(val)) ok = true;
+      else {
+        const m = metaOf(container, parent);
+        if (m.w && m.h) ok = true;
+        else {
+          for (const src of [container, parent]) {
+            if (ok) break;
+            if (!src || typeof src !== 'object') continue;
+            for (const [k, v] of Object.entries(src)) {
+              if (/mime|type|format|codec/i.test(k) && typeof v === 'string' && /video|mp4/i.test(v)) { ok = true; break; }
+            }
+          }
+        }
+      }
+    }
+    if (!ok) return;
+    const m = metaOf(container, parent);
+    const cand = { path, url: val };
+    if (m.w) cand.w = m.w;
+    if (m.h) cand.h = m.h;
+    if (m.bitrate) cand.bitrate = m.bitrate;
+    if (m.label) cand.label = m.label;
+    if (m.fps) cand.fps = m.fps;
+    byUrl.set(val, cand);
+  };
+  const visit = (value, path, keyName, depth, container, parent) => {
+    if (++visited > MAX_NODES || depth > MAX_DEPTH) return;
+    if (typeof value === 'string') { consider(value, path, keyName, container, parent); return; }
+    if (Array.isArray(value)) { for (let i = 0; i < value.length; i++) visit(value[i], path + '[' + i + ']', keyName, depth + 1, container, parent); return; }
+    if (value && typeof value === 'object') {
+      for (const [k, v] of Object.entries(value)) visit(v, path ? path + '.' + k : k, k, depth + 1, value, container);
+    }
+  };
+  visit(root, '', '', 0, null, null);
+  const list = [...byUrl.values()];
+  list.forEach((c, i) => { c._i = i; });
+  list.sort((a, b) => {
+    const aa = (a.w || 0) * (a.h || 0), bb = (b.w || 0) * (b.h || 0);
+    return aa !== bb ? bb - aa : a._i - b._i;
+  });
+  return list.slice(0, MAX_OUT).map(c => { const out = { ...c }; delete out._i; return out; });
+}
+
 async function parseViaSaver(url, farmat) {
   // YouTube 走专用下载端点 /api/youtube-api（参数名官方就拼作 farmat），文件直链在返回的 url 字段
   if (/(youtube\.com|youtu\.be)/i.test(url)) {
@@ -1102,6 +1206,7 @@ async function parseViaSaver(url, farmat) {
   });
   const d = await r.json().catch(() => null);
   if (!r.ok || !d || d.error) throw new Error('HTTP ' + r.status + (d && d.message ? '：' + d.message : ''));
+  diagCapture('saver /api/all-in-one-downloader-api', d);
   console.log('[parse] saver keys', Object.keys(d).join(','), 'type=' + (d.type || ''));
   const out = [];
   collectMedia(d, out);
@@ -1171,6 +1276,7 @@ async function tikhub(p) {
   const r = await fetch(TIKHUB_BASE + p, { headers: { 'Authorization': 'Bearer ' + TIKHUB_KEY, 'Accept': 'application/json' } });
   const d = await r.json().catch(() => null);
   if (!r.ok || !d || (d.code !== undefined && d.code !== 200)) throw new Error('HTTP ' + r.status + (d && d.message ? '：' + d.message : ''));
+  diagCapture('tikhub ' + String(p).split('?')[0], d.data);
   return d.data;
 }
 
@@ -1183,6 +1289,7 @@ async function tikhubPost(p, bodyObj) {
   });
   const d = await r.json().catch(() => null);
   if (!r.ok || !d || (d.code !== undefined && d.code !== 200)) throw new Error('HTTP ' + r.status + (d && d.message ? '：' + d.message : ''));
+  diagCapture('tikhub ' + String(p).split('?')[0], d.data);
   return d.data;
 }
 
@@ -2725,6 +2832,18 @@ const IG_WEB_APP_ID = '936619743392459';
 const IG_APP_APP_ID = '567067343352427';
 const IG_WEB_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const IG_ANDROID_UA = 'Instagram 269.0.0.18.75 Android (33/13; 480dpi; 1080x2400; samsung; SM-G991B; o1s; exynos2100; en_US; 463215745)';
+// App 口味设备标识：从 IG_COOKIE 的 ds_user_id 确定性派生（同账号永远呈现同一
+// 台「设备」）。ds_user_id 解析不到时退回整串 cookie 做种子、ig-u-ds-user-id 省
+// 略。全部按调用现算，不落盘、不另存任何状态。
+function igDeviceIds(cookie) {
+  const raw = String(cookie || '');
+  const dsUserId = ((raw.match(/ds_user_id=([^;]+)/) || [])[1] || '').trim();
+  const seed = dsUserId || raw;
+  const hDev = crypto.createHash('sha256').update('ig-device:' + seed, 'utf8').digest('hex');
+  const deviceId = [hDev.slice(0, 8), hDev.slice(8, 12), hDev.slice(12, 16), hDev.slice(16, 20), hDev.slice(20, 32)].join('-');
+  const hAnd = crypto.createHash('sha256').update('ig-android:' + seed, 'utf8').digest('hex');
+  return { dsUserId, deviceId, androidId: 'android-' + hAnd.slice(0, 16) };
+}
 // MPD 解析：零依赖正则。结构按 Period → AdaptationSet → Representation 三层走，
 // mimeType 可在 Representation 或 AdaptationSet 上，BaseURL 可在轨内、组内或
 // Period 内（就近继承）；URL 里的 &amp; 等 XML 实体必须还原。解析不出来返回
@@ -2797,6 +2916,68 @@ function igNodeDashPick(node) {
 function igDashWins(dashPick, progTopArea) {
   return !!(dashPick && dashPick.area > (Number(progTopArea) || 0));
 }
+// ---- IG 会话 phase 3（2026-12-08）：网页载荷口味 ----
+// 桌面网页播放器自己走 DASH 放 Reel：登录态打开帖子页，HTML 里嵌着帖子完整
+// media 对象的 JSON，含 video_dash_manifest（转义过的 MPD 字符串）和
+// video_versions。页面 GET 是最不像 API 的一条请求，/info/ 接口扣着不给的
+// 1080 轨可能就躺在这里。提取全部用字符串扫描（零依赖）：找键名 → 按转义规则
+// 扫到未转义的引号为止 → JSON 反转义；video_versions 用括号配平截数组再解析。
+// 任何一步失败都返回空/null，上层按「无此口味」处理，绝不影响其它口味。
+function igPageExtractDash(html) {
+  const key = 'video_dash_manifest';
+  let from = 0;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const ki = html.indexOf(key, from);
+    if (ki < 0) return '';
+    const rest = html.slice(ki + key.length);
+    const m = rest.match(/^"\s*:\s*"/);
+    if (!m) { from = ki + key.length; continue; }
+    let i = m[0].length, out = '', closed = false;
+    while (i < rest.length) {
+      const ch = rest[i];
+      if (ch === '\\') { out += ch + (rest[i + 1] || ''); i += 2; continue; }
+      if (ch === '"') { closed = true; break; }
+      out += ch; i++;
+    }
+    if (!closed) return '';
+    try {
+      const s = JSON.parse('"' + out + '"');
+      if (typeof s === 'string' && s) return s;
+    } catch { /* 本处不是合法 JSON 字符串，试下一处同名键 */ }
+    from = ki + key.length;
+  }
+  return '';
+}
+function igPageExtractVideoVersions(html) {
+  const key = '"video_versions":';
+  let from = 0;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const ki = html.indexOf(key, from);
+    if (ki < 0) return null;
+    let i = ki + key.length;
+    while (i < html.length && /\s/.test(html[i])) i++;
+    if (html[i] !== '[') { from = ki + key.length; continue; }
+    let depth = 0, inStr = false, esc = false, end = -1;
+    for (let j = i; j < html.length; j++) {
+      const ch = html[j];
+      if (inStr) { if (esc) esc = false; else if (ch === '\\') esc = true; else if (ch === '"') inStr = false; continue; }
+      if (ch === '"') { inStr = true; continue; }
+      if (ch === '[') depth++;
+      else if (ch === ']') { depth--; if (depth === 0) { end = j; break; } }
+    }
+    if (end < 0) return null;
+    try {
+      const arr = JSON.parse(html.slice(i, end + 1));
+      if (Array.isArray(arr)) {
+        const mapped = arr.filter(e => e && typeof e.url === 'string' && /^https?:\/\//i.test(e.url))
+          .map(e => ({ url: e.url, width: Number(e.width) || 0, height: Number(e.height) || 0, type: e.type }));
+        if (mapped.length) return mapped;
+      }
+    } catch { /* 本处数组解析失败，试下一处同名键 */ }
+    from = ki + key.length;
+  }
+  return null;
+}
 // ig-proxy 令牌：与 biliProxySign 同款 HMAC-SHA256 + base64url 载荷 + 2 小时有效
 // 期；差别仅在音频轨可为空串（清单无音频轨时只合视频），verify 相应放宽 a。
 function igProxySign(v, a) {
@@ -2842,16 +3023,26 @@ async function parseInstagramViaSession(url) {
   const data = await r.json().catch(() => null);
   const node = data && Array.isArray(data.items) ? data.items[0] : null;
   if (!node) { console.log('[ig-session] no items in payload'); throw new Error('IG 会话通道没有返回帖子'); }
-  // phase 2：同一接口再走一遍 App 口味（安卓 App ID + IG 安卓 UA、同 Cookie/csrf）。
+  // phase 2：同一接口再走一遍 App 口味（移动主机 i.instagram.com + 安卓 App ID/UA
+  // + 派生设备头、同 Cookie/csrf）。只带 App ID + UA 打 www 主机实测回 400——移动
+  // API 要的是规范主机和整套设备头，形状不对是请求被拒、不是会话失效。
   // 目的只有两个：它那份 video_versions 可能更高、它可能带 video_dash_manifest。
   // 任何失败（状态码/无条目/网络错）只记日志，appNode 留 null，下方按网页口味走完。
   let appNode = null;
   try {
-    const ra = await fetch(infoUrl, {
+    const dev = igDeviceIds(cookie);
+    const appInfoUrl = 'https://i.instagram.com/api/v1/media/' + mediaId + '/info/';
+    const ra = await fetch(appInfoUrl, {
       headers: {
         'Cookie': cookie,
         'x-ig-app-id': IG_APP_APP_ID,
         'User-Agent': IG_ANDROID_UA,
+        'x-ig-device-id': dev.deviceId,
+        'x-ig-android-id': dev.androidId,
+        'x-ig-connection-type': 'WIFI',
+        'x-ig-capabilities': '3brTvx0=',
+        'accept-language': 'en-US',
+        ...(dev.dsUserId ? { 'ig-u-ds-user-id': dev.dsUserId } : {}),
         ...(csrf ? { 'x-csrftoken': csrf } : {}),
       },
     });
@@ -2860,8 +3051,43 @@ async function parseInstagramViaSession(url) {
       const da = await ra.json().catch(() => null);
       appNode = da && Array.isArray(da.items) ? da.items[0] : null;
       if (!appNode) console.log('[ig-session] app no items in payload');
+      else {
+        const avv = Array.isArray(appNode.video_versions) ? appNode.video_versions : [];
+        const aTop = avv.reduce((mx, c) => Math.max(mx, (Number(c && c.width) || 0) * (Number(c && c.height) || 0)), 0);
+        console.log('[ig-session] app ok versions=' + avv.length + ' topArea=' + aTop);
+      }
     }
   } catch (e) { console.log('[ig-session] app flavour failed: ' + (e && e.message ? e.message : String(e)).slice(0, 120)); }
+  // phase 3：网页载荷口味——同会话 GET 帖子页 HTML（路径段按原链接种类取
+  // reel/p/tv），从内嵌 JSON 掏 DASH 清单与 video_versions。轮播帖整口味跳过：
+  // 清单/档位挂在子条目上、形状未实测，与 igNodeDashPick 的轮播回避同口径。
+  // 任何失败（状态码/网络错/提取为空）只记日志，两变量留 null。
+  let pageNode = null, pageDashPick = null;
+  const isCarousel = Array.isArray(node.carousel_media) && node.carousel_media.length > 0;
+  if (!isCarousel) {
+    try {
+      const pm = String(url).match(/instagram\.com\/(reel|reels|p|tv)\/([A-Za-z0-9_-]+)/i);
+      if (pm) {
+        const seg = /^reels?$/i.test(pm[1]) ? 'reel' : pm[1].toLowerCase();
+        const rp = await fetch('https://www.instagram.com/' + seg + '/' + pm[2] + '/', {
+          headers: {
+            'Cookie': cookie,
+            'User-Agent': IG_WEB_UA,
+            'Accept': 'text/html',
+            'Accept-Language': 'en-US',
+            'Referer': 'https://www.instagram.com/',
+          },
+        });
+        if (!rp.ok) console.log('[ig-session] page status=' + rp.status);
+        else {
+          const html = await rp.text();
+          pageDashPick = igDashPick(parseIgDashManifest(igPageExtractDash(html)));
+          const pvv = igPageExtractVideoVersions(html);
+          if (pvv) pageNode = { video_versions: pvv };
+        }
+      }
+    } catch (e) { console.log('[ig-session] page flavour failed: ' + (e && e.message ? e.message : String(e)).slice(0, 120)); }
+  }
   const topAreaOf = n => {
     const vv2 = n && Array.isArray(n.video_versions) ? n.video_versions : [];
     return vv2.reduce((mx, c) => Math.max(mx, (Number(c && c.width) || 0) * (Number(c && c.height) || 0)), 0);
@@ -2871,6 +3097,12 @@ async function parseInstagramViaSession(url) {
   // 退回网页口味再提一次，绝不让 phase 2 把本来能成的解析弄失败。
   let srcNode = node, progTop = topAreaOf(node);
   if (appNode && topAreaOf(appNode) > progTop) { srcNode = appNode; progTop = topAreaOf(appNode); }
+  // 网页载荷的 video_versions 若更高也参与竞争；合成节点借当前最优节点的封面
+  // 候选（image_versions2），保住封面行为与 phase 1/2 一致。
+  if (pageNode && topAreaOf(pageNode) > progTop) {
+    srcNode = { video_versions: pageNode.video_versions, image_versions2: srcNode.image_versions2 };
+    progTop = topAreaOf(pageNode);
+  }
   const extractDedup = n => {
     const o = [];
     extractIgNode(n, o);
@@ -2883,14 +3115,16 @@ async function parseInstagramViaSession(url) {
   const vv = Array.isArray(node.video_versions) ? node.video_versions : [];
   const topV = vv.reduce((mx, c) => Math.max(mx, (Number(c && c.width) || 0) * (Number(c && c.height) || 0)), 0);
   console.log('[ig-session] ok n=' + media.length + ' topVideoArea=' + topV + ' versions=' + vv.length);
-  // DASH 清单：两口味各查一次并记日志；胜出且 ffmpeg 可用时把视频项换成本站
+  // DASH 清单：三口味（网页 API / App API / 网页载荷）各查一次并记日志，取面积最大者；胜出且 ffmpeg 可用时把视频项换成本站
   // ig-proxy 合流链接（封面/文案仍用渐进档那份）。清单挑选/签名/代理全在 try 里，
   // 任何异常都只记日志、保留渐进档结果。
   const dashWeb = igNodeDashPick(node);
   console.log('[ig-session] web dash=' + (dashWeb ? 'yes' : 'no') + ' dashTop=' + (dashWeb ? dashWeb.vw + 'x' + dashWeb.vh : '0x0'));
   const dashApp = igNodeDashPick(appNode);
   console.log('[ig-session] app dash=' + (dashApp ? 'yes' : 'no') + ' dashTop=' + (dashApp ? dashApp.vw + 'x' + dashApp.vh : '0x0'));
-  const dashPick = dashWeb && dashApp ? (dashApp.area > dashWeb.area ? dashApp : dashWeb) : (dashWeb || dashApp);
+  const dashPage = pageDashPick;
+  console.log('[ig-session] page dash=' + (dashPage ? 'yes' : 'no') + ' dashTop=' + (dashPage ? dashPage.vw + 'x' + dashPage.vh : '0x0'));
+  const dashPick = [dashWeb, dashApp, dashPage].filter(Boolean).sort((a, b) => b.area - a.area)[0] || null;
   if (igDashWins(dashPick, progTop) && FFMPEG_BIN) {
     try {
       const vi = media.findIndex(m => m.type === 'video');
@@ -4863,6 +5097,37 @@ const server = http.createServer(async (req, res) => {
       }
       saveData(data);
       return json(res, 200, { ok: true, message: '已收到反馈，卖家会尽快处理' });
+    }
+    if (req.method === 'POST' && u.pathname === '/api/diag-renditions') {
+      // TEMP 诊断路由（720p 平台档位普查）：买页标 720p 的 8 个平台，查通道原始载荷里有没有
+      // 被提取器漏掉的更高档。门禁与既往临时诊断一致：有效已激活卡 + 口令 dbg-1216，
+      // 任一不过一律 404 无细节；不记卡号。普查完即删。
+      // 实现：按 parseMediaCore 的同序调用各平台的真实解析函数（结果丢弃），通道助手在返回前
+      // 把第一条成功载荷记进 diagCap（见 diagCapture），本路由只做 fetch + 扫描，不跑提取器。
+      const b = await readBody(req); const v = validateCard(b, clientIpOf(req));
+      if (v.error || !v.card.activatedAt || b.k !== 'dbg-1216') return json(res, 404, { ok: false });
+      let url = String(b.url || '');
+      const um = url.match(/https?:\/\/[^\s]+/);
+      if (um) url = um[0].replace(/[。，！？、；：""''（）【】《》.,!?;:'")\]]+$/, '');
+      if (!/^https?:\/\//i.test(url)) return json(res, 200, { ok: false, error: '链接格式不对' });
+      const plat = platformOf(url).id;
+      const SAVER_GROUP = ['tiktok', 'facebook', 'pinterest', 'snapchat'];
+      const TIKHUB_GROUP = ['kuaishou', 'weibo', 'pipixia', 'wechatmp'];
+      if (!SAVER_GROUP.includes(plat) && !TIKHUB_GROUP.includes(plat)) return json(res, 200, { ok: false, error: '该平台不在本次诊断范围内' });
+      diagCap = { channel: '', data: null };
+      let cap = null;
+      try {
+        if (SAVER_GROUP.includes(plat)) {
+          // 海外四平台正常顺序：Saver 优先；TikTok 还有 TikHub 三巨头兜底（其余三家无此通道）
+          try { await parseViaSaver(url, '1080'); } catch {}
+          if (!diagCap.channel && plat === 'tiktok') { try { await parseViaTikHubBig3(url, '1080'); } catch {} }
+        } else {
+          try { await parseViaTikHub(url); } catch {}
+        }
+      } finally { cap = diagCap; diagCap = null; }
+      if (!cap || !cap.channel) return json(res, 200, { ok: false, error: '上游通道没有返回载荷（链接失效或通道故障）' });
+      const candidates = scanRenditions({ data: cap.data });
+      return json(res, 200, { ok: true, platform: plat, channel: cap.channel, count: candidates.length, candidates });
     }
     // admin
     if (req.method === 'POST' && u.pathname === '/api/admin/login') {
