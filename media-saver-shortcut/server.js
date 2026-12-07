@@ -6,18 +6,24 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawn, execFileSync } = require('child_process');
 // B站 DASH 合流代理用的 ffmpeg 二进制：启动时按顺序实测候选——FFMPEG_PATH 环境变量 →
-// ffmpeg-static 自带二进制（先补执行权限）→ 系统 PATH 里的 ffmpeg——第一个真能跑起来
-// （-version 探测通过）的才用。（2026-12-07 首版教训：只验路径字符串存在不够，Render 上
-// 静态二进制起不来时令牌照发、代理请求全挂 502。）一个都跑不起来时 FFMPEG_BIN=''，
+// @ffmpeg-installer/ffmpeg 自带二进制 → ffmpeg-static 自带二进制（先补执行权限）→
+// 系统 PATH 里的 ffmpeg——第一个真能跑起来（-version 探测通过）的才用。（2026-12-07 教训：
+// 只验路径字符串存在不够，Render 上静态二进制起不来时令牌照发、代理请求全挂 502；
+// 且 ffmpeg-static 的 postinstall 在 Render 上疑似没把二进制拉下来，故加 @ffmpeg-installer
+// 作第二来源，两包总有一家能落地。）一个都跑不起来时 FFMPEG_BIN=''，
 // DASH 路径自动关闭、回落 720p 单文件，服务其余功能不受影响。
 // FFMPEG_STATIC_PATH 仅供测试时覆盖静态二进制路径（模拟损坏/缺失），生产不用。
 let FFMPEG_BIN = '';
 (function resolveFfmpeg() {
+  let installerPath = '';
+  try { installerPath = require('@ffmpeg-installer/ffmpeg').path || ''; } catch { installerPath = ''; }
+  if (installerPath) { try { if (fs.existsSync(installerPath)) fs.chmodSync(installerPath, 0o755); } catch {} }
   let staticPath = '';
   try { staticPath = process.env.FFMPEG_STATIC_PATH || require('ffmpeg-static') || ''; } catch { staticPath = ''; }
   if (staticPath) { try { if (fs.existsSync(staticPath)) fs.chmodSync(staticPath, 0o755); } catch {} }
   const candidates = [];
   if (process.env.FFMPEG_PATH) candidates.push(['FFMPEG_PATH', process.env.FFMPEG_PATH]);
+  if (installerPath) candidates.push(['@ffmpeg-installer', installerPath]);
   if (staticPath) candidates.push(['ffmpeg-static', staticPath]);
   candidates.push(['system PATH', 'ffmpeg']);
   for (const [label, bin] of candidates) {
@@ -2439,21 +2445,27 @@ async function parseTelegram(url) {
   // 视频地址），抓官方嵌入页补视频。嵌入页解析出视频就以它的媒体为准（通道回的那张
   // 图只是视频海报，避免与嵌入页封面重复收）；照片帖嵌入页没有 <video>，通道结果
   // 原样保留不受影响；通道全空时嵌入页的照片/正文也能独立成帖。
+  // 嵌入页有两种形态：?embed=1&mode=tme 与 ?embed=1。本地实测第一种即有视频直链；
+  // 但线上（Render 出口）第一种疑似被 t.me 区别对待（状态非 200 或回的 HTML 里没有
+  // <video>），故第一种没拿到视频时再试第二种。语义与单形态版一致：解析出视频就以
+  // 嵌入页媒体为准；通道全空时嵌入页照片/正文可独立成帖；照片帖不被越权覆盖。
   let embedBody = '', embedAuthor = '';
   if (!out.some(x => x.type === 'video')) {
-    try {
-      const er = await fetch('https://t.me/' + encodeURIComponent(channel) + '/' + encodeURIComponent(postId) + '?embed=1&mode=tme', {
-        headers: { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15' },
-        redirect: 'follow',
-      });
-      if (er.ok) {
+    for (const form of ['?embed=1&mode=tme', '?embed=1']) {
+      try {
+        const er = await fetch('https://t.me/' + encodeURIComponent(channel) + '/' + encodeURIComponent(postId) + form, {
+          headers: { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15' },
+          redirect: 'follow',
+        });
+        if (!er.ok) continue;
         const em = [];
         const meta = extractTelegramEmbed(await er.text(), em);
-        embedBody = meta.body; embedAuthor = meta.author;
-        if (em.some(x => x.type === 'video')) { out.length = 0; for (const it of em) out.push(it); }
-        else if (!out.length) { for (const it of em) out.push(it); }
-      }
-    } catch (e) { if (!firstErr) firstErr = e; }
+        if (meta.body && !embedBody) embedBody = meta.body;
+        if (meta.author && !embedAuthor) embedAuthor = meta.author;
+        if (em.some(x => x.type === 'video')) { out.length = 0; for (const it of em) out.push(it); break; }
+        if (!out.length && em.length) { for (const it of em) out.push(it); }
+      } catch (e) { if (!firstErr) firstErr = e; }
+    }
   }
   if (!out.length) throw firstErr || new Error('Telegram 解析没有返回媒体');
   const n = node || {};
@@ -3191,18 +3203,36 @@ let biliRemuxActive = 0;
 function handleBiliProxy(req, res, t) {
   const p = biliProxyVerify(t);
   if (!p) { res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('forbidden'); }
-  if (!FFMPEG_BIN) { res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('ffmpeg unavailable'); }
+  // 诊断版 502（2026-12-07 晚加）：本路由每个 502 正文都固定为 remux failed [<diag>]
+  // 且 <600 字，diag 含命中的 ffmpeg 路径（无则 none）、spawn 错误原文（如 ENOENT）、
+  // 退出码/信号、stderr 尾巴 ~200 字；同一行同步 console.log 进服务器日志。
+  // 起因：线上 502 正文只有光秃秃的 'remux failed'、stderr 为空，无法区分是二进制
+  // 缺失、spawn 失败还是流地址挂了——这次把四条失败出口（无 ffmpeg / spawn 出错 /
+  // 首字节前非零退出 / 看门狗超时）全部带上诊断。
+  let errBuf = '', spawnErr = '', exitInfo = '', timedOut = false, responded = false;
+  const send502 = why => {
+    if (responded) return; responded = true;
+    const parts = ['bin=' + (FFMPEG_BIN || 'none')];
+    if (why) parts.push(why);
+    if (spawnErr) parts.push('spawn: ' + spawnErr);
+    if (exitInfo) parts.push(exitInfo);
+    const tail = errBuf.replace(/\s+/g, ' ').trim().slice(-200);
+    if (tail) parts.push('stderr: ' + tail);
+    let body = 'remux failed [' + parts.join(' | ') + ']';
+    if (body.length > 580) body = body.slice(0, 580);
+    console.log('[bili-proxy] ' + body);
+    if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
+    try { res.end(body); } catch {}
+  };
+  if (!FFMPEG_BIN) return send502('no usable ffmpeg on this host');
   if (biliRemuxActive >= 3) { res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('busy, retry later'); }
   biliRemuxActive++;
   const cookie = process.env.BILI_COOKIE || '';
   const hdr = 'Referer: https://www.bilibili.com/\r\nUser-Agent: ' + BILI_UA + '\r\n' + (cookie ? 'Cookie: ' + cookie + '\r\n' : '');
   let ff = null;
   let sent = false, done = false;
-  let errBuf = '';
-  // 首字节前失败时把 ffmpeg 的 stderr 尾巴带进 502 正文（Render 日志之外也能定位真因）
-  const failBody = extra => { const tail = ((extra ? String(extra) + ' | ' : '') + errBuf).trim().slice(-2000); return tail ? 'remux failed: ' + tail : 'remux failed'; };
   const finish = () => { if (!done) { done = true; biliRemuxActive--; } };
-  const watchdog = setTimeout(() => { try { if (ff) ff.kill('SIGKILL'); } catch {} }, 600000);
+  const watchdog = setTimeout(() => { timedOut = true; try { if (ff) ff.kill('SIGKILL'); } catch {} }, 600000);
   try {
     ff = spawn(FFMPEG_BIN, ['-hide_banner', '-loglevel', 'error',
       '-headers', hdr, '-i', p.v,
@@ -3211,9 +3241,8 @@ function handleBiliProxy(req, res, t) {
       '-f', 'mp4', '-movflags', 'frag_keyframe+empty_moov+default_base_moof', 'pipe:1']);
   } catch (e) {
     clearTimeout(watchdog); finish();
-    console.error('[bili-proxy] spawn failed:', e && e.message ? e.message : e);
-    res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
-    return res.end(failBody(e && e.message));
+    spawnErr = e && e.message ? e.message : String(e);
+    return send502('spawn threw synchronously');
   }
   ff.stdout.on('data', chunk => {
     if (!sent) { sent = true; res.writeHead(200, { 'Content-Type': 'video/mp4', 'Cache-Control': 'no-store' }); }
@@ -3222,21 +3251,15 @@ function handleBiliProxy(req, res, t) {
   ff.stderr.on('data', d => { errBuf = (errBuf + d.toString()).slice(-2048); });
   ff.on('error', err => {
     clearTimeout(watchdog); finish();
-    if (!sent && !res.headersSent) {
-      console.error('[bili-proxy] ffmpeg error before any bytes:', err && err.message ? err.message : err, '| stderr tail:', errBuf.slice(-500));
-      res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
-      try { res.end(failBody(err && err.message)); } catch {}
-    }
-    else { try { res.destroy(); } catch {} }
+    spawnErr = err && err.message ? err.message : String(err);
+    if (!sent && !res.headersSent) send502('spawn error event');
+    else { console.log('[bili-proxy] ffmpeg error after bytes sent: ' + spawnErr); try { res.destroy(); } catch {} }
   });
-  ff.on('close', code => {
+  ff.on('close', (code, signal) => {
     clearTimeout(watchdog); finish();
-    if (!sent) {
-      console.error('[bili-proxy] ffmpeg exit ' + code + ' before any bytes:', errBuf.slice(-500));
-      if (!res.headersSent) { res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' }); try { res.end(failBody()); } catch {} }
-    } else {
-      try { res.end(); } catch {}
-    }
+    exitInfo = 'exit=' + code + (signal ? ' signal=' + signal : '');
+    if (!sent) send502(timedOut ? 'watchdog timeout (10min)' : 'ffmpeg exited before first byte');
+    else { try { res.end(); } catch {} }
   });
   res.on('close', () => { if (!done) { try { ff.kill('SIGKILL'); } catch {} } });
 }
@@ -3478,6 +3501,33 @@ const server = http.createServer(async (req, res) => {
         sv = digest(await r.json());
       } catch (e) { svErr = String((e && e.message) || e).slice(0, 200); }
       return json(res, 200, { ok: true, tikhub: th, tikhubErr: thErr, saver: sv, saverErr: svErr });
+    }
+    if (req.method === 'POST' && u.pathname === '/api/raw-tg') {
+      // TEMP 调试路由（Telegram 嵌入页兜底在 Render 上不生效调查）：验卡 + 口令，门禁与 /api/raw-ig2 完全一致；调查完即删。
+      // 两种嵌入页形态各抓一次，只回状态码/HTML 长度/有无视频/视频主机名——绝不回带 token 的完整文件地址。
+      const b = await readBody(req); const v = validateCard(b, clientIpOf(req));
+      if (v.error || b.k !== 'dbg-1216') return json(res, 404, { ok: false });
+      const url = String(b.url || '');
+      const m = url.match(/(?:t\.me|telegram\.me)\/(?:s\/)?([^/?#\s]+)\/(\d+)/i);
+      if (!m) return json(res, 200, { ok: false, error: 'not a t.me post link' });
+      const probe = async (form) => {
+        const r = { status: 0, htmlLen: 0, hasVideo: false, videoHost: '', err: '' };
+        try {
+          const er = await fetch('https://t.me/' + encodeURIComponent(m[1]) + '/' + encodeURIComponent(m[2]) + form, {
+            headers: { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15' },
+            redirect: 'follow',
+          });
+          r.status = er.status;
+          const html = await er.text();
+          r.htmlLen = html.length;
+          const vm = html.match(/<video[^>]+src="([^"]+)"/i);
+          if (vm) { r.hasVideo = true; try { r.videoHost = new URL(vm[1].replace(/&amp;/g, '&')).host; } catch {} }
+        } catch (e) { r.err = String((e && e.message) || e).slice(0, 200); }
+        return r;
+      };
+      const tme = await probe('?embed=1&mode=tme');
+      const plain = await probe('?embed=1');
+      return json(res, 200, { ok: true, tme, plain });
     }
     // admin
     if (req.method === 'POST' && u.pathname === '/api/admin/login') {
