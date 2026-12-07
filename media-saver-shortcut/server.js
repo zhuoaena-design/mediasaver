@@ -2844,6 +2844,21 @@ function igDeviceIds(cookie) {
   const hAnd = crypto.createHash('sha256').update('ig-android:' + seed, 'utf8').digest('hex');
   return { dsUserId, deviceId, androidId: 'android-' + hAnd.slice(0, 16) };
 }
+// www-claim 握手（phase 4）：IG 会在页面/API 响应头 x-ig-set-www-claim 里下发
+// 一枚令牌，登录态网页前端把它存下、在后续 API 请求上以 x-ig-www-claim 回放；
+// 带 claim 的请求可能拿到更全的 video_versions / video_dash_manifest（网页
+// /info/ 与帖子页实测都只给 720 且无清单，疑似就是差这一步握手）。服务器侧
+// 同款：只在内存里留最新一枚，不落盘，进程重启即回默认值 '0'（前端在拿到
+// 第一枚 claim 之前也是发 '0'）。parseInstagramViaSession 里任何一口味的响应
+// 带了新令牌就经此更新；读头失败绝不影响主流程。
+let igWwwClaim = '0';
+function igNoteWwwClaim(res) {
+  try {
+    const v = res && res.headers && typeof res.headers.get === 'function' ? res.headers.get('x-ig-set-www-claim') : null;
+    if (typeof v === 'string' && v) igWwwClaim = v;
+  } catch { /* 读响应头失败不影响主流程 */ }
+  return igWwwClaim;
+}
 // MPD 解析：零依赖正则。结构按 Period → AdaptationSet → Representation 三层走，
 // mimeType 可在 Representation 或 AdaptationSet 上，BaseURL 可在轨内、组内或
 // Period 内（就近继承）；URL 里的 &amp; 等 XML 实体必须还原。解析不出来返回
@@ -3019,6 +3034,7 @@ async function parseInstagramViaSession(url) {
       ...(csrf ? { 'x-csrftoken': csrf } : {}),
     },
   });
+  igNoteWwwClaim(r);
   if (!r.ok) { console.log('[ig-session] info status=' + r.status); throw new Error('IG 会话通道返回 ' + r.status); }
   const data = await r.json().catch(() => null);
   const node = data && Array.isArray(data.items) ? data.items[0] : null;
@@ -3046,6 +3062,7 @@ async function parseInstagramViaSession(url) {
         ...(csrf ? { 'x-csrftoken': csrf } : {}),
       },
     });
+    igNoteWwwClaim(ra);
     if (!ra.ok) console.log('[ig-session] app info status=' + ra.status);
     else {
       const da = await ra.json().catch(() => null);
@@ -3078,6 +3095,7 @@ async function parseInstagramViaSession(url) {
             'Referer': 'https://www.instagram.com/',
           },
         });
+        igNoteWwwClaim(rp);
         if (!rp.ok) console.log('[ig-session] page status=' + rp.status);
         else {
           const html = await rp.text();
@@ -3088,6 +3106,38 @@ async function parseInstagramViaSession(url) {
       }
     } catch (e) { console.log('[ig-session] page flavour failed: ' + (e && e.message ? e.message : String(e)).slice(0, 120)); }
   }
+  // phase 4：claimed 口味——把网页 /info/ 再问一遍，但带上 www-claim 握手头
+  // （x-ig-www-claim 回放内存里最新一枚、没有就发 '0'，外加网页前端同款的
+  // x-asbd-id）。放在网页载荷口味之后：帖子页响应若刚下发了新 claim，这一问
+  // 立刻就能用上。假设是 IG 对带 claim 的请求才下发更全的档位/清单。任何失败
+  // （状态码/无条目/网络错）只记日志，两变量留 null，下方选择逻辑完全不变。
+  let claimedNode = null, claimedDashPick = null;
+  try {
+    const rc = await fetch(infoUrl, {
+      headers: {
+        'Cookie': cookie,
+        'x-ig-app-id': IG_WEB_APP_ID,
+        'User-Agent': IG_WEB_UA,
+        'Referer': 'https://www.instagram.com/',
+        'x-ig-www-claim': igWwwClaim || '0',
+        'x-asbd-id': '129477',
+        ...(csrf ? { 'x-csrftoken': csrf } : {}),
+      },
+    });
+    igNoteWwwClaim(rc);
+    if (!rc.ok) console.log('[ig-session] claimed status=' + rc.status);
+    else {
+      const dc = await rc.json().catch(() => null);
+      claimedNode = dc && Array.isArray(dc.items) ? dc.items[0] : null;
+      if (!claimedNode) console.log('[ig-session] claimed no items in payload');
+      else {
+        claimedDashPick = igNodeDashPick(claimedNode);
+        const cvv = Array.isArray(claimedNode.video_versions) ? claimedNode.video_versions : [];
+        const cTop = cvv.reduce((mx, c) => Math.max(mx, (Number(c && c.width) || 0) * (Number(c && c.height) || 0)), 0);
+        console.log('[ig-session] claimed ok versions=' + cvv.length + ' topArea=' + cTop + ' dash=' + (claimedDashPick ? 'yes' : 'no') + ' dashTop=' + (claimedDashPick ? claimedDashPick.vw + 'x' + claimedDashPick.vh : '0x0'));
+      }
+    }
+  } catch (e) { console.log('[ig-session] claimed flavour failed: ' + (e && e.message ? e.message : String(e)).slice(0, 120)); }
   const topAreaOf = n => {
     const vv2 = n && Array.isArray(n.video_versions) ? n.video_versions : [];
     return vv2.reduce((mx, c) => Math.max(mx, (Number(c && c.width) || 0) * (Number(c && c.height) || 0)), 0);
@@ -3103,6 +3153,9 @@ async function parseInstagramViaSession(url) {
     srcNode = { video_versions: pageNode.video_versions, image_versions2: srcNode.image_versions2 };
     progTop = topAreaOf(pageNode);
   }
+  // claimed 口味若档位更高也参与竞争；它是完整的 media 节点，可直接作
+  // srcNode，提取万一为空时下方既有回退会退回网页口味节点，不弄坏解析。
+  if (claimedNode && topAreaOf(claimedNode) > progTop) { srcNode = claimedNode; progTop = topAreaOf(claimedNode); }
   const extractDedup = n => {
     const o = [];
     extractIgNode(n, o);
@@ -3115,7 +3168,7 @@ async function parseInstagramViaSession(url) {
   const vv = Array.isArray(node.video_versions) ? node.video_versions : [];
   const topV = vv.reduce((mx, c) => Math.max(mx, (Number(c && c.width) || 0) * (Number(c && c.height) || 0)), 0);
   console.log('[ig-session] ok n=' + media.length + ' topVideoArea=' + topV + ' versions=' + vv.length);
-  // DASH 清单：三口味（网页 API / App API / 网页载荷）各查一次并记日志，取面积最大者；胜出且 ffmpeg 可用时把视频项换成本站
+  // DASH 清单：四口味（网页 API / App API / 网页载荷 / claimed）各查一次并记日志，取面积最大者；胜出且 ffmpeg 可用时把视频项换成本站
   // ig-proxy 合流链接（封面/文案仍用渐进档那份）。清单挑选/签名/代理全在 try 里，
   // 任何异常都只记日志、保留渐进档结果。
   const dashWeb = igNodeDashPick(node);
@@ -3124,7 +3177,9 @@ async function parseInstagramViaSession(url) {
   console.log('[ig-session] app dash=' + (dashApp ? 'yes' : 'no') + ' dashTop=' + (dashApp ? dashApp.vw + 'x' + dashApp.vh : '0x0'));
   const dashPage = pageDashPick;
   console.log('[ig-session] page dash=' + (dashPage ? 'yes' : 'no') + ' dashTop=' + (dashPage ? dashPage.vw + 'x' + dashPage.vh : '0x0'));
-  const dashPick = [dashWeb, dashApp, dashPage].filter(Boolean).sort((a, b) => b.area - a.area)[0] || null;
+  // claimed 口味的清单挑选已在其 ok 日志行里报过（dash=/dashTop=），这里只入围竞争。
+  const dashClaimed = claimedDashPick;
+  const dashPick = [dashWeb, dashApp, dashPage, dashClaimed].filter(Boolean).sort((a, b) => b.area - a.area)[0] || null;
   if (igDashWins(dashPick, progTop) && FFMPEG_BIN) {
     try {
       const vi = media.findIndex(m => m.type === 'video');
