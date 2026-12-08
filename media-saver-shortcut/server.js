@@ -71,6 +71,251 @@ async function redisCmd(cmd) {
   if (!r.ok || !d || d.error) throw new Error('redis HTTP ' + r.status + (d && d.error ? ' ' + d.error : ''));
   return d.result;
 }
+// ---------- 解析缓存（两档：签名结果自适应 TTL；无签名结果永久存 + 30 天刷新） ----------
+// 设计（Jn 2026-12-09 批准）：
+//  - 签名档：解析完成后逐条读结果里媒体地址的过期时间，TTL = 最早过期 − 现在 − 20 分钟
+//    安全余量，夹在 [600s, 6h]；抽不到过期时间但地址带签名痕迹时，用平台保守回落值。
+//  - 永久档：结果里一条签名/会过期地址都没有（如 X/Pinterest/Reddit/公众号图片）时，
+//    与小红书版同款：Redis 不设 EX、包内带存入时间戳 t，满 30 天视为过期，下次命中时
+//    重解析覆盖（永久存 + 30 天刷新）。
+const PARSE_CACHE_OFF = process.env.MS_PARSE_CACHE === '0';
+const PARSE_CACHE_MARGIN_SEC = 1200;                          // 安全余量 20 分钟
+const PARSE_CACHE_MIN_SEC = 600;                              // 自适应 TTL 下限
+const PARSE_CACHE_MAX_SEC = 6 * 3600;                         // 签名档 TTL 上限 6 小时
+const PARSE_CACHE_PROXY_TTL_SEC = 7200;                       // 本站代理令牌寿命（yt/bili/ig-proxy、ig-file 均为 2h）
+const PARSE_CACHE_PERM_REFRESH_MS = 30 * 24 * 3600 * 1000;    // 永久档刷新周期 30 天
+const PARSE_CACHE_FALLBACK_TTL = { _default: 3600, sinaweibo: 1800, vimeo: 1800, twitch: 1800, snapchat: 1800, likee: 1800 };
+const parseCacheMem = new Map(); // Redis 未就绪时的兜底：key -> { payload, exp }
+
+function parseCacheKey(rawUrl, farmat, platId) {
+  // 归一与 parseMediaCore 开头同款：提取第一个链接、去尾随标点；再去 fragment、主机小写
+  let u = String(rawUrl || '');
+  const m = u.match(/https?:\/\/[^\s]+/);
+  if (m) u = m[0].replace(/[。，！？、；：""''（）《》.,!?;:'")\]]+$/, '');
+  try { const x = new URL(u); x.hash = ''; x.hostname = x.hostname.toLowerCase(); u = x.toString(); } catch {}
+  // farmat 归一：YouTube 与 parseMediaCore 的 fNorm 同名单；其他平台小写原文
+  let f = String(farmat || '').toLowerCase().trim();
+  if (platId === 'youtube') f = ['144', '240', '360', '480', '720', '1080', '1440', '2160', 'mp3'].includes(f) ? f : '1080';
+  return 'mediasaver:parsecache:v1:' + crypto.createHash('sha256').update(u + '|' + f).digest('hex');
+}
+
+// 从一条媒体地址抽过期信息：{ exp: epoch 秒 | null, signed: 是否带签名/会过期 }
+function parseUrlExpiry(rawUrl, nowSec) {
+  let u;
+  try { u = new URL(rawUrl); } catch { return { exp: null, signed: false }; }
+  // 本站代理令牌地址（/api/yt-proxy、/api/bili-proxy、/api/ig-proxy、/api/ig-file）：
+  // 令牌签发后 2 小时有效，解析时刻即签发时刻
+  if (/\/(yt|bili|ig)-proxy$/.test(u.pathname) || /\/ig-file$/.test(u.pathname)) {
+    return { exp: nowSec + PARSE_CACHE_PROXY_TTL_SEC, signed: true };
+  }
+  const q = u.searchParams;
+  const epochOf = (v) => { const n = Number(v); return Number.isFinite(n) && n > 1e9 && n < 4e9 ? Math.floor(n) : null; };
+  let exp = epochOf(q.get('expire')) ?? epochOf(q.get('x-expires')) ?? epochOf(q.get('deadline')) ?? epochOf(q.get('Expires'));
+  if (!exp && q.get('oe')) { // fbcdn/cdninstagram 的 oe= 是十六进制 epoch
+    const h = parseInt(q.get('oe'), 16);
+    if (Number.isFinite(h) && h > 1e9 && h < 4e9) exp = h;
+  }
+  // 签名痕迹（抽不到具体过期时间时，用来判定「签名但寿命未知」→ 走平台回落 TTL）
+  const signedHost = /(fbcdn\.net|cdninstagram\.com|googlevideo\.com|douyinvod\.com|bytecdn|bytedance|akamaized\.net|video\.weibo\.com|telegram|kwaicdn)/i.test(u.hostname);
+  const signedParam = ['ssig', 'sig', 'signature', 'policy', 'auth_key', 'hdnea', 'token', 'hmac'].some((k) => q.has(k));
+  return { exp, signed: !!exp || signedHost || signedParam };
+}
+
+// 给一份解析结果定档：{ tier: 'signed'|'permanent', ttlSec: 签名档秒数 | null }
+function parseCachePlanFor(media, platId) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const urls = [];
+  for (const item of media || []) {
+    if (typeof item === 'string') urls.push(item);
+    else if (item && typeof item.url === 'string') urls.push(item.url);
+    if (item && Array.isArray(item.urls)) for (const x of item.urls) if (typeof x === 'string') urls.push(x);
+  }
+  let earliest = Infinity, anySigned = false;
+  for (const u of urls) {
+    const r = parseUrlExpiry(u, nowSec);
+    if (r.signed) anySigned = true;
+    if (r.exp && r.exp < earliest) earliest = r.exp;
+  }
+  // 一条签名地址都没有 → 永久档
+  if (!anySigned && earliest === Infinity) return { tier: 'permanent', ttlSec: null };
+  // 有明确过期时间 → 自适应：最早过期 − 20 分钟余量，夹在 [600s, 6h]
+  if (earliest !== Infinity) {
+    const ttl = Math.max(PARSE_CACHE_MIN_SEC, Math.min(PARSE_CACHE_MAX_SEC, earliest - nowSec - PARSE_CACHE_MARGIN_SEC));
+    return { tier: 'signed', ttlSec: ttl };
+  }
+  // 签名但抽不到过期时间 → 平台保守回落
+  return { tier: 'signed', ttlSec: PARSE_CACHE_FALLBACK_TTL[platId] || PARSE_CACHE_FALLBACK_TTL._default };
+}
+
+// 存的包形状：{ t: 存入时刻 ms, tier, exp: 签名档的绝对过期 ms（永久档为 null）, result: { media, text } }
+// 读取时按 tier 分流：永久档看 t 是否满 30 天；签名档 Redis EX/内存 exp 已管过期，再按包内 exp 兜底核对。
+async function parseCacheGet(key) {
+  let raw = null;
+  if (USE_REDIS && redisReady) {
+    try { raw = await redisCmd(['GET', key]); } catch (e) { console.log('[parse-cache] redis get FAIL', e.message); }
+  }
+  if (!raw) {
+    const e = parseCacheMem.get(key);
+    if (e && e.exp > Date.now()) raw = e.payload;
+    else if (e) parseCacheMem.delete(key);
+  }
+  if (!raw) return null;
+  try {
+    const w = JSON.parse(raw);
+    if (!w || !w.result) return null;
+    if (w.tier === 'permanent') {
+      if (Date.now() - (w.t || 0) > PARSE_CACHE_PERM_REFRESH_MS) return null; // 满 30 天：当未命中，调用方重解析后覆盖
+      return w.result;
+    }
+    if (w.exp && Date.now() > w.exp) return null;
+    return w.result;
+  } catch { return null; }
+}
+
+function parseCacheSet(key, payload, ttlSec) {
+  // ttlSec 为 null = 永久档：Redis 不带 EX；内存兜底给 30 天 exp 防无限滞留（读侧仍按包内 t 判刷新）
+  if (USE_REDIS && redisReady) {
+    const cmd = ttlSec ? ['SET', key, payload, 'EX', String(ttlSec)] : ['SET', key, payload];
+    redisCmd(cmd).catch(e => console.log('[parse-cache] redis set FAIL', e.message));
+    return;
+  }
+  if (parseCacheMem.size > 500) parseCacheMem.clear();
+  parseCacheMem.set(key, { payload, exp: Date.now() + (ttlSec ? ttlSec * 1000 : PARSE_CACHE_PERM_REFRESH_MS) });
+}
+
+// 只缓存 parseMedia 的成功返回值 {media, text}；抛错/空结果天然不进缓存
+// （异常从 parseMedia 直接冒泡，走到处理器既有 catch，失败记录逻辑不变）。
+async function parseMediaCached(rawUrl, farmat, platId) {
+  if (PARSE_CACHE_OFF) return parseMedia(rawUrl, farmat);
+  const key = parseCacheKey(rawUrl, farmat, platId);
+  const hit = await parseCacheGet(key).catch(() => null);
+  if (hit && Array.isArray(hit.media) && hit.media.length) {
+    console.log('[parse-cache] hit plat=' + platId, String(rawUrl).slice(0, 80));
+    ledgerMarkCacheHit();
+    return hit;
+  }
+  const r = await parseMedia(rawUrl, farmat);
+  if (r && Array.isArray(r.media) && r.media.length) {
+    try {
+      const plan = parseCachePlanFor(r.media, platId);
+      const wrapper = {
+        t: Date.now(),
+        tier: plan.tier,
+        exp: plan.ttlSec ? Date.now() + plan.ttlSec * 1000 : null,
+        result: { media: r.media, text: r.text || null },
+      };
+      const payload = JSON.stringify(wrapper);
+      if (payload.length <= 200 * 1024) {
+        parseCacheSet(key, payload, plan.ttlSec);
+        console.log('[parse-cache] store plat=' + platId + ' tier=' + plan.tier + (plan.ttlSec ? ' ttl=' + plan.ttlSec + 's' : ' (permanent, 30d refresh)'));
+      }
+    } catch {}
+  }
+  console.log('[parse-cache] miss plat=' + platId, String(rawUrl).slice(0, 80));
+  return r;
+}
+
+// ---------- 解析成本账本（为后台经营看板备数据；只记账，绝不影响解析响应） ----------
+// 每次 /api/parse 在解析阶段真实发生的付费调用都记一笔：通道（tikhub/saver）、接口、
+// 单价折算人民币、成败、是否命中缓存、耗时。通道助手（tikhub/tikhubPost，以及
+// parseViaSaver / youtubeAllInOneFallback 里的 Saver 请求点）通过 AsyncLocalStorage
+// 拿到当前解析的上下文记账；不在 /api/parse 上下文里的调用（如诊断接口）自动不记。
+// SaverAPI 是包月订阅：记次数、单价记 0。账本全程 try/catch、fire-and-forget（调用方
+// 不 await），Redis 未就绪时退内存（仿 igFileMem 先例），记账故障绝不拖垮解析。
+const { AsyncLocalStorage } = require('async_hooks');
+const USD_CNY = 7.2; // TikHub 美元单价 → 人民币的统一折算汇率
+const TIKHUB_DEFAULT_USD = 0.002; // 未知接口的默认单价（美元/次）
+// 已知接口单价（美元/次，TikHub 官方价目/实测记录）：IG v2 $0.002、v3 $0.008、v1 $0.001
+const TIKHUB_PRICE_USD = {
+  '/api/v1/instagram/v2/fetch_post_info': 0.002,
+  '/api/v1/instagram/v3/get_post_info_by_code': 0.008,
+  '/api/v1/instagram/v1/fetch_post_by_url': 0.001,
+};
+const ledgerAls = new AsyncLocalStorage();
+const LEDGER_DAY_EX_SEC = 40 * 24 * 3600; // 每日聚合在 Redis 里保留约 40 天
+const ledgerMem = { day: '', agg: null, events: [], loaded: false };
+let ledgerLoadP = null;
+let ledgerSeq = 0; // 事件序号在 ledgerEmit 调用瞬间同步分配，保证事件环顺序不被并发的异步落账打乱
+
+function ledgerDayStr(ts) {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(ts || Date.now()));
+}
+function ledgerNewAgg(day) {
+  return { day, parses: 0, successes: 0, failures: 0, cacheHits: 0, totalCost: 0, totalMs: 0, channels: { tikhub: { calls: 0, cost: 0 }, saver: { calls: 0, cost: 0 } }, platforms: {}, cards: {} };
+}
+const rmb4 = n => Math.round((Number(n) || 0) * 10000) / 10000;
+// 通道调用点记一笔（无解析上下文时静默跳过）；在 fetch 之前记——调用失败也花了钱
+function ledgerNote(channel, route) {
+  try {
+    const s = ledgerAls.getStore();
+    if (!s) return;
+    const usd = channel === 'tikhub' ? (TIKHUB_PRICE_USD[route] ?? TIKHUB_DEFAULT_USD) : 0;
+    s.calls.push({ ch: channel, route: String(route || ''), cost: channel === 'tikhub' ? rmb4(usd * USD_CNY) : 0 });
+  } catch {}
+}
+function ledgerMarkCacheHit() {
+  try { const s = ledgerAls.getStore(); if (s) s.cacheHit = true; } catch {}
+}
+async function ledgerLoadIfNeeded(day) {
+  if (ledgerMem.loaded && ledgerMem.day === day) return;
+  if (ledgerLoadP) { await ledgerLoadP; if (ledgerMem.loaded && ledgerMem.day === day) return; }
+  ledgerLoadP = (async () => {
+    ledgerMem.day = day;
+    ledgerMem.agg = ledgerNewAgg(day);
+    ledgerMem.loaded = true;
+    if (USE_REDIS && redisReady) {
+      try {
+        const raw = await redisCmd(['GET', 'mediasaver:ledger:day:' + day]);
+        if (raw) { const p = JSON.parse(raw); if (p && p.day === day && typeof p.parses === 'number') ledgerMem.agg = p; }
+        const ev = await redisCmd(['GET', 'mediasaver:ledger:events']);
+        if (ev) { const a = JSON.parse(ev); if (Array.isArray(a)) ledgerMem.events = a.slice(0, 300); }
+      } catch {}
+    }
+  })();
+  try { await ledgerLoadP; } finally { ledgerLoadP = null; }
+}
+function ledgerPersist() {
+  if (!(USE_REDIS && redisReady) || !ledgerMem.agg) return;
+  redisCmd(['SET', 'mediasaver:ledger:day:' + ledgerMem.day, JSON.stringify(ledgerMem.agg), 'EX', String(LEDGER_DAY_EX_SEC)]).catch(() => {});
+  redisCmd(['SET', 'mediasaver:ledger:events', JSON.stringify(ledgerMem.events), 'EX', String(LEDGER_DAY_EX_SEC)]).catch(() => {});
+}
+// 记一笔解析事件（fire-and-forget：调用方不 await；内部异常全吞）
+function ledgerEmit(ev) {
+  const seq = ++ledgerSeq;
+  (async () => {
+    try {
+      const now = Date.now();
+      const day = ledgerDayStr(now);
+      await ledgerLoadIfNeeded(day);
+      const agg = ledgerMem.agg;
+      if (!agg) return;
+      const calls = Array.isArray(ev.calls) ? ev.calls : [];
+      const total = rmb4(calls.reduce((s, c) => s + (Number(c.cost) || 0), 0));
+      const evt = { seq, at: new Date(now).toISOString(), day, platform: String(ev.platform || ''), card: String(ev.card || ''), tier: String(ev.tier || ''), ok: !!ev.ok, cacheHit: !!ev.cacheHit, ms: Math.max(0, Math.round(Number(ev.ms) || 0)), cost: total, calls: calls.map(c => ({ ch: c.ch, route: String(c.route || ''), cost: rmb4(c.cost) })) };
+      agg.parses++;
+      if (evt.ok) agg.successes++; else agg.failures++;
+      if (evt.cacheHit) agg.cacheHits++;
+      agg.totalCost = rmb4(agg.totalCost + total);
+      agg.totalMs += evt.ms;
+      for (const c of evt.calls) {
+        const ch = agg.channels[c.ch] || (agg.channels[c.ch] = { calls: 0, cost: 0 });
+        ch.calls++; ch.cost = rmb4(ch.cost + (Number(c.cost) || 0));
+      }
+      const pl = agg.platforms[evt.platform || 'unknown'] || (agg.platforms[evt.platform || 'unknown'] = { n: 0, ok: 0, fail: 0, cost: 0 });
+      pl.n++; if (evt.ok) pl.ok++; else pl.fail++;
+      pl.cost = rmb4(pl.cost + total);
+      if (evt.card) {
+        const cd = agg.cards[evt.card] || (agg.cards[evt.card] = { n: 0, cost: 0 });
+        cd.n++; cd.cost = rmb4(cd.cost + total);
+      }
+      ledgerMem.events.push(evt);
+      ledgerMem.events.sort((a, b) => (b.seq || 0) - (a.seq || 0));
+      if (ledgerMem.events.length > 300) ledgerMem.events.length = 300;
+      ledgerPersist();
+    } catch {}
+  })().catch(() => {});
+}
+
 async function initData() {
   if (USE_REDIS) {
     try {
@@ -523,6 +768,7 @@ function collectMedia(node, out) {
 const YT_MUXED_ITAGS = new Set([18, 22, 37, 38, 59, 78, 43, 44, 45, 46, 82, 83, 84, 85, 100, 101, 102]);
 async function youtubeAllInOneFallback(url, f) {
   try {
+    ledgerNote('saver', '/api/all-in-one-downloader-api');
     const r = await fetch(`${SAVER_BASE}/api/all-in-one-downloader-api?url=${encodeURIComponent(url)}`, {
       headers: { 'x-api-key': SAVER_KEY, 'Accept': 'application/json' },
     });
@@ -1161,6 +1407,7 @@ async function parseViaSaver(url, farmat) {
     const f = ALLOWED.includes(String(farmat)) ? String(farmat) : '1080';
     let d = null, apiErr = null;
     try {
+      ledgerNote('saver', '/api/youtube-api');
       const r = await fetch(`${SAVER_BASE}/api/youtube-api?url=${encodeURIComponent(url)}&farmat=${f}`, {
         headers: { 'x-api-key': SAVER_KEY, 'Accept': 'application/json' },
       });
@@ -1201,6 +1448,7 @@ async function parseViaSaver(url, farmat) {
     console.log('[parse] youtube farmat=' + f + ' n=' + out.length, out.map(x => x.type).join(','));
     return { media: out, text: makeText({ title: typeof d.title === 'string' ? d.title : '', body: typeof d.description === 'string' ? d.description : '', author: (typeof d.author === 'string' && d.author) || (typeof d.channel === 'string' ? d.channel : '') }, url) };
   }
+  ledgerNote('saver', '/api/all-in-one-downloader-api');
   const r = await fetch(`${SAVER_BASE}/api/all-in-one-downloader-api?url=${encodeURIComponent(url)}`, {
     headers: { 'x-api-key': SAVER_KEY, 'Accept': 'application/json' },
   });
@@ -1273,6 +1521,7 @@ const DOMESTIC_HOSTS = new RegExp(CN_HOST_SRC + '|xiaohongshu\\.com|xhslink\\.co
 const TIKHUB_GLOBAL_HOSTS = /(reddit\.com|redd\.it|lemon8|t\.me|telegram\.me)/i;
 
 async function tikhub(p) {
+  ledgerNote('tikhub', String(p).split('?')[0]);
   const r = await fetch(TIKHUB_BASE + p, { headers: { 'Authorization': 'Bearer ' + TIKHUB_KEY, 'Accept': 'application/json' } });
   const d = await r.json().catch(() => null);
   if (!r.ok || !d || (d.code !== undefined && d.code !== 200)) throw new Error('HTTP ' + r.status + (d && d.message ? '：' + d.message : ''));
@@ -1282,6 +1531,7 @@ async function tikhub(p) {
 
 // 公众号 wechat_mp/v2 系列是 POST + JSON 体（{url, raw}），与上面的 GET 助手同款错误处理
 async function tikhubPost(p, bodyObj) {
+  ledgerNote('tikhub', String(p).split('?')[0]);
   const r = await fetch(TIKHUB_BASE + p, {
     method: 'POST',
     headers: { 'Authorization': 'Bearer ' + TIKHUB_KEY, 'Accept': 'application/json', 'Content-Type': 'application/json' },
@@ -5273,10 +5523,12 @@ const server = http.createServer(async (req, res) => {
       const ctier = normTier(v.card.tier), cchan = channelOfUrl(purl);
       if (ctier === 'cn' && cchan === 'global') { recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: false, ms: Date.now() - parseT0, error: '该链接是海外平台，国内版不包含海外保存；升级通用版即可使用，可联系卖家补差价换卡' }); return json(res, 403, { ok: false, error: '该链接是海外平台，国内版不包含海外保存；升级通用版即可使用，可联系卖家补差价换卡' }); }
       if (ctier === 'global' && cchan === 'cn') { recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: false, ms: Date.now() - parseT0, error: '该链接是国内平台，海外版不包含国内保存；升级通用版即可使用，可联系卖家补差价换卡' }); return json(res, 403, { ok: false, error: '该链接是国内平台，海外版不包含国内保存；升级通用版即可使用，可联系卖家补差价换卡' }); }
+      const ledCtx = { calls: [], cacheHit: false };
       try {
-        const r = await parseMedia(String(b.url || ''), String(b.farmat || ''));
+        const r = await ledgerAls.run(ledCtx, () => parseMediaCached(String(b.url || ''), String(b.farmat || ''), pPlat));
         v.card.useCount++; v.card.lastUsedAt = new Date().toISOString(); saveData(data);
         recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: true, ms: Date.now() - parseT0 });
+        ledgerEmit({ card: pCard, platform: pPlat, tier: ctier, ok: true, ms: Date.now() - parseT0, calls: ledCtx.calls, cacheHit: ledCtx.cacheHit });
         const resp = { ok: true, media: r.media, platform: pPlat, daysLeft: daysLeftOf(v.card), expiresAt: v.card.expiresAt };
         if (r.text) resp.text = r.text; // 帖子正文（备忘录备份用）：没正文就不带这个字段，老版指令无感
         return json(res, 200, resp);
@@ -5295,6 +5547,7 @@ const server = http.createServer(async (req, res) => {
           }
         } catch {}
         recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: false, ms: Date.now() - parseT0, error: String(e.message || e), logged: loggedPf });
+        ledgerEmit({ card: pCard, platform: pPlat, tier: ctier, ok: false, ms: Date.now() - parseT0, calls: ledCtx.calls, cacheHit: false });
         return json(res, 422, { ok: false, error: e.message });
       }
     }
