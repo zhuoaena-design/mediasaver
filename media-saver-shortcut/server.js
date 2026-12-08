@@ -3123,9 +3123,16 @@ function igCookieMerged() {
   const extra = process.env.IG_COOKIE_EXTRA || '';
   if (!extra) return base;
   const map = new Map();
-  const eat = s => { for (const part of String(s).split(';')) { const i = part.indexOf('='); if (i <= 0) continue; const k = part.slice(0, i).trim(); const v = part.slice(i + 1).trim(); if (k) map.set(k, v); } };
+  // 分隔符同时认半角 ; 和全角 ；（环境变量手填时输入法可能打出全角分号，
+  // 全角字符进 HTTP 头会让 Node/Python 的 latin-1 编码直接抛错、整条会话
+  // 通道静默回落——2026-12-08 实测踩中）。合并后统一清掉所有非 latin-1
+  // 字符兜底：IG 的 cookie 值都是 ASCII token，清掉的一定是误入的杂质。
+  const eat = s => { for (const part of String(s).split(/[;；]/)) { const i = part.indexOf('='); if (i <= 0) continue; const k = part.slice(0, i).trim(); const v = part.slice(i + 1).trim(); if (k) map.set(k, v); } };
   eat(base); eat(extra);
-  return [...map.entries()].map(([k, v]) => k + '=' + v).join('; ');
+  const joined = [...map.entries()].map(([k, v]) => k + '=' + v).join('; ');
+  const clean = joined.replace(/[^\x00-\xFF]/g, '');
+  if (clean !== joined) console.log('[ig-session] cookie sanitized (non-latin1 chars stripped)');
+  return clean;
 }
 
 async function parseInstagramViaSession(url) {
