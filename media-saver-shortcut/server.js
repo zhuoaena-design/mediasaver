@@ -3016,6 +3016,18 @@ function igProxyVerify(t) {
   } catch { return null; }
 }
 
+// ig-file 短链存储（ytfix19）：内存 Map 兜底 + Redis 主存（服务重启不丢）
+const igFileMem = new Map();
+async function igFileResolve(id) {
+  if (!/^[a-f0-9]{16}$/.test(String(id || ''))) return null;
+  const m = igFileMem.get(String(id));
+  if (m && m.exp > Date.now()) { try { const p = JSON.parse(m.payload); if (p && typeof p.v === 'string' && /^https:\/\//i.test(p.v)) return { v: p.v, a: typeof p.a === 'string' ? p.a : '' }; } catch {} }
+  if (USE_REDIS && redisReady) {
+    try { const raw = await redisCmd(['GET', 'igfile:' + String(id)]); if (raw) { const p = JSON.parse(raw); if (p && typeof p.v === 'string' && /^https:\/\//i.test(p.v)) return { v: p.v, a: typeof p.a === 'string' ? p.a : '' }; } } catch {}
+  }
+  return null;
+}
+
 // ---- IG 会话 phase 5（2026-12-08）：家庭中转传输 + legacy 口味 ----
 // 中转：IG 对机房出口 IP 的信任度天然低（四口味同问同顶 720、无清单，共同点
 // 只剩出口）。配了 IG_RELAY_URL + IG_RELAY_TOKEN 时，会话口味的请求先 POST 到
@@ -3857,7 +3869,7 @@ function probeReferer(u) {
 async function verifyMedia(media) {
   const check = async (m) => {
     // 本站合流代理链接不能探测：一探就会白白启动一次 ffmpeg 合流，直接放行
-    if (m && typeof m.url === 'string' && (m.url.includes('/api/bili-proxy?') || m.url.includes('/api/ig-proxy?'))) return true;
+    if (m && typeof m.url === 'string' && (m.url.includes('/api/bili-proxy?') || m.url.includes('/api/ig-proxy?') || m.url.includes('/api/ig-file?'))) return true;
     try {
       const ctl = new AbortController();
       const to = setTimeout(() => ctl.abort(), 8000);
@@ -4752,9 +4764,7 @@ function handleBiliProxy(req, res, t) {
 // 差别只有两处：① 取流走 IG CDN：带 IG_COOKIE + IG 安卓 UA，不需要 Referer；
 // ② 音频轨可缺省（清单无音频轨时令牌 a 为空串）——此时单输入只合视频一条。
 let igRemuxActive = 0;
-function handleIgProxy(req, res, t) {
-  const p = igProxyVerify(t);
-  if (!p) { res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('forbidden'); }
+function handleIgProxy(req, res, p) {
   // 诊断版 502 与 bili-proxy 同格式：remux failed [<diag>] 且 <600 字
   let errBuf = '', spawnErr = '', exitInfo = '', timedOut = false, responded = false;
   const send502 = why => {
@@ -5124,7 +5134,9 @@ const server = http.createServer(async (req, res) => {
     // YouTube 分离流合流代理（同款：签名令牌即凭证，无需卡密）
     if (req.method === 'GET' && u.pathname === '/api/yt-proxy') return handleYtProxy(req, res, u.searchParams.get('t'));
     // Instagram DASH 分离流合流代理（同款：签名令牌即凭证，无需卡密）
-    if (req.method === 'GET' && u.pathname === '/api/ig-proxy') return handleIgProxy(req, res, u.searchParams.get('t'));
+    if (req.method === 'GET' && u.pathname === '/api/ig-proxy') { const t = u.searchParams.get('t'); const p = igProxyVerify(t); if (!p) { console.log('[ig-proxy] verify failed len=' + String(t || '').length); res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('forbidden'); } return handleIgProxy(req, res, p); }
+    // IG 短链合流（ytfix19）：mint 时载荷已存，手机只带 16 位 id 来取，避开长 URL 发送被改坏
+    if (req.method === 'GET' && u.pathname === '/api/ig-file') { const p = await igFileResolve(u.searchParams.get('id')); if (!p) { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('gone'); } return handleIgProxy(req, res, p); }
     const buyM = u.pathname.match(/^\/buy\/([A-Za-z0-9-]+)$/);
     if (req.method === 'GET' && buyM) {
       normalizeData();
@@ -5347,7 +5359,15 @@ const server = http.createServer(async (req, res) => {
       if (!igCdnOk(b.v)) return json(res, 200, { ok: false, error: '视频地址不在 IG CDN 白名单' });
       if (b.a && !igCdnOk(b.a)) return json(res, 200, { ok: false, error: '音频地址不在 IG CDN 白名单' });
       const url = SITE_BASE + '/api/ig-proxy?t=' + igProxySign(String(b.v), String(b.a || ''));
-      return json(res, 200, { ok: true, url });
+      // 短链（ytfix19）：约 1400 字的令牌 URL 经手机「获取 URL 的内容」发送会被
+      // 改坏——2026-12-08 实测同一令牌 VM 直请求 200 合流成功、手机请求 403。
+      // 改为载荷存 Redis+内存双写，url 字段回短链 /api/ig-file?id=…（约 60 字）；
+      // tokenUrl 保留长链供调试。有效期 2 小时，与令牌对齐。
+      const fid = crypto.randomBytes(8).toString('hex');
+      const payload = JSON.stringify({ v: String(b.v), a: String(b.a || '') });
+      igFileMem.set(fid, { payload, exp: Date.now() + 2 * 3600 * 1000 });
+      if (USE_REDIS && redisReady) redisCmd(['SET', 'igfile:' + fid, payload, 'EX', '7200']).catch(e => console.log('[ig-mint] redis store FAIL', e.message));
+      return json(res, 200, { ok: true, url: SITE_BASE + '/api/ig-file?id=' + fid, tokenUrl: url });
     }
     // admin
     if (req.method === 'POST' && u.pathname === '/api/admin/login') {
