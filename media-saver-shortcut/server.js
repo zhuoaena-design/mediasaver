@@ -5335,6 +5335,20 @@ const server = http.createServer(async (req, res) => {
       const candidates = scanRenditions({ data: cap.data });
       return json(res, 200, { ok: true, platform: plat, channel: cap.channel, count: candidates.length, candidates });
     }
+    if (req.method === 'POST' && u.pathname === '/api/ig-mint') {
+      // IG 超清模式发牌（买家自愿选走）：买家在 Safari 的 IG 登录页里用「在网页上
+      // 运行 JavaScript」拿到 DASH 清单、挑出最高清视频轨 + 音频轨直链回传本站；
+      // 这里只做验卡 + CDN 域名白名单校验，再签一张现成的 ig-proxy 令牌给手机合流。
+      // 白名单是硬线（只许 cdninstagram.com / fbcdn.net），防本站被当 SSRF 跳板。
+      const b = await readBody(req); const v = validateCard(b, clientIpOf(req));
+      if (v.error) return json(res, 200, { ok: false, error: v.error });
+      if (!v.card.activatedAt) return json(res, 200, { ok: false, error: '卡密尚未激活，请先激活' });
+      const igCdnOk = s => { try { const x = new URL(String(s || '')); return x.protocol === 'https:' && /(^|\.)(cdninstagram\.com|fbcdn\.net)$/.test(x.hostname); } catch { return false; } };
+      if (!igCdnOk(b.v)) return json(res, 200, { ok: false, error: '视频地址不在 IG CDN 白名单' });
+      if (b.a && !igCdnOk(b.a)) return json(res, 200, { ok: false, error: '音频地址不在 IG CDN 白名单' });
+      const url = SITE_BASE + '/api/ig-proxy?t=' + igProxySign(String(b.v), String(b.a || ''));
+      return json(res, 200, { ok: true, url });
+    }
     // admin
     if (req.method === 'POST' && u.pathname === '/api/admin/login') {
       const b = await readBody(req);
