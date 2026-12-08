@@ -3064,11 +3064,11 @@ async function igFetch(url, headers) {
         });
         payload = await rr.json().catch(() => null);
       } finally { clearTimeout(timer); }
-      if (!rr.ok || !payload || payload.ok !== true) throw new Error('relay not ok');
+      if (!rr.ok || !payload || payload.ok !== true) throw new Error('relay not ok http=' + rr.status + (payload && payload.error ? ' err=' + String(payload.error).slice(0, 60) : ''));
       const bodyText = typeof payload.body === 'string' ? payload.body : (payload.body == null ? '' : JSON.stringify(payload.body));
       return igRelayResponse(Number(payload.status) || 0, payload.headers || {}, bodyText);
     } catch (e) {
-      if (!igRelayState.failLogged) { igRelayState.failLogged = true; console.log('[ig-session] relay failed, direct fallback'); }
+      if (!igRelayState.failLogged) { igRelayState.failLogged = true; console.log('[ig-session] relay failed (' + (e && e.message ? String(e.message).slice(0, 120) : 'unknown') + '), direct fallback'); }
     }
   }
   return fetch(url, { headers });
@@ -3113,9 +3113,25 @@ function igLegacyNode(data) {
   return null;
 }
 
+// IG cookie 合并：IG_COOKIE（基底，含 HttpOnly 的 sessionid）+ IG_COOKIE_EXTRA
+// （浏览器 document.cookie 的非 HttpOnly 集：mid / ig_did / datr 等设备标识）。
+// 同名以 EXTRA 为准（浏览器里的更新），只在基底出现的名字（如 sessionid）保留。
+// 2026-12-08 浏览器控制台实测：全套 cookie 时 media/info 才带
+// video_dash_manifest（含 1916x1080 档）；只带 3 个 cookie 的裸请求不给清单。
+function igCookieMerged() {
+  const base = process.env.IG_COOKIE || '';
+  const extra = process.env.IG_COOKIE_EXTRA || '';
+  if (!extra) return base;
+  const map = new Map();
+  const eat = s => { for (const part of String(s).split(';')) { const i = part.indexOf('='); if (i <= 0) continue; const k = part.slice(0, i).trim(); const v = part.slice(i + 1).trim(); if (k) map.set(k, v); } };
+  eat(base); eat(extra);
+  return [...map.entries()].map(([k, v]) => k + '=' + v).join('; ');
+}
+
 async function parseInstagramViaSession(url) {
-  const cookie = process.env.IG_COOKIE || '';
+  const cookie = igCookieMerged();
   if (!cookie) throw new Error('IG 会话未配置');
+  console.log('[ig-session] cookie names=' + cookie.split(';').map(s => s.split('=')[0].trim()).filter(Boolean).join(','));
   const cm = String(url).match(/instagram\.com\/(?:reel|reels|p|tv)\/([A-Za-z0-9_-]+)/i);
   if (!cm) throw new Error('IG 会话通道只处理帖子/ Reel 链接');
   const mediaId = igShortcodeToMediaId(cm[1]);
@@ -4751,7 +4767,7 @@ function handleIgProxy(req, res, t) {
   if (!FFMPEG_BIN) return send502('no usable ffmpeg on this host');
   if (igRemuxActive >= 3) { res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('busy, retry later'); }
   igRemuxActive++;
-  const cookie = process.env.IG_COOKIE || '';
+  const cookie = igCookieMerged();
   const os = require('os');
   const { Readable, Transform } = require('stream');
   const { pipeline } = require('stream/promises');
