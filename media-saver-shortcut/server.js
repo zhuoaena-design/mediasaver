@@ -997,7 +997,7 @@ function collectMedia(node, out) {
       else if (isImageUrl(u) || t.includes('image') || t.includes('photo') || t.includes('carousel') || t.includes('graphic') || t.includes('album')) out.push({ url: u, type: 'image' });
       else if (node.download_url === u) out.push({ url: u, type: 'video' }); // 主下载链接且无从判型时按视频兜底（顶层会在 parseViaSaver 按 d.type 修正图片帖）
     }
-    ['medias', 'media', 'downloads', 'links', 'results', 'result', 'data', 'images', 'photos', 'carousel', 'items', 'urls', 'children', 'resources', 'list', 'post', 'detail', 'info', 'content'].forEach(k => { if (node[k]) collectMedia(node[k], out); });
+    ['medias', 'media', 'downloads', 'links', 'results', 'result', 'data', 'images', 'photos', 'videos', 'carousel', 'items', 'urls', 'children', 'resources', 'list', 'post', 'detail', 'info', 'content'].forEach(k => { if (node[k]) collectMedia(node[k], out); });
   }
 }
 
@@ -3995,7 +3995,7 @@ function extractTelegram(data, postId, out) {
       if (typeof v === 'string') { push(v, type); return; }
       if (Array.isArray(v)) { v.forEach(x => take(x, type)); return; }
       if (typeof v === 'object') {
-        const u = v.url || v.src || v.file_url || v.download_url;
+        const u = v.url || v.src || v.file_url || v.download_url || (typeof v.file === 'string' ? v.file : (v.file && typeof v.file === 'object' ? (v.file.url || v.file.src || '') : ''));
         if (typeof u === 'string') push(u, type);
         const th = v.thumbnail || v.thumb || v.poster;
         const tu = typeof th === 'string' ? th : (th && typeof th === 'object' ? (th.url || th.src) : '');
@@ -4004,7 +4004,9 @@ function extractTelegram(data, postId, out) {
     };
     take(node.photo, 'image');
     take(node.video, 'video');
-    if (node.media && typeof node.media === 'object' && !Array.isArray(node.media)) { take(node.media.photo, 'image'); take(node.media.video, 'video'); }
+    take(node.photos, 'image');
+    take(node.videos, 'video');
+    if (node.media && typeof node.media === 'object' && !Array.isArray(node.media)) { take(node.media.photo, 'image'); take(node.media.video, 'video'); take(node.media.photos, 'image'); take(node.media.videos, 'video'); }
     if (Array.isArray(node.media)) node.media.forEach(mo => {
       if (!mo || typeof mo !== 'object') return;
       take(mo.photo, 'image'); take(mo.video, 'video');
