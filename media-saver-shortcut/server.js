@@ -4679,8 +4679,8 @@ function renderDash(d){
   kpiBox.innerHTML=cell(t.users,'今日使用人数')+cell(t.runs,'今日使用人次')+cell(t.activations,'今日新激活')+cell(t.issuedCards,'今日发卡数')+cell(money(t.revenue),'今日营收（估算）')+cell(money(t.cost),'今日成本')+cell(money(t.profit),'今日净盈利（估算）')+cell((t.successRate===null?'—':t.successRate+'%')+' / '+(t.avgMs?(t.avgMs/1000).toFixed(2)+'s':'—'),'今日成功率 / 平均耗时');
   dashUpd.textContent='更新于 '+new Date(d.generatedAt).toLocaleTimeString('zh-CN',{hour12:false});
   var pb='';
-  if(d.pending.ordersPaid>0)pb+='<span class="pend-badge warn" onclick="jumpSec(\'sec-orders\')">🛒 待发卡订单 '+d.pending.ordersPaid+'</span> ';
-  if(d.pending.claimsPending>0)pb+='<span class="pend-badge warn" onclick="jumpSec(\'sec-claims\')">🎫 待核对取卡 '+d.pending.claimsPending+'</span>';
+  if(d.pending.ordersPaid>0)pb+='<span class="pend-badge warn" onclick="jumpSec(&quot;sec-orders&quot;)">🛒 待发卡订单 '+d.pending.ordersPaid+'</span> ';
+  if(d.pending.claimsPending>0)pb+='<span class="pend-badge warn" onclick="jumpSec(&quot;sec-claims&quot;)">🎫 待核对取卡 '+d.pending.claimsPending+'</span>';
   pendBadges.innerHTML=pb;
   if(d.pending.ordersPaid>0&&secState['sec-orders']===undefined)secBodyOpen('sec-orders',true);
   if(d.pending.claimsPending>0&&secState['sec-claims']===undefined)secBodyOpen('sec-claims',true);
