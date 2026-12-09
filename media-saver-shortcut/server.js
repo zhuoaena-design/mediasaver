@@ -241,7 +241,7 @@ function ledgerDayStr(ts) {
   return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(ts || Date.now()));
 }
 function ledgerNewAgg(day) {
-  return { day, parses: 0, successes: 0, failures: 0, cacheHits: 0, totalCost: 0, totalMs: 0, channels: { tikhub: { calls: 0, cost: 0 }, saver: { calls: 0, cost: 0 } }, platforms: {}, cards: {} };
+  return { day, parses: 0, successes: 0, failures: 0, cacheHits: 0, totalCost: 0, totalMs: 0, channels: { tikhub: { calls: 0, cost: 0 }, saver: { calls: 0, cost: 0 } }, platforms: {}, cards: {}, urls: {} };
 }
 const rmb4 = n => Math.round((Number(n) || 0) * 10000) / 10000;
 // 通道调用点记一笔（无解析上下文时静默跳过）；在 fetch 之前记——调用失败也花了钱
@@ -291,7 +291,7 @@ function ledgerEmit(ev) {
       if (!agg) return;
       const calls = Array.isArray(ev.calls) ? ev.calls : [];
       const total = rmb4(calls.reduce((s, c) => s + (Number(c.cost) || 0), 0));
-      const evt = { seq, at: new Date(now).toISOString(), day, platform: String(ev.platform || ''), card: String(ev.card || ''), tier: String(ev.tier || ''), ok: !!ev.ok, cacheHit: !!ev.cacheHit, ms: Math.max(0, Math.round(Number(ev.ms) || 0)), cost: total, calls: calls.map(c => ({ ch: c.ch, route: String(c.route || ''), cost: rmb4(c.cost) })) };
+      const evt = { seq, at: new Date(now).toISOString(), day, platform: String(ev.platform || ''), card: String(ev.card || ''), tier: String(ev.tier || ''), ok: !!ev.ok, cacheHit: !!ev.cacheHit, url: String(ev.url || '').slice(0, 200), ms: Math.max(0, Math.round(Number(ev.ms) || 0)), cost: total, calls: calls.map(c => ({ ch: c.ch, route: String(c.route || ''), cost: rmb4(c.cost) })) };
       agg.parses++;
       if (evt.ok) agg.successes++; else agg.failures++;
       if (evt.cacheHit) agg.cacheHits++;
@@ -307,6 +307,12 @@ function ledgerEmit(ev) {
       if (evt.card) {
         const cd = agg.cards[evt.card] || (agg.cards[evt.card] = { n: 0, cost: 0 });
         cd.n++; cd.cost = rmb4(cd.cost + total);
+      }
+      // 当日热门帖子计数：不同 URL 上限 200 个/天（超限后只给已有 URL 计数，防日聚合膨胀）
+      if (evt.url) {
+        if (!agg.urls || typeof agg.urls !== 'object') agg.urls = {};
+        if (agg.urls[evt.url] !== undefined) agg.urls[evt.url]++;
+        else if (Object.keys(agg.urls).length < 200) agg.urls[evt.url] = 1;
       }
       ledgerMem.events.push(evt);
       ledgerMem.events.sort((a, b) => (b.seq || 0) - (a.seq || 0));
@@ -434,6 +440,31 @@ function pushPaidOrder(o) {
   lines.push('', '订单页：' + SITE_BASE + '/buy/' + o.orderNo, '卖家后台：' + SITE_BASE + '/admin');
   pushNotify('💰 买家已付款待发卡 ' + o.orderNo, lines.join('\n'));
 }
+// 取卡等待时长（分钟）：取卡页文案里「一般 X 分钟内完成」的 X 只改这一处（话术口径 Jn 定 2026-12-09：只说系统核对、5 分钟内、延迟归因系统繁忙/高峰期，绝不提卖家人工核对）
+const CLAIM_WAIT_MINUTES = 5;
+function pushNewClaim(c) {
+  const desp = [
+    '🏷️ 版本：' + tierLabel(c.tier),
+    '👤 买家联系方式：' + (c.contact || '（未填）'),
+    '🧾 小红书订单号：' + c.orderNo,
+    '🕐 申请时间：' + fmtShanghai(c.createdAt),
+    '',
+    '⚠️ 请先去小红书千帆核对这笔订单真实存在且已付款，确认无误再回后台点「发卡」；核对不通过就点「驳回」',
+    '卖家后台：' + SITE_BASE + '/admin',
+  ].join('\n');
+  pushNotify('🎫 新取卡申请 ' + c.orderNo, desp);
+}
+// 取卡申请按订单号查（提交去重与状态查询共用）：一单一卡，同一订单号永远只对应一条申请
+const findClaim = no => (data.claims || []).find(c => c.orderNo === String(no || '').trim());
+// 取卡提交防灌水：同一 IP 每小时最多 20 次（与下单同口径，内存计数，重启清零即可）
+const claimHits = new Map();
+function claimRateOk(ip) {
+  const now = Date.now();
+  const arr = (claimHits.get(ip) || []).filter(t => now - t < 3600000);
+  if (arr.length >= 20) { claimHits.set(ip, arr); return false; }
+  arr.push(now); claimHits.set(ip, arr);
+  return true;
+}
 
 // ===== 三档版本（2026-12-02 Jn 定）：指令只有一个，卡分三档，服务器在解析时按档拦截越界平台。
 // 老卡/老订单没有 tier 字段的一律按通用版处理，绝不能因为加档位把已卖出的卡弄坏。
@@ -456,8 +487,10 @@ function normalizeData() {
   if (!Array.isArray(data.feedback)) data.feedback = [];
   if (!Array.isArray(data.parseFailures)) data.parseFailures = [];
   if (!Array.isArray(data.usageEvents)) data.usageEvents = [];
-  if (!data.appConfig || typeof data.appConfig !== 'object') data.appConfig = { latestVer: 0, updateNote: '', updateUrl: '' };
+  if (!data.appConfig || typeof data.appConfig !== 'object') data.appConfig = { latestVer: 0, updateNote: '', updateUrl: '', saverPlanExpiry: '' };
+  if (typeof data.appConfig.saverPlanExpiry !== 'string') data.appConfig.saverPlanExpiry = '';
   if (!Array.isArray(data.orders)) data.orders = [];
+  if (!Array.isArray(data.claims)) data.claims = [];
   for (const c of data.cards) {
     c.tier = normTier(c.tier);
     // 设备码轮换（防分享转卖）：旧数据没有这几个字段时补默认值——轮换起点按激活时间算，首次验卡即达标轮换
@@ -681,6 +714,164 @@ function computeStats() {
     },
     perBuyer,
     failures: fails.slice(0, 100),
+  };
+}
+
+
+// ---------- 经营看板（Phase 3）：账本（Redis 日聚合）+ 使用统计 + 卡/单/申请拼成一口数据 ----------
+// 口径：今日使用人数/人次走既有 usageEvents 统计（computeStats）；成本/成功率/耗时/缓存走解析账本；
+// 营收为估算 = 今日新激活 × 档位售价（售价取购买设置 buyConfig，缺省回落 cn 15 / global 19 / all 29）。
+const TIER_PRICE_FALLBACK = { cn: 15, global: 19, all: 29 };
+function tierPriceOf(t) {
+  const k = normTier(t);
+  const bc = (data && data.buyConfig) || {};
+  const v = k === 'cn' ? bc.priceCn : k === 'global' ? bc.priceGlobal : bc.priceAll;
+  return (typeof v === 'number' && Number.isFinite(v) && v >= 0) ? v : TIER_PRICE_FALLBACK[k];
+}
+function shDayOfTs(ts) { return Number.isFinite(ts) ? ledgerDayStr(ts) : ''; }
+function dayPlus(dayStr, n) { const base = Date.parse(dayStr + 'T00:00:00+08:00'); return Number.isFinite(base) ? ledgerDayStr(base + n * 86400000) : dayStr; }
+// 读某天的账本日聚合：今天优先内存（最新），其余读 Redis；读不到返回 null（看板按 0 处理）
+async function ledgerReadDay(day) {
+  if (ledgerMem.loaded && ledgerMem.day === day && ledgerMem.agg) return ledgerMem.agg;
+  if (USE_REDIS && redisReady) {
+    try { const raw = await redisCmd(['GET', 'mediasaver:ledger:day:' + day]); if (raw) { const p = JSON.parse(raw); if (p && typeof p.parses === 'number') return p; } } catch {}
+  }
+  return null;
+}
+// 某天「每次未命中缓存解析的平均付费成本」——缓存省钱估算用的单价
+function aggAvgPaid(a) {
+  if (!a) return 0;
+  const denom = (a.parses || 0) - (a.cacheHits || 0);
+  return denom > 0 ? (a.totalCost || 0) / denom : 0;
+}
+// TikHub 余额：官方 get_user_info（user_data.balance，美元）；服务器侧缓存 15 分钟，失败回 null 不阻塞看板
+let tikhubBalCache = { at: 0, val: undefined };
+async function tikhubBalance() {
+  if (!TIKHUB_KEY) return null;
+  if (tikhubBalCache.val !== undefined && Date.now() - tikhubBalCache.at < 15 * 60 * 1000) return tikhubBalCache.val;
+  let val = null;
+  try {
+    const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 8000);
+    try {
+      const r = await fetch(TIKHUB_BASE + '/api/v1/tikhub/user/get_user_info', { headers: { 'Authorization': 'Bearer ' + TIKHUB_KEY }, signal: ctl.signal });
+      const d = await r.json().catch(() => null);
+      const ud = (d && (d.user_data || (d.data && d.data.user_data))) || null;
+      if (ud && typeof ud.balance === 'number') {
+        const fq = [ud.free_credit, ud.free_quota, ud.credit].find(x => typeof x === 'number');
+        val = { usd: ud.balance, rmb: rmb4(ud.balance * USD_CNY), freeQuota: typeof fq === 'number' ? fq : null };
+      }
+    } finally { clearTimeout(to); }
+  } catch {}
+  tikhubBalCache = { at: Date.now(), val };
+  return val;
+}
+// 解析缓存条数：Redis SCAN 数 parsecache 键（轮数有界）；无 Redis 时用内存 Map 大小兜底
+async function parseCacheEntryCount() {
+  if (USE_REDIS && redisReady) {
+    try {
+      let cursor = '0', n = 0, rounds = 0;
+      do {
+        const r = await redisCmd(['SCAN', cursor, 'MATCH', 'mediasaver:parsecache:v1:*', 'COUNT', '500']);
+        if (!Array.isArray(r)) break;
+        cursor = String(r[0]); n += Array.isArray(r[1]) ? r[1].length : 0; rounds++;
+      } while (cursor !== '0' && rounds < 40);
+      return n;
+    } catch {}
+  }
+  return parseCacheMem.size;
+}
+let cardCostTopCache = { at: 0, val: null };
+async function computeDashboard() {
+  normalizeData();
+  const now = Date.now();
+  const today = ledgerDayStr(now);
+  const todayStart = Date.parse(today + 'T00:00:00+08:00');
+  await ledgerLoadIfNeeded(today);
+  // 一次读齐近 35 天账本（趋势 / 成本榜 / 累计都从这一批算，避免重复读 Redis）
+  const dayStrs = []; for (let i = 0; i < 35; i++) dayStrs.push(dayPlus(today, -i));
+  const aggs = {};
+  for (const ds of dayStrs) aggs[ds] = await ledgerReadDay(ds);
+  const aggOf = ds => aggs[ds] || null;
+  const tAgg = aggOf(today) || ledgerNewAgg(today);
+  const stats = computeStats();
+  // 今日卡面动态：新激活（activatedAt 今天）/ 发卡（今日生成卡 + 今日取卡发卡 − 重叠）
+  let activations = 0, revenue = 0, cardsCreated = 0, claimCardsCreated = 0;
+  const expiringSoon = [];
+  for (const c of data.cards) {
+    if (c.activatedAt && shDayOfTs(Date.parse(c.activatedAt)) === today) { activations++; revenue += tierPriceOf(c.tier); }
+    if (c.createdAt && shDayOfTs(Date.parse(c.createdAt)) === today) { cardsCreated++; if (String(c.note || '').startsWith('小红书订单 ')) claimCardsCreated++; }
+    if (c.activatedAt && c.status !== 'revoked' && c.expiresAt) {
+      const dl = daysLeftOf(c);
+      if (dl !== null && dl <= 7) expiringSoon.push({ key: c.key, note: c.note || '', tier: normTier(c.tier), expiresAt: c.expiresAt, daysLeft: dl });
+    }
+  }
+  expiringSoon.sort((a, b) => String(a.expiresAt).localeCompare(String(b.expiresAt)));
+  let claimsIssued = 0;
+  for (const cl of data.claims) if (cl.status === 'issued' && cl.decidedAt && shDayOfTs(Date.parse(cl.decidedAt)) === today) claimsIssued++;
+  // 发卡数 = 今日生成的卡 + 今日取卡发卡 − 取卡卡已含在「今日生成」里的重叠（一张卡只算一次）
+  const issuedCards = cardsCreated + claimsIssued - Math.min(claimCardsCreated, claimsIssued);
+  const parses = tAgg.parses || 0;
+  const cost = rmb4(tAgg.totalCost || 0);
+  // 缓存省钱估算：命中 × 单价；单价优先今日均价，今日无付费解析时用近 7 天均价（均为估算）
+  const avgPaidOf = list => { let c = 0, n = 0; for (const a of list) { if (!a) continue; c += a.totalCost || 0; n += Math.max(0, (a.parses || 0) - (a.cacheHits || 0)); } return n > 0 ? c / n : 0; };
+  const last7Aggs = dayStrs.slice(0, 7).map(aggOf);
+  const todayAvgPaid = aggAvgPaid(tAgg);
+  const savedToday = rmb4((tAgg.cacheHits || 0) * (todayAvgPaid > 0 ? todayAvgPaid : avgPaidOf(last7Aggs)));
+  const allAvg = avgPaidOf(dayStrs.map(aggOf));
+  let cumSaved = 0;
+  for (const ds of dayStrs) { const a = aggOf(ds); if (!a || !a.cacheHits) continue; const p = aggAvgPaid(a); cumSaved += a.cacheHits * (p > 0 ? p : allAvg); }
+  const trendOf = ds => { const a = aggOf(ds); return { day: ds, parses: a ? a.parses || 0 : 0, ok: a ? a.successes || 0 : 0, fail: a ? a.failures || 0 : 0, cost: a ? rmb4(a.totalCost || 0) : 0, cacheHits: a ? a.cacheHits || 0 : 0 }; };
+  const trend7 = dayStrs.slice(0, 7).map(trendOf).reverse();
+  const trend30 = dayStrs.slice(0, 30).map(trendOf).reverse();
+  // 买家成本榜：近 35 天 per-card 累计，结果缓存 60 秒
+  let cardCostTop;
+  if (cardCostTopCache.val && now - cardCostTopCache.at < 60000) cardCostTop = cardCostTopCache.val;
+  else {
+    const acc = {};
+    for (const ds of dayStrs) { const a = aggOf(ds); if (!a || !a.cards) continue; for (const k of Object.keys(a.cards)) { const e = acc[k] || (acc[k] = { card: k, n: 0, cost: 0 }); e.n += a.cards[k].n || 0; e.cost = rmb4(e.cost + (a.cards[k].cost || 0)); } }
+    const noteOf = {}; for (const c of data.cards) noteOf[c.key] = c.note || '';
+    cardCostTop = Object.values(acc).sort((x, y) => y.cost - x.cost).slice(0, 10).map(e => ({ card: e.card, note: noteOf[e.card] || '', n: e.n, cost: e.cost }));
+    cardCostTopCache = { at: now, val: cardCostTop };
+  }
+  // 余额与续航：续航天数 = TikHub 余额（¥）÷ 近 7 天 TikHub 日均成本；<3 天亮红灯
+  const bal = await tikhubBalance();
+  let tikCost7 = 0; for (const a of last7Aggs) if (a && a.channels && a.channels.tikhub) tikCost7 += a.channels.tikhub.cost || 0;
+  const avgDailyTik = tikCost7 / 7;
+  const runwayDays = bal && avgDailyTik > 0 ? Math.round(bal.rmb / avgDailyTik * 10) / 10 : null;
+  let cumCost35 = 0; for (const ds of dayStrs) { const a = aggOf(ds); if (a) cumCost35 += a.totalCost || 0; }
+  const saverExp = (data.appConfig && data.appConfig.saverPlanExpiry) || '';
+  const saver = saverExp ? { expiry: saverExp, daysLeft: Math.round((Date.parse(saverExp + 'T00:00:00+08:00') - todayStart) / 86400000) } : null;
+  const urls = (tAgg && tAgg.urls && typeof tAgg.urls === 'object') ? tAgg.urls : {};
+  const hotToday = Object.keys(urls).map(u => ({ url: u, count: urls[u] || 0 })).sort((a, b) => b.count - a.count).slice(0, 10);
+  const failuresToday = (stats.failures || []).filter(f => (Date.parse(f.at) || 0) >= todayStart).slice(0, 50);
+  return {
+    ok: true, day: today, generatedAt: new Date(now).toISOString(),
+    today: {
+      users: stats.totals.todayUsers, runs: stats.totals.todayRuns,
+      activations, issuedCards, cardsCreated, claimsIssued,
+      revenue: rmb4(revenue), cost, profit: rmb4(revenue - cost),
+      parses, successes: tAgg.successes || 0, failures: tAgg.failures || 0,
+      successRate: parses ? Math.round((tAgg.successes || 0) / parses * 1000) / 10 : null,
+      avgMs: parses ? Math.round((tAgg.totalMs || 0) / parses) : 0,
+      cacheHits: tAgg.cacheHits || 0,
+      cacheHitRate: parses ? Math.round((tAgg.cacheHits || 0) / parses * 1000) / 10 : 0,
+      cacheSavedEst: savedToday,
+    },
+    balances: {
+      tikhub: bal,
+      tikhubCallsToday: (tAgg.channels && tAgg.channels.tikhub) ? tAgg.channels.tikhub.calls || 0 : 0,
+      tikhubCostToday: (tAgg.channels && tAgg.channels.tikhub) ? rmb4(tAgg.channels.tikhub.cost || 0) : 0,
+      avgDailyTikhubCost7: rmb4(avgDailyTik),
+      runwayDays, lowBalance: runwayDays !== null && runwayDays < 3,
+      cumCost35: rmb4(cumCost35),
+      saver,
+    },
+    cache: { entries: await parseCacheEntryCount(), cumSavedEst: rmb4(cumSaved) },
+    trend7, trend30, cardCostTop, expiringSoon: expiringSoon.slice(0, 50), hotToday, failuresToday,
+    pending: {
+      ordersPaid: data.orders.filter(o => o.status === 'paid').length,
+      claimsPending: data.claims.filter(c => c.status === 'pending').length,
+    },
   };
 }
 
@@ -4357,25 +4548,54 @@ table tr:hover td{background:#f7f9fd}
 .stat-tile::after{content:'';position:absolute;right:12px;bottom:9px;width:46px;height:15px;background-image:radial-gradient(rgba(255,255,255,.85) 1.6px,transparent 1.9px);background-size:10px 8px;opacity:.55;pointer-events:none}
 .stat-num{font-size:30px;font-weight:700;color:#1d1f24;letter-spacing:-.02em;line-height:1.1}
 .stat-lab{color:rgba(0,0,0,.62);font-size:12px;margin-top:5px;letter-spacing:.06em;font-weight:600}
-@media (max-width:640px){body{padding:18px 12px 44px}.hero-t{font-size:22px}.card{padding:18px 16px;border-radius:18px}.xnav a{font-size:13px;padding:8px 4px}.tabbar{top:64px}.tabbar a{padding:8px 13px;font-size:13px}th,td{padding:8px 9px;font-size:12.5px}.stat-tile{flex-basis:calc(50% - 10px)}.login-card{margin:30px auto}}${THEME_CSS}</style></head>
+@media (max-width:640px){body{padding:18px 12px 44px}.hero-t{font-size:22px}.card{padding:18px 16px;border-radius:18px}.xnav a{font-size:13px;padding:8px 4px}.tabbar{top:64px}.tabbar a{padding:8px 13px;font-size:13px}th,td{padding:8px 9px;font-size:12.5px}.stat-tile{flex-basis:calc(50% - 10px)}.login-card{margin:30px auto}}.sec-head{cursor:pointer;display:flex;align-items:baseline;gap:10px;user-select:none}
+.sec-head>b{font-size:15.5px;font-weight:700;letter-spacing:-.01em;color:var(--ink)}
+.sec-head>b::before{content:'';display:inline-block;width:9px;height:9px;border-radius:3.5px;margin-right:9px;vertical-align:1px;background:var(--acc1,linear-gradient(135deg,#FF99C9,#FF6FAE))}
+.sec-head .sec-note{flex:1}
+.sec-arrow{margin-left:auto;color:var(--mut);font-size:13px;transition:transform .18s;flex:0 0 auto}
+.sec.closed .sec-arrow{transform:rotate(-90deg)}
+.sec.closed .sec-body{display:none}
+.sec-body{margin-top:14px}
+#dashTop{margin-bottom:22px}
+.dash-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+.dash-title{font-size:19px;font-weight:800;color:var(--ink);letter-spacing:-.01em}
+.dash-meta{margin-left:auto;color:var(--mut);font-size:12.5px;display:flex;align-items:center;gap:10px}
+.pend-badge{display:inline-block;background:#17181c;color:#fff;border-radius:999px;padding:6px 14px;font-size:13px;font-weight:700;cursor:pointer;box-shadow:0 3px 10px rgba(23,24,28,.18)}
+.pend-badge.warn{background:var(--red)}
+.kpi-row{display:flex;flex-wrap:wrap;gap:10px}
+.sub-h{font-size:14px;font-weight:700;color:var(--ink);margin:18px 0 8px}
+#balBox .sub-h{margin-top:2px}
+.bar-row{display:flex;align-items:center;gap:10px;font-size:12.5px;margin:5px 0}
+.bar-lab{flex:0 0 44px;color:var(--mut)}
+.bar-track{flex:1;background:#f1f4f9;border-radius:999px;height:13px;overflow:hidden}
+.bar-fill{display:block;height:100%;border-radius:999px;background:linear-gradient(90deg,#FF99C9,#87D7F5)}
+.bar-val{flex:0 0 218px;color:var(--body)}
+@media (max-width:640px){.bar-val{flex-basis:150px}}
+${THEME_CSS}</style></head>
 <body><nav class="xnav"><a class="on" href="https://mediasaver-fafo.onrender.com/admin">🎫 卡密后台</a><a href="https://shortcut-update-center.onrender.com/admin">🔄 指令更新中心</a></nav><header class="hero"><img class="amascot" src="/assets/lu-happy.jpg" alt="" onerror="this.remove()"><div class="hero-t">你好，这里是 LU 卖家工作台</div><div class="hero-s" id="heroSub">媒体保存快捷指令 · 卡密后台</div></header>
 <div class="card login-card" id="loginBox"><p id="loginTip">输入管理员口令（首次使用时输入即设为口令）</p><input type="password" id="pw" placeholder="管理员口令"> <button onclick="login()">登录</button></div>
-<div id="main" style="display:none"><nav class="tabbar" id="tabbar"><a href="#sec-stats" class="on">使用统计</a><a href="#sec-cards">卡密管理</a><a href="#sec-orders">购买订单</a><a href="#sec-platforms">平台状态</a><a href="#sec-failures">失败记录</a><a href="#sec-settings">其他设置</a></nav>
+<div id="main" style="display:none"><nav class="tabbar" id="tabbar"><a href="#sec-dash" class="on">经营看板</a><a href="#sec-stats">使用统计</a><a href="#sec-cards">卡密管理</a><a href="#sec-orders">购买订单</a><a href="#sec-claims">小红书取卡</a><a href="#sec-platforms">平台状态</a><a href="#sec-failures">失败记录</a><a href="#sec-settings">其他设置</a></nav>
+<div id="dashTop"><div class="dash-row"><div class="dash-title">今日经营</div><span id="pendBadges"></span><div class="dash-meta"><span id="dashUpd"></span><button onclick="loadDash()">立即刷新</button></div></div><div id="kpiBox" class="kpi-row"></div></div>
+<div class="card" id="sec-dash"><b>📈 经营看板</b> <span class="sec-note">余额、缓存战绩、近 7 天趋势和到期提醒都在这里，每 30 秒自动刷新。</span><div id="balBox"></div><div id="cacheBox"></div><div id="trendBox"></div><div id="expBox"></div></div>
+<div class="card" id="sec-cost"><b>👥 买家成本榜</b> <span class="sec-note">近 35 天累计解析成本最高的卡，重度使用或疑似分享的先看这里。</span><div id="costBox" style="margin-top:10px"></div></div>
+<div class="card" id="sec-hot"><b>🔥 今日热门帖子</b> <span class="sec-note">今天被保存次数最多的帖子。</span><div id="hotBox" style="margin-top:10px"></div></div>
+<div class="card" id="sec-failtoday"><b>⚠️ 今日失败记录</b> <span class="sec-note">今天的解析失败，带自动原因分析和建议回复；完整历史在下方「使用统计」和「解析失败记录」里。</span><div id="failTodayBox" style="margin-top:10px"></div></div>
 <div class="card" id="sec-stats"><b>📊 使用统计</b> <span class="sec-note">每 30 秒自动刷新。谁在用、用多少次、谁在哪一步失败、什么原因，都在这里；失败条目带自动分析原因和一段可直接发给买家的话术，点「复制回复」就能用。</span><div id="statsBox" style="margin-top:10px"></div><div id="buyerBox" style="margin-top:12px"></div><div id="failBox" style="margin-top:12px"></div><div class="sec-note" style="margin-top:14px">历史数据已合并卡密累计次数；分平台/成功率自统计上线后累计</div></div>
 <div class="card" id="sec-cards"><b>批量生成年卡</b>（未激活不过期，首次激活起365天）<br><br>数量 <input id="n" type="number" value="10" style="width:70px"> 备注 <input id="note" placeholder="如：小红书店铺批次1"> 档位 <select id="genTier"><option value="all">通用版</option><option value="cn">国内版</option><option value="global">海外版</option></select> <button onclick="gen()">生成</button>
 <p><button onclick="exp()">导出数据JSON备份</button> <label style="display:inline-block;border:1px solid #e0e0d9;background:#fff;color:#2e3138;padding:8px 16px;border-radius:999px;cursor:pointer;font-size:14px">导入数据JSON<input type="file" id="imp" style="display:none" onchange="impF(this)"></label></p>
 <pre id="newKeys" style="white-space:pre-wrap"></pre></div>
 <div class="card"><b>卡密列表</b><div id="list"></div></div>
 <div class="card" id="sec-platforms"><b>平台状态</b> <span class="sec-note">每个平台贴一条分享链接点「测试」，服务器会真跑一次解析（会消耗少量解析额度）；结果和备注都存在云端，重启不丢。状态不对时先看详情，再去对应通道处理。</span><div id="plats" style="margin-top:10px"></div></div>
-<div class="card" id="sec-settings"><b>版本更新弹窗</b> <span class="sec-note">发布新版指令后：把版本号改大、填更新说明和新版 iCloud 链接保存。旧版买家每次运行时会收到更新提示，直到换上新版为止（新版指令里写死的版本号要和这里一致）。</span><br><br>最新版本号 <input id="cfgVer" type="number" style="width:80px"> 更新链接 <input id="cfgUrl" placeholder="新版指令的 iCloud 链接" style="width:320px"><br><br><textarea id="cfgNote" rows="4" style="width:100%;box-sizing:border-box" placeholder="更新说明，如：本次更新：1. 新增 XX；2. 修复 XX"></textarea><br><button onclick="saveCfg()">保存更新设置</button> <span id="cfgTip" class="sec-note"></span></div>
-<div class="card" id="sec-orders"><b>🛒 购买订单</b> <span class="sec-note">买家在购买页 /buy 下单、用微信/支付宝扫码或 PayPal 付款并点「我已付款」后（订单上会标出付款方式，去对应渠道核对到账），这个页面开着就会响铃并闪标题提醒；点「发卡」服务器自动生成一张新卡发给买家，你不用复制、不用手打卡密。</span><br><br>售价：国内版 ¥ <input id="buyPriceCn" type="number" style="width:70px"> 海外版 ¥ <input id="buyPriceGlobal" type="number" style="width:70px"> 通用版 ¥ <input id="buyPriceAll" type="number" style="width:70px"> <label><input type="checkbox" id="buyEnabled"> 启用购买</label> <label><input type="checkbox" id="muteChk"> 静音</label><br><br>微信收款码 <input type="file" id="buyQrFile" accept="image/*" onchange="qrPick(this)"> <button onclick="qrClear()">清除收款码</button><br><img id="buyQrPrev" style="display:none;width:140px;height:140px;object-fit:contain;border:1px solid #e7e7e2;border-radius:12px;margin-top:8px"><br>支付宝收款码 <input type="file" id="buyAliQrFile" accept="image/*" onchange="aliQrPick(this)"> <button onclick="aliQrClear()">清除收款码</button><br><img id="buyAliQrPrev" style="display:none;width:140px;height:140px;object-fit:contain;border:1px solid #e7e7e2;border-radius:12px;margin-top:8px"><br>PayPal 收款链接 <input id="buyPaypal" placeholder="如 https://www.paypal.com/paypalme/你的名" style="width:320px"><br><br>指令下载链接（iCloud） <input id="buyShortcut" placeholder="如 https://www.icloud.com/shortcuts/…" style="width:320px"> <span class="sec-note">买家付款、你发卡后，订单页会出现「添加快捷指令」按钮，买家点它就能装指令</span><br><br>订单推送 SendKey（Server酱） <input id="buyPushKey" type="password" placeholder="填 Server酱 SendKey，新订单/待发卡推送到你微信" style="width:320px"> <button onclick="pushTest()">发送测试推送</button> <span id="pushTip" class="sec-note"></span><br><span class="sec-note">先填好 SendKey 点「保存购买设置」，再点「发送测试推送」确认微信能收到；不填就不推送（本页响铃提醒照常）。</span><br><br>店铺跳转链接 <input id="buyShopUrl" placeholder="如 https://xhslink.com/m/…" style="width:320px"> <span class="sec-note">指令里「去购买」打开的是本站 /shop，会自动跳转到这个地址；换店铺链接只改这里，不用重发指令</span><br><br>联系卖家跳转链接 <input id="buyContactUrl" placeholder="如 https://vlink.cc/…" style="width:320px"> <span class="sec-note">指令里「联系卖家」打开的是本站 /contact，会自动跳转到这个地址；换联系页只改这里，不用重发指令</span><br><br>B站安装教程链接 <input id="buyVideoInstallBili" placeholder="如 https://www.bilibili.com/video/BV…" style="width:320px"> <span class="sec-note">购买页教程区·中文页用；留空则中文页不显示这条</span><br><br>YouTube 安装教程链接 <input id="buyVideoInstallYt" placeholder="如 https://www.youtube.com/watch?v=…" style="width:320px"> <span class="sec-note">购买页教程区·英文页用；留空则英文页不显示这条</span><br><br>B站使用教程链接 <input id="buyVideoUsageBili" placeholder="如 https://www.bilibili.com/video/BV…" style="width:320px"> <span class="sec-note">购买页教程区·中文页用；留空则中文页不显示这条</span><br><br>YouTube 使用教程链接 <input id="buyVideoUsageYt" placeholder="如 https://www.youtube.com/watch?v=…" style="width:320px"> <span class="sec-note">购买页教程区·英文页用；留空则英文页不显示这条</span><br><br><button onclick="saveBuyCfg()">保存购买设置</button> <span id="buyCfgTip" class="sec-note"></span><br><br><input id="ordSearch" placeholder="🔍 搜订单号 / 买家备注 / 状态" style="width:280px" oninput="filterOrders()"><div id="ordersBox" style="margin-top:12px"></div></div>
+<div class="card" id="sec-settings"><b>⚙️ 设置</b> <span class="sec-note">发布新版指令后：把版本号改大、填更新说明和新版 iCloud 链接保存。旧版买家每次运行时会收到更新提示，直到换上新版为止（新版指令里写死的版本号要和这里一致）。</span><br><br><b style="font-size:14.5px;color:var(--ink)">版本更新弹窗</b><br><br>最新版本号 <input id="cfgVer" type="number" style="width:80px"> 更新链接 <input id="cfgUrl" placeholder="新版指令的 iCloud 链接" style="width:320px"><br><br><textarea id="cfgNote" rows="4" style="width:100%;box-sizing:border-box" placeholder="更新说明，如：本次更新：1. 新增 XX；2. 修复 XX"></textarea><br>SaverAPI 包月到期日 <input id="cfgSaverExp" type="date"> <span class="sec-note">经营看板用它算包月剩余天数；留空显示未设置。和更新设置一起保存。</span><br><br><button onclick="saveCfg()">保存更新设置</button> <span id="cfgTip" class="sec-note"></span><br><br><b style="font-size:14.5px;color:var(--ink)">购买设置</b> <span class="sec-note">购买页 /buy 的售价、收款方式、教程链接等都在这里，改完点「保存购买设置」。</span><br><br>售价：国内版 ¥ <input id="buyPriceCn" type="number" style="width:70px"> 海外版 ¥ <input id="buyPriceGlobal" type="number" style="width:70px"> 通用版 ¥ <input id="buyPriceAll" type="number" style="width:70px"> <label><input type="checkbox" id="buyEnabled"> 启用购买</label> <label><input type="checkbox" id="muteChk"> 静音</label><br><br>微信收款码 <input type="file" id="buyQrFile" accept="image/*" onchange="qrPick(this)"> <button onclick="qrClear()">清除收款码</button><br><img id="buyQrPrev" style="display:none;width:140px;height:140px;object-fit:contain;border:1px solid #e7e7e2;border-radius:12px;margin-top:8px"><br>支付宝收款码 <input type="file" id="buyAliQrFile" accept="image/*" onchange="aliQrPick(this)"> <button onclick="aliQrClear()">清除收款码</button><br><img id="buyAliQrPrev" style="display:none;width:140px;height:140px;object-fit:contain;border:1px solid #e7e7e2;border-radius:12px;margin-top:8px"><br>PayPal 收款链接 <input id="buyPaypal" placeholder="如 https://www.paypal.com/paypalme/你的名" style="width:320px"><br><br>指令下载链接（iCloud） <input id="buyShortcut" placeholder="如 https://www.icloud.com/shortcuts/…" style="width:320px"> <span class="sec-note">买家付款、你发卡后，订单页会出现「添加快捷指令」按钮，买家点它就能装指令</span><br><br>订单推送 SendKey（Server酱） <input id="buyPushKey" type="password" placeholder="填 Server酱 SendKey，新订单/待发卡推送到你微信" style="width:320px"> <button onclick="pushTest()">发送测试推送</button> <span id="pushTip" class="sec-note"></span><br><span class="sec-note">先填好 SendKey 点「保存购买设置」，再点「发送测试推送」确认微信能收到；不填就不推送（本页响铃提醒照常）。</span><br><br>店铺跳转链接 <input id="buyShopUrl" placeholder="如 https://xhslink.com/m/…" style="width:320px"> <span class="sec-note">指令里「去购买」打开的是本站 /shop，会自动跳转到这个地址；换店铺链接只改这里，不用重发指令</span><br><br>联系卖家跳转链接 <input id="buyContactUrl" placeholder="如 https://vlink.cc/…" style="width:320px"> <span class="sec-note">指令里「联系卖家」打开的是本站 /contact，会自动跳转到这个地址；换联系页只改这里，不用重发指令</span><br><br>B站安装教程链接 <input id="buyVideoInstallBili" placeholder="如 https://www.bilibili.com/video/BV…" style="width:320px"> <span class="sec-note">购买页教程区·中文页用；留空则中文页不显示这条</span><br><br>YouTube 安装教程链接 <input id="buyVideoInstallYt" placeholder="如 https://www.youtube.com/watch?v=…" style="width:320px"> <span class="sec-note">购买页教程区·英文页用；留空则英文页不显示这条</span><br><br>B站使用教程链接 <input id="buyVideoUsageBili" placeholder="如 https://www.bilibili.com/video/BV…" style="width:320px"> <span class="sec-note">购买页教程区·中文页用；留空则中文页不显示这条</span><br><br>YouTube 使用教程链接 <input id="buyVideoUsageYt" placeholder="如 https://www.youtube.com/watch?v=…" style="width:320px"> <span class="sec-note">购买页教程区·英文页用；留空则英文页不显示这条</span><br><br><button onclick="saveBuyCfg()">保存购买设置</button> <span id="buyCfgTip" class="sec-note"></span><br><br></div>
+<div class="card" id="sec-orders"><b>🛒 购买订单</b> <span class="sec-note">买家在购买页 /buy 下单、用微信/支付宝扫码或 PayPal 付款并点「我已付款」后（订单上会标出付款方式，去对应渠道核对到账），这个页面开着就会响铃并闪标题提醒；点「发卡」服务器自动生成一张新卡发给买家，你不用复制、不用手打卡密。</span><br><br><input id="ordSearch" placeholder="🔍 搜订单号 / 买家备注 / 状态" style="width:280px" oninput="filterOrders()"><div id="ordersBox" style="margin-top:12px"></div></div>
+<div class="card" id="sec-claims"><b>🎫 小红书取卡申请</b> <span class="sec-note">买家在小红书下单后到本站 /claim 填订单号申请取卡。你先去小红书千帆核对这笔订单真实存在且已付款，再回来点「发卡」——卡密在你点发卡的那一刻才当场生成，服务器里没有预生成卡池；核对不通过的点「驳回」。买家凭订单号 + 申请时的联系方式回 /claim 查看卡密。</span><div id="claimsBox" style="margin-top:12px"></div></div>
 <div class="card"><b>买家问题反馈</b> <button onclick="fbClear()" style="float:right">清空</button><div id="fbs" style="margin-top:10px"></div></div>
 <div class="card" id="sec-failures"><b>🧯 解析失败记录</b> <span class="sec-note">买家解析失败会自动记在这里（只记真正解析坏了的；档位拦截、小红书、卡的问题不记）</span> <button onclick="pfClear()" style="float:right">清空失败记录</button><div id="pfs" style="margin-top:10px"></div></div></div>
 <script>
 async function api(u,o={}){const r=await fetch(u,{headers:{'Content-Type':'application/json'},...o});return r.json()}
-async function login(){const d=await api('/api/admin/login',{method:'POST',body:JSON.stringify({password:pw.value})});if(d.ok){loginBox.style.display='none';main.style.display='block';refresh();loadPlats();loadCfg();loadOrders(true);startOrdPoll();loadStats();startStatsPoll()}else alert(d.error||'口令错误')}
-async function loadCfg(){const d=await api('/api/admin/app-config');if(d.ok&&d.config){cfgVer.value=d.config.latestVer||0;cfgUrl.value=d.config.updateUrl||'';cfgNote.value=d.config.updateNote||''}}
-async function saveCfg(){const d=await api('/api/admin/app-config',{method:'POST',body:JSON.stringify({latestVer:+cfgVer.value||0,updateUrl:cfgUrl.value.trim(),updateNote:cfgNote.value})});cfgTip.textContent=d.ok?'已保存 ✅ 买家下次运行旧版就会看到更新提示':'保存失败';if(d.ok)setTimeout(()=>cfgTip.textContent='',4000)}
+async function login(){const d=await api('/api/admin/login',{method:'POST',body:JSON.stringify({password:pw.value})});if(d.ok){loginBox.style.display='none';main.style.display='block';refresh();loadPlats();loadCfg();loadOrders(true);loadClaims();startOrdPoll();loadStats();startStatsPoll();loadDash();startDashPoll()}else alert(d.error||'口令错误')}
+async function loadCfg(){const d=await api('/api/admin/app-config');if(d.ok&&d.config){cfgVer.value=d.config.latestVer||0;cfgUrl.value=d.config.updateUrl||'';cfgNote.value=d.config.updateNote||'';cfgSaverExp.value=d.config.saverPlanExpiry||''}}
+async function saveCfg(){const d=await api('/api/admin/app-config',{method:'POST',body:JSON.stringify({latestVer:+cfgVer.value||0,updateUrl:cfgUrl.value.trim(),updateNote:cfgNote.value,saverPlanExpiry:cfgSaverExp.value})});cfgTip.textContent=d.ok?'已保存 ✅ 买家下次运行旧版就会看到更新提示':'保存失败';if(d.ok)setTimeout(()=>cfgTip.textContent='',4000)}
 async function refresh(){const d=await api('/api/admin/cards');list.innerHTML='<div class="tscroll"><table style="min-width:900px"><tr><th>卡密</th><th>档位</th><th>备注</th><th>状态</th><th>激活</th><th>到期</th><th>剩余</th><th>次数</th><th>操作</th></tr>'+d.cards.map(c=>'<tr><td>'+c.key+'</td><td>'+({cn:'国内版',global:'海外版'}[c.tier]||'通用版')+'</td><td>'+(c.note||'')+'</td><td>'+(c.status==='revoked'?'已作废':!c.activatedAt?'未激活':(c.daysLeft===0?'已过期':'使用中'))+(c.shareSuspect?' <span style=\"color:#E53917;font-weight:700\">⚠️疑似分享</span>':'')+'</td><td>'+(c.activatedAt||'-')+'</td><td>'+(c.expiresAt||'-')+'</td><td>'+(c.daysLeft==null?'-':c.daysLeft+'天')+'</td><td>'+c.useCount+'</td><td><button onclick="rev(\\''+c.key+'\\')">'+(c.status==='revoked'?'恢复':'作废')+'</button>'+(c.activatedAt&&c.deviceId?' <button onclick="unb(\\''+c.key+'\\')">解绑</button>':'')+'</td></tr>').join('')+'</table></div>'}
 async function gen(){const d=await api('/api/admin/generate',{method:'POST',body:JSON.stringify({count:+n.value,note:note.value,tier:genTier.value})});newKeys.textContent=d.keys.join('\\n');refresh()}
 async function rev(k){await api('/api/admin/revoke',{method:'POST',body:JSON.stringify({key:k})});refresh()}
@@ -4410,7 +4630,7 @@ document.addEventListener('click',function(){try{if(!actx)actx=new (window.Audio
 function beep(){if(muteChk.checked)return;try{if(!actx||actx.state!=='running')return;var t=actx.currentTime;[880,1174].forEach(function(f,i){var o=actx.createOscillator(),g=actx.createGain();o.type='sine';o.frequency.value=f;g.gain.setValueAtTime(0.0001,t+i*0.18);g.gain.exponentialRampToValueAtTime(0.25,t+i*0.18+0.02);g.gain.exponentialRampToValueAtTime(0.0001,t+i*0.18+0.16);o.connect(g);g.connect(actx.destination);o.start(t+i*0.18);o.stop(t+i*0.18+0.2)})}catch(e){}}
 function startFlash(){if(titleFlash)return;var on=false,orig=document.title;titleFlash=setInterval(function(){on=!on;document.title=on?'(新订单) '+orig:orig},800);titleFlash._orig=orig}
 function stopFlash(){if(titleFlash){clearInterval(titleFlash);document.title=titleFlash._orig;titleFlash=null}}
-function startOrdPoll(){if(ordTimer)return;ordTimer=setInterval(function(){loadOrders(false)},15000)}
+function startOrdPoll(){if(ordTimer)return;ordTimer=setInterval(function(){loadOrders(false);loadClaims()},15000)}
 function qrPick(inp){var f=inp.files[0];if(!f)return;var rd=new FileReader();rd.onload=function(){var img=new Image();img.onload=function(){var sc=Math.min(1,600/Math.max(img.width,img.height));var cv=document.createElement('canvas');cv.width=Math.round(img.width*sc);cv.height=Math.round(img.height*sc);cv.getContext('2d').drawImage(img,0,0,cv.width,cv.height);buyQrData=cv.toDataURL('image/jpeg',0.85);buyQrPrev.src=buyQrData;buyQrPrev.style.display='block'};img.src=rd.result};rd.readAsDataURL(f)}
 function qrClear(){buyQrData='';buyQrPrev.src='';buyQrPrev.style.display='none';buyQrFile.value=''}
 function aliQrPick(inp){var f=inp.files[0];if(!f)return;var rd=new FileReader();rd.onload=function(){var img=new Image();img.onload=function(){var sc=Math.min(1,600/Math.max(img.width,img.height));var cv=document.createElement('canvas');cv.width=Math.round(img.width*sc);cv.height=Math.round(img.height*sc);cv.getContext('2d').drawImage(img,0,0,cv.width,cv.height);buyAliQrData=cv.toDataURL('image/jpeg',0.85);buyAliQrPrev.src=buyAliQrData;buyAliQrPrev.style.display='block'};img.src=rd.result};rd.readAsDataURL(f)}
@@ -4426,6 +4646,66 @@ ordersBox.innerHTML=d.orders.length?'<div class="tscroll"><table style="min-widt
 function filterOrders(){var inp=document.getElementById('ordSearch');if(!inp)return;var q=(inp.value||'').trim().toLowerCase();var rows=ordersBox.querySelectorAll('table tr');rows.forEach(function(r,i){if(i===0){r.style.display='';return}r.style.display=(!q||r.textContent.toLowerCase().indexOf(q)>=0)?'':'none'})}
 async function issueOrd(no){if(!confirm('确定发卡？将自动生成一张新卡'))return;const d=await api('/api/admin/orders/issue',{method:'POST',body:JSON.stringify({orderNo:no})});if(!d.ok)alert(d.error||'发卡失败');loadOrders(false);refresh()}
 async function cancelOrd(no){if(!confirm('确定作废这个订单？'))return;const d=await api('/api/admin/orders/cancel',{method:'POST',body:JSON.stringify({orderNo:no})});if(!d.ok)alert(d.error||'作废失败');loadOrders(false)}
+async function loadClaims(){const d=await api('/api/admin/claims');if(!d.ok)return;const stMap={pending:'⏳ 待核对',issued:'✅ 已发卡',rejected:'🚫 已驳回'};claimsBox.innerHTML=d.claims.length?'<div class="tscroll"><table style="min-width:880px"><tr><th>小红书订单号</th><th>规格</th><th>联系方式</th><th>状态</th><th>申请时间</th><th>卡密</th><th>操作</th></tr>'+d.claims.map(c=>'<tr><td>'+escH(c.orderNo||'')+'</td><td>'+({cn:'国内版',global:'海外版'}[c.tier]||'通用版')+'</td><td>'+escH(c.contact||'')+'</td><td>'+(stMap[c.status]||c.status)+'</td><td>'+(c.createdAt||'').replace('T',' ').slice(0,16)+'</td><td>'+(c.card||'-')+'</td><td>'+(c.status==='pending'?'<button onclick="issueClaim(this)" data-id="'+c.id+'">发卡</button> <button onclick="rejectClaim(this)" data-id="'+c.id+'">驳回</button>':'')+'</td></tr>').join('')+'</table></div>':'<span style="color:#5f666e;font-size:13px">暂无取卡申请。买家在小红书下单后到 /claim 提交申请，会出现在这里。</span>'}
+async function issueClaim(el){const id=el.getAttribute('data-id');if(!confirm('确定发卡？请先确认已在小红书千帆核对过这笔订单真实存在且已付款。发卡后将当场生成一张新卡'))return;const d=await api('/api/admin/claims/issue',{method:'POST',body:JSON.stringify({id:id})});if(!d.ok)alert(d.error||'发卡失败');loadClaims();refresh()}
+async function rejectClaim(el){const id=el.getAttribute('data-id');if(!confirm('确定驳回这条取卡申请？'))return;const d=await api('/api/admin/claims/reject',{method:'POST',body:JSON.stringify({id:id})});if(!d.ok)alert(d.error||'驳回失败');loadClaims()}
+
+var secState={};
+function secBodyOpen(id,open){var s=document.getElementById(id);if(!s)return;s.classList.toggle('closed',!open);secState[id]=open}
+function jumpSec(id){secBodyOpen(id,true);var s=document.getElementById(id);if(s)s.scrollIntoView({behavior:'smooth',block:'start'})}
+function initSecs(){
+  document.querySelectorAll('#main>.card').forEach(function(card){
+    if(card.dataset.secInit)return;card.dataset.secInit='1';card.classList.add('sec');
+    var head=document.createElement('div');head.className='sec-head';
+    var body=document.createElement('div');body.className='sec-body';
+    var b=card.querySelector(':scope>b');if(b)head.appendChild(b);
+    var note=card.querySelector(':scope>.sec-note');if(note)head.appendChild(note);
+    var arrow=document.createElement('span');arrow.className='sec-arrow';arrow.textContent='▾';head.appendChild(arrow);
+    while(card.firstChild)body.appendChild(card.firstChild);
+    card.appendChild(head);card.appendChild(body);
+    head.addEventListener('click',function(ev){if(ev.target.closest('button,input,select,textarea,a,label'))return;secState[card.id]=card.classList.toggle('closed')?false:true});
+    if(card.id!=='sec-dash')card.classList.add('closed');
+  });
+  document.querySelectorAll('#tabbar a').forEach(function(a){a.addEventListener('click',function(){var id=(a.getAttribute('href')||'').slice(1);if(id)secBodyOpen(id,true)})});
+}
+var dashTimer=null,failTodayData=[];
+function cpReplyT(i){var t=(failTodayData[i]||{}).reply||'';if(!t)return;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t)}else{var ta=document.createElement('textarea');ta.value=t;ta.style.position='fixed';ta.style.opacity='0';document.body.appendChild(ta);ta.select();try{document.execCommand('copy')}catch(e){}document.body.removeChild(ta)}}
+function money(v){return '¥'+(Math.round((+v||0)*100)/100).toFixed(2)}
+async function loadDash(){try{const d=await api('/api/admin/dashboard');if(!d.ok)return;renderDash(d)}catch(e){}}
+function startDashPoll(){if(dashTimer)return;dashTimer=setInterval(loadDash,30000)}
+function renderDash(d){
+  var t=d.today;
+  var cell=function(v,l){return '<div class="stat-tile"><div class="stat-num">'+v+'</div><div class="stat-lab">'+l+'</div></div>'};
+  kpiBox.innerHTML=cell(t.users,'今日使用人数')+cell(t.runs,'今日使用人次')+cell(t.activations,'今日新激活')+cell(t.issuedCards,'今日发卡数')+cell(money(t.revenue),'今日营收（估算）')+cell(money(t.cost),'今日成本')+cell(money(t.profit),'今日净盈利（估算）')+cell((t.successRate===null?'—':t.successRate+'%')+' / '+(t.avgMs?(t.avgMs/1000).toFixed(2)+'s':'—'),'今日成功率 / 平均耗时');
+  dashUpd.textContent='更新于 '+new Date(d.generatedAt).toLocaleTimeString('zh-CN',{hour12:false});
+  var pb='';
+  if(d.pending.ordersPaid>0)pb+='<span class="pend-badge warn" onclick="jumpSec(\'sec-orders\')">🛒 待发卡订单 '+d.pending.ordersPaid+'</span> ';
+  if(d.pending.claimsPending>0)pb+='<span class="pend-badge warn" onclick="jumpSec(\'sec-claims\')">🎫 待核对取卡 '+d.pending.claimsPending+'</span>';
+  pendBadges.innerHTML=pb;
+  if(d.pending.ordersPaid>0&&secState['sec-orders']===undefined)secBodyOpen('sec-orders',true);
+  if(d.pending.claimsPending>0&&secState['sec-claims']===undefined)secBodyOpen('sec-claims',true);
+  var b=d.balances,balHtml='<div class="sub-h">💰 余额与成本</div>';
+  if(b.tikhub){balHtml+='<div>TikHub 余额 <b style="color:var(--red)">'+money(b.tikhub.rmb)+'</b>（$'+(+b.tikhub.usd).toFixed(3)+(b.tikhub.freeQuota!==null&&b.tikhub.freeQuota!==undefined?'，免费额度 $'+b.tikhub.freeQuota:'')+'）'+(b.runwayDays!==null?' · 按近 7 天日均成本 '+money(b.avgDailyTikhubCost7)+' 推算还能撑约 <b>'+b.runwayDays+'</b> 天':' · 近 7 天暂无 TikHub 成本，续航 —')+(b.lowBalance?' <span class="err-chip">⚠️ 余额不足 3 天，快充值</span>':'')+'</div>'}
+  else balHtml+='<div>TikHub 余额 <b>—</b>（未配置或拉取失败）</div>';
+  balHtml+='<div style="margin-top:6px">SaverAPI 包月到期：'+(b.saver?escH(b.saver.expiry)+'（剩 '+b.saver.daysLeft+' 天）':'未设置（到「设置」里填包月到期日）')+'</div>';
+  balHtml+='<div class="sec-note" style="margin-top:6px">今日已调 TikHub '+b.tikhubCallsToday+' 次 · 今日 TikHub 成本 '+money(b.tikhubCostToday)+' · 近 35 天累计总成本 '+money(b.cumCost35)+'</div>';
+  balBox.innerHTML=balHtml;
+  var c=d.cache;
+  cacheBox.innerHTML='<div class="sub-h">⚡ 缓存战绩（省钱系统）</div><div>今日命中 <b>'+t.cacheHits+'</b> 次 · 命中率 <b>'+t.cacheHitRate+'%</b> · 今日省下 <b style="color:#0A6635">'+money(t.cacheSavedEst)+'</b>（估算）</div><div class="sec-note" style="margin-top:6px">累计命中省下约 '+money(c.cumSavedEst)+'（估算）· 当前缓存帖子约 '+c.entries+' 篇</div>';
+  var maxP=0;d.trend7.forEach(function(x){if(x.parses>maxP)maxP=x.parses});
+  var tr='<div class="sub-h">📈 近 7 天趋势</div>';
+  d.trend7.forEach(function(x){var w=maxP?Math.max(2,Math.round(x.parses/maxP*100)):0;tr+='<div class="bar-row"><span class="bar-lab">'+x.day.slice(5)+'</span><span class="bar-track"><span class="bar-fill" style="width:'+w+'%"></span></span><span class="bar-val">'+x.parses+' 次 · 成功 '+x.ok+' · 失败 '+x.fail+' · '+money(x.cost)+'</span></div>'});
+  tr+='<div class="sub-h">近 30 天明细</div><div class="tscroll"><table style="min-width:640px"><tr><th>日期</th><th>解析</th><th>成功</th><th>失败</th><th>成功率</th><th>成本</th><th>缓存命中</th></tr>'+d.trend30.slice().reverse().map(function(x){return '<tr><td>'+x.day+'</td><td>'+x.parses+'</td><td>'+x.ok+'</td><td>'+x.fail+'</td><td>'+(x.parses?Math.round(x.ok/x.parses*1000)/10+'%':'—')+'</td><td>'+money(x.cost)+'</td><td>'+x.cacheHits+'</td></tr>'}).join('')+'</table></div>';
+  trendBox.innerHTML=tr;
+  var es=d.expiringSoon||[];
+  expBox.innerHTML='<div class="sub-h">⏰ 未来 7 天到期的卡</div>'+(es.length?'<div class="tscroll"><table style="min-width:640px"><tr><th>卡密</th><th>备注</th><th>档位</th><th>到期</th><th>剩余</th></tr>'+es.map(function(e){return '<tr><td>'+escH(e.key)+'</td><td>'+escH(e.note||'')+'</td><td>'+({cn:'国内版',global:'海外版'}[e.tier]||'通用版')+'</td><td>'+String(e.expiresAt||'').slice(0,10)+'</td><td>'+e.daysLeft+' 天</td></tr>'}).join('')+'</table></div>':'<span class="sec-note">未来 7 天没有要到期的卡。</span>');
+  costBox.innerHTML=d.cardCostTop.length?'<div class="tscroll"><table style="min-width:640px"><tr><th>卡密</th><th>备注</th><th>解析次数</th><th>累计成本</th></tr>'+d.cardCostTop.map(function(e){return '<tr><td>'+escH(e.card)+'</td><td>'+escH(e.note||'')+'</td><td>'+e.n+'</td><td>'+money(e.cost)+'</td></tr>'}).join('')+'</table></div>':'<span class="sec-note">近 35 天暂无付费解析记录。</span>';
+  hotBox.innerHTML=d.hotToday.length?d.hotToday.map(function(h,i){return '<div style="padding:7px 0;border-bottom:1px solid #f0f0ec;font-size:13.5px"><b>'+(i+1)+'.</b> <a href="'+escH(h.url)+'" target="_blank" rel="noopener" style="color:#0772E5;word-break:break-all">'+escH(h.url)+'</a> <span class="cause-chip">'+h.count+' 次</span></div>'}).join(''):'<span class="sec-note">今天还没有解析记录。</span>';
+  failTodayData=d.failuresToday||[];
+  failTodayBox.innerHTML=failTodayData.length?failTodayData.map(function(f,i){var lt='';try{lt=new Date(f.at).toLocaleTimeString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false})}catch(e){lt=f.at||''}return '<div style="border-bottom:1px solid #f0f0ec;padding:11px 0;font-size:13px;color:#3a3d42;line-height:1.65"><span style="color:#5f666e">'+lt+'</span> ｜ '+escH(f.note||'买家')+'（'+(f.cardFull?'卡 '+escH(f.cardFull):'卡尾 '+escH(String(f.card||'').slice(-4)))+'）<br>平台：'+escH(f.platformName||f.platform||'-')+'<br><span class="err-chip">'+escH(f.error||'')+'</span><br>原因分析：<span class="cause-chip">'+escH(f.cause||'')+'</span><div class="reply-box">建议回复：'+escH(f.reply||'')+'</div><button style="margin-top:8px" onclick="cpReplyT('+i+')">复制回复</button></div>'}).join(''):'<span class="sec-note">今天暂无失败记录 🎉</span>';
+}
+initSecs();
+
 </script><script>(function(){try{var d=new Date();var el=document.getElementById('heroSub');if(el){var wk='日一二三四五六'.charAt(d.getDay());el.textContent=d.getFullYear()+'年'+(d.getMonth()+1)+'月'+d.getDate()+'日 · 星期'+wk+' · 媒体保存快捷指令 · 卡密后台'}var bar=document.getElementById('tabbar');if(bar){var as=bar.querySelectorAll('a');as.forEach(function(a){a.addEventListener('click',function(){as.forEach(function(x){x.classList.remove('on')});a.classList.add('on')})})}}catch(e){}})();</script></body></html>`;
 
 // ===== 购买页（v8.7 上线，v8.8 起三种付款）：买家在 /buy 下单 → 订单页选微信/支付宝扫码或 PayPal 付款 → 点「我已付款」（带 payMethod）
@@ -4475,7 +4755,7 @@ zh: {
     ['专属授权 · 安心一年', '一卡一设备专属授权，激活起 365 天有效；卡未激活不过期，什么时候开始用都行。']
   ],
   S1: '支持', S2: '以上平台的图文与视频均可保存，支持平台持续增加中。',
-  S3: '注意', S4: '知乎图片带平台的作者署名（原图如此）；Threads 视频通道偶尔不稳定；快手实况帖保存的是静态图；超大视频（约 35MB 以上）受 iOS 快捷指令本身的限制，可能保存失败。',
+  S3: '注意', S4: '知乎图片带平台的作者署名（原图如此）；Threads 视频偶尔不稳定；快手实况帖保存的是静态图；超大视频（约 35MB 以上）受 iOS 快捷指令本身的限制，可能保存失败。',
   S5: '暂不支持', S6: '小红书 · 微信视频号 · 今日头条 · Vimeo · Twitch —— 暂不支持，购买前请确认你常用的平台在上方列表中。',
   WMG: '保存的是平台原始文件，LU 不额外添加任何水印',
   WMA: '知乎图片带平台作者署名；个别创作者自行压入视频的台标为原文件自带',
@@ -4483,9 +4763,9 @@ zh: {
   O6: '🌍 海外买家：个人收款码可能收不了境外银行卡，订单页建议选 <b>PayPal</b>；付不了再 {contact}。',
   O7: '🌐 海外平台保存时手机需直连海外网络，国内网络通常连不上或很慢；国内平台不受影响。',
   O8: '微信号/备注，方便联系（选填）', O9: '立即下单', O10: '下单中…',
-  O11: '保存好订单号——它是查看卡密的唯一凭证；卖家确认收款后几分钟内发卡。',
-  O12: '卖家正在设置收款方式：可以先下单，订单页会引导你联系卖家付款。',
-  O13: '收款方式待卖家设置：下单后请按订单页提示联系卖家付款。',
+  O11: '保存好订单号——它是查看卡密的唯一凭证；系统核对到账后，几分钟内自动发卡。',
+  O12: '收款通道开通中：可以先下单，订单页会引导你完成付款。',
+  O13: '收款通道开通中：下单后请按订单页提示完成付款。',
   CONTACT_LINK: '联系卖家',
   V1: '🇨🇳 国内版', V2A: '上方国内平台全包含', V2B: '抖音 · 快手 · 微博 · 西瓜 · 知乎等',
   V3: '🌍 海外版', V4A: '上方海外平台全包含', V4B: 'YouTube · TikTok · Instagram · X 等',
@@ -4499,7 +4779,7 @@ zh: {
   FAQ: [
     ['📌 下单前必看', '选对版本：国内版只存国内平台、海外版只存海外平台、通用版全都可以。海外平台保存时手机需能直连海外网络。一卡一设备；卡密激活起 365 天，未激活不过期。'],
     ['买完怎么激活？', '把订单页的卡密粘贴到快捷指令顶部输入框，运行一次即激活，之后不用再填。'],
-    ['国内网络能存 YouTube / Instagram 吗？', '解析在海外服务器完成，但保存时手机要直连海外平台，国内网络通常连不上或很慢，请在能正常访问这些平台的网络下使用；国内平台不受影响。'],
+    ['国内网络能存 YouTube / Instagram 吗？', '解析在云端完成，但保存时手机要直连海外平台，国内网络通常连不上或很慢，请在能正常访问这些平台的网络下使用；国内平台不受影响。'],
     ['能存多长的视频？', '没有写死的时长上限。iOS 快捷指令对超大文件有限制，约 35MB 以上的视频可能保存失败（与时长无关，主要看文件大小）。'],
     ['指令更新了要重新激活吗？', '不用。按提示换上新版即可，卡密和到期时间不受影响。'],
     ['一张卡能几台设备用？到期怎么办？', '一卡一设备，换设备联系卖家解绑后重新激活。到期后回本页重新下单续费，或联系卖家。']
@@ -4521,16 +4801,16 @@ zh: {
   PMS: { wechat: '微信', alipay: '支付宝', paypal: 'PayPal' },
   D10: '请用微信扫码支付 ¥{amount}，付完点下方按钮',
   D11: '🌍 海外银行卡绑定的微信付不了个人收款码？可切换到 PayPal，或{contact}',
-  D12: '微信收款码待卖家设置，请先 {contact} 付款，或换一种付款方式。',
+  D12: '微信支付通道维护中，请 {contact} 付款，或换一种付款方式。',
   D13: '请用支付宝扫码支付 ¥{amount}，付完点下方按钮',
-  D14: '支付宝收款码待卖家设置，请 {contact} 付款，或换一种付款方式。',
+  D14: '支付宝支付通道维护中，请 {contact} 付款，或换一种付款方式。',
   D15BTN: '打开 PayPal 付款',
   D15: '付款金额 ¥{amount}（PayPal 里按等值外币支付即可），付完回到本页点下方按钮',
-  D16: 'PayPal 付款待卖家设置，请 {contact} 付款，或换一种付款方式。',
+  D16: 'PayPal 支付通道维护中，请 {contact} 付款，或换一种付款方式。',
   D17: '我已付款',
-  D18: '💡 付完款回到本页等卡密：卖家发卡后自动显示，不要关闭本页，不用刷新。',
-  D19: '⏳ 已确认付款，等待卖家发卡',
-  D20: '付款方式：{method}，卖家会到对应渠道核对到账。',
+  D18: '💡 付完款回到本页等卡密：系统确认到账后自动显示，不要关闭本页，不用刷新。',
+  D19: '⏳ 已确认付款，系统正在发卡',
+  D20: '付款方式：{method}，系统正在核对到账。',
   D21: '💡 本页每 5 秒自动刷新，不要关闭；卡密出现后粘贴到快捷指令即可激活，订单号请保存好。',
   D22: '✅ 你的年卡卡密', D23: '点此复制卡密',
   D24A: '卡密已复制', D24B: '复制失败，请长按卡密手动复制',
@@ -4570,9 +4850,9 @@ en: {
   O6: '🌍 International buyers: personal QR codes may not accept non-Chinese bank cards — please choose PayPal on the order page. If that doesn\'t work, {contact}.',
   O7: '🌐 Saving from international platforms needs a direct overseas network connection — a mainland-China connection is usually blocked or very slow. Chinese platforms are unaffected.',
   O8: 'WeChat ID or a note so we can reach you (optional)', O9: 'Place Order', O10: 'Placing order…',
-  O11: 'Keep your order number safe — it\'s the only key to viewing your card. The seller issues your card within minutes of confirming payment.',
-  O12: 'The seller is still setting up payments: you can place an order now, and the order page will guide you to pay the seller directly.',
-  O13: 'Payment methods are being set up: after ordering, please follow the order page to pay the seller directly.',
+  O11: 'Keep your order number safe — it\'s the only key to viewing your card. Your card is issued automatically within minutes once the system confirms your payment.',
+  O12: 'Payment channels are being activated: you can place an order now, and the order page will guide you to complete payment.',
+  O13: 'Payment channels are being activated: after ordering, please follow the order page to complete payment.',
   CONTACT_LINK: 'contact the seller',
   V1: '🇨🇳 Domestic', V2A: 'All Chinese platforms above included', V2B: 'Douyin · Kuaishou · Weibo · Xigua · Zhihu & more',
   V3: '🌍 Overseas', V4A: 'All international platforms above included', V4B: 'YouTube · TikTok · Instagram · X & more',
@@ -4586,7 +4866,7 @@ en: {
   FAQ: [
     ['📌 Read this first', 'Pick the right plan: Domestic covers Chinese platforms only, Overseas covers international platforms only, Universal covers everything. Saving from international platforms needs a direct overseas connection. One card works on one device; a card runs 365 days from activation and never expires before it.'],
     ['How do I activate after buying?', 'Paste the card code from your order page into the box at the top of the Shortcut and run it once — that\'s the activation. You won\'t need to enter it again.'],
-    ['Can I save from YouTube / Instagram on a mainland-China network?', 'Parsing happens on our overseas server, but your phone downloads directly from the platform — mainland networks are usually blocked or very slow. Please use it on a network that can reach those platforms normally. Chinese platforms are unaffected.'],
+    ['Can I save from YouTube / Instagram on a mainland-China network?', 'Parsing happens in the cloud, but your phone downloads directly from the platform — mainland networks are usually blocked or very slow. Please use it on a network that can reach those platforms normally. Chinese platforms are unaffected.'],
     ['How long a video can I save?', 'There\'s no fixed time limit. iOS Shortcuts struggles with very large files, though — videos over about 35 MB may fail. It\'s about file size, not duration.'],
     ['Do I need to re-activate when the Shortcut updates?', 'No. Just install the new version when prompted — your card and its expiry date carry over.'],
     ['How many devices can one card cover? What happens at expiry?', 'One card, one device. To switch devices, contact the seller to unbind it, then activate on the new one. When it expires, order again on this page to renew, or contact the seller.']
@@ -4608,16 +4888,16 @@ en: {
   PMS: { wechat: 'WeChat Pay', alipay: 'Alipay', paypal: 'PayPal' },
   D10: 'Scan with WeChat to pay ¥{amount}, then tap the button below',
   D11: '🌍 WeChat linked to a non-Chinese bank card can\'t pay personal QR codes — switch to PayPal, or {contact}',
-  D12: 'The seller hasn\'t set up the WeChat QR code yet — please {contact} to pay, or choose another method.',
+  D12: 'WeChat Pay is temporarily unavailable — please {contact} to pay, or choose another method.',
   D13: 'Scan with Alipay to pay ¥{amount}, then tap the button below',
-  D14: 'The seller hasn\'t set up the Alipay QR code yet — please {contact} to pay, or choose another method.',
+  D14: 'Alipay is temporarily unavailable — please {contact} to pay, or choose another method.',
   D15BTN: 'Pay with PayPal',
   D15: 'Amount due ¥{amount} (just pay the equivalent in your currency in PayPal), then come back to this page and tap the button below',
-  D16: 'PayPal isn\'t set up yet — please {contact} to pay, or choose another method.',
+  D16: 'PayPal is temporarily unavailable — please {contact} to pay, or choose another method.',
   D17: 'I\'ve Paid',
-  D18: '💡 After paying, stay on this page — your card appears automatically once the seller issues it. Don\'t close this page; no need to refresh.',
-  D19: '⏳ Payment noted — waiting for the seller to issue your card',
-  D20: 'Paid via: {method}. The seller will verify the payment in that channel.',
+  D18: '💡 After paying, stay on this page — your card appears automatically once your payment is confirmed. Don\'t close this page; no need to refresh.',
+  D19: '⏳ Payment noted — your card is being issued',
+  D20: 'Paid via: {method}. The system is verifying your payment.',
   D21: '💡 This page refreshes itself every 5 seconds — please don\'t close it. When your card appears, paste it into the Shortcut to activate, and keep your order number safe.',
   D22: '✅ Your Annual Card Code', D23: 'Tap to Copy the Card Code',
   D24A: 'Card code copied', D24B: 'Copy failed — please long-press the card code to copy it manually',
@@ -4668,7 +4948,7 @@ const PLAT_CAPS = [
     { k: 'tiktok', name: { zh: 'TikTok', en: 'TikTok' }, caps: { zh: ['视频 720p', '图文', '文案'], en: ['Video 720p', 'Photo Posts', 'Text'] } },
     { k: 'facebook', name: { zh: 'Facebook', en: 'Facebook' }, caps: { zh: ['视频 720p'], en: ['Video 720p'] }, hint: { zh: '帖子文案取不到（只有视频）', en: 'Post text isn\'t available — video only' } },
     { k: 'x', name: { zh: 'X', en: 'X' }, caps: { zh: ['*4K', '视频', '文案'], en: ['*4K', 'Video', 'Text'] }, hint: { zh: '画质随源帖：源帖有 4K 才有 4K', en: 'Quality follows the source post — 4K only when the original is 4K' } },
-    { k: 'threads', name: { zh: 'Threads', en: 'Threads' }, caps: { zh: ['视频', '图文'], en: ['Video', 'Photos & Posts'] }, hint: { zh: '视频通道偶尔不稳定，可能重试才成功', en: 'Video can be occasionally unstable — a retry may be needed' } },
+    { k: 'threads', name: { zh: 'Threads', en: 'Threads' }, caps: { zh: ['视频', '图文'], en: ['Video', 'Photos & Posts'] }, hint: { zh: '视频偶尔不稳定，可能重试才成功', en: 'Video can be occasionally unstable — a retry may be needed' } },
     { k: 'pinterest', name: { zh: 'Pinterest', en: 'Pinterest' }, caps: { zh: ['视频 720p', '图片'], en: ['Video 720p', 'Photos'] }, hint: { zh: '帖子文案取不到', en: 'Post text isn\'t available' } },
     { k: 'snapchat', name: { zh: 'Snapchat', en: 'Snapchat' }, caps: { zh: ['视频', '文案'], en: ['Video', 'Text'] }, hint: { zh: '视频实测 540×960（源规格）', en: 'Video measured at 540×960 (source spec)' } },
     { k: 'likee', name: { zh: 'Likee', en: 'Likee' }, caps: { zh: ['视频'], en: ['Video'] } },
@@ -4798,6 +5078,39 @@ function buyPageHtml(lang) {
     + 'async function createOrder(){var btn=document.getElementById("go");btn.disabled=true;btn.textContent=L.O10;try{var r=await fetch("/api/buy/create",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({contact:document.getElementById("contact").value,tier:selT})});var d=await r.json();if(d.ok&&d.orderNo){location.href="/buy/"+d.orderNo}else{alert(d.error||L.E3);btn.disabled=false;btn.textContent=L.O9}}catch(e){alert(L.L11);btn.disabled=false;btn.textContent=L.O9}}'
     + 'async function lookupOrder(){var res=document.getElementById("lkRes");res.innerHTML="<div class=\\"tip\\">"+L.L6+"</div>";try{var r=await fetch("/api/buy/lookup",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({orderNo:document.getElementById("lkNo").value,contact:document.getElementById("lkContact").value})});var d=await r.json();if(d.ok){var st=L.STAT[d.status]||d.status;var h="<div class=\\"tip\\" style=\\"color:#2c7a3f;font-weight:600\\">"+F(L.L8,{status:st})+"</div>";if(d.status!=="cancelled")h+="<a class=\\"btn\\" href=\\""+d.url+"\\">"+L.L9+"</a>";res.innerHTML=h}else{res.innerHTML="<div class=\\"tip\\" style=\\"color:#c60\\">"+(d.error||L.L10)+"</div>"}}catch(e){res.innerHTML="<div class=\\"tip\\" style=\\"color:#c60\\">"+L.L11+"</div>"}}'
     + waGateJs(lang) + 'waGate();' + LANG_JS + WX_JS
+    + '</' + 'script></body></html>';
+}
+// ===== 小红书订单取卡页：买家凭小红书订单号提交申请，卖家在后台核对后发卡，买家再回本页取卡。
+// 订单号无法自动核验，所以这里绝不即时发卡、也没有预生成卡池：卡密只在卖家点「发卡」时才生成。
+function claimPageHtml() {
+  const blobs = '<div class="blob b1"></div><div class="blob b2"></div><div class="blob b3"></div><div class="blob b4"></div>';
+  const selStyle = 'select{width:100%;font-size:16px;padding:13px 15px;border:1.5px solid #dde4ee;border-radius:14px;background:#fbfcfe;outline:none;font-family:inherit;margin-bottom:10px}select:focus{border-color:#87D7F5;background:#fff}';
+  return '<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>小红书订单取卡 · LU 保存助手</title><style>' + BUY_STYLE + selStyle + '</style></head><body>' + blobs + '<div class="wrap">'
+    + '<div class="card">'
+    + '<img class="mascot" src="/assets/lu-sleep.jpg" alt="" onerror="this.remove()">'
+    + '<div class="badge"><i></i>小红书店铺专属取卡</div>'
+    + '<h1 class="heroT">凭订单号取卡</h1>'
+    + '<div class="brandsub">在小红书店铺下单付款后，在这里填订单号申请取卡。系统核对订单后自动发卡，一般 ' + CLAIM_WAIT_MINUTES + ' 分钟内完成；卡密会显示在本页，凭订单号 + 申请时填的联系方式随时回来查看。</div>'
+    + '<div class="flow"><span>小红书下单付款</span><b>→</b><span>填订单号申请</span><b>→</b><span>系统核对发卡</span><b>→</b><span>回本页取卡</span></div>'
+    + '</div>'
+    + '<div class="card"><div class="sect">提交取卡申请</div>'
+    + '<input id="sNo" placeholder="小红书订单号（在小红书的订单详情里复制）" maxlength="32" style="margin-bottom:10px">'
+    + '<select id="sTier"><option value="all">通用版（国内+海外都能用）</option><option value="cn">国内版</option><option value="global">海外版</option></select>'
+    + '<input id="sContact" placeholder="联系方式（微信/手机号，回来取卡时要填一样的）" maxlength="100">'
+    + '<button class="btn" id="sGo" onclick="submitClaim()">提交申请</button>'
+    + '<div id="sRes"></div>'
+    + '<div class="tip">请填你在小红书下单的那笔订单号，一笔订单只能领一张卡，重复提交也不会多发；联系方式请记牢，回来取卡时需要填一样的。提交后系统自动核对，一般 ' + CLAIM_WAIT_MINUTES + ' 分钟内发卡，之后到下方「查看卡密」处查看。</div>'
+    + '</div>'
+    + '<div class="card"><div class="sect">查看卡密</div>'
+    + '<input id="qNo" placeholder="小红书订单号" maxlength="32" style="margin-bottom:10px">'
+    + '<input id="qContact" placeholder="申请时填的联系方式" maxlength="100">'
+    + '<button class="btn" onclick="queryClaim()">查看我的卡密</button>'
+    + '<div id="qRes"></div>'
+    + '<div class="tip">系统一般 ' + CLAIM_WAIT_MINUTES + ' 分钟内完成核对发卡；之后在上方填订单号和申请时的联系方式，卡密就会显示在这里。如果等待较久，可能是系统繁忙或高峰期处理较慢，请稍后再查看；长时间还没看到卡密，请<a href="/contact">联系卖家</a>核实，不要重复提交。卡密只会显示给订单号和联系方式都对得上的人，请不要把订单号发给他人。</div></div>'
+    + '<div class="foot"><a href="/contact">联系卖家</a> · <a href="/shop">小红书店铺</a></div>'
+    + '</div><script>'
+    + 'async function submitClaim(){var btn=document.getElementById("sGo");var res=document.getElementById("sRes");btn.disabled=true;btn.textContent="提交中…";try{var r=await fetch("/api/claim/submit",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({orderNo:document.getElementById("sNo").value,tier:document.getElementById("sTier").value,contact:document.getElementById("sContact").value})});var d=await r.json();if(d.ok){res.innerHTML="<div class=\\"hint\\">✅ 已提交，系统正在核对订单，一般 ' + CLAIM_WAIT_MINUTES + ' 分钟内发卡；之后凭订单号回到本页查看卡密。如遇系统繁忙或高峰期可能稍有延迟，长时间还没看到卡密，请<a href=\\"/contact\\">联系卖家</a>核实，不要重复提交。</div>"}else{res.innerHTML="<div class=\\"tip\\" style=\\"color:#c60\\">"+(d.error||"提交失败，请稍后再试")+"</div>";btn.disabled=false;btn.textContent="提交申请"}}catch(e){res.innerHTML="<div class=\\"tip\\" style=\\"color:#c60\\">网络不太顺，请稍后再试</div>";btn.disabled=false;btn.textContent="提交申请"}}'
+    + 'async function queryClaim(){var res=document.getElementById("qRes");res.innerHTML="<div class=\\"tip\\">查询中…</div>";try{var r=await fetch("/api/claim/status",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({orderNo:document.getElementById("qNo").value,contact:document.getElementById("qContact").value})});var d=await r.json();if(!d.ok){res.innerHTML="<div class=\\"tip\\" style=\\"color:#c60\\">"+(d.error||"订单号或联系方式不对，或申请不存在")+"</div>"}else if(d.status==="issued"){res.innerHTML="<div class=\\"tip\\">✅ 你的卡密（点一下即可复制）：</div><div class=\\"keybox\\" id=\\"ckey\\" title=\\"点击复制\\">"+d.card+"</div><div class=\\"tip\\">打开 LU 保存助手，按提示粘贴卡密即可激活；年卡自首次激活之日起 365 天有效。</div>";var kb=document.getElementById("ckey");kb.style.cursor="pointer";kb.onclick=function(){if(navigator.clipboard)navigator.clipboard.writeText(d.card)}}else if(d.status==="rejected"){res.innerHTML="<div class=\\"hint\\">这笔订单系统暂时没能核对通过。如果订单号填错了，确认后可以重新提交；有疑问请<a href=\\"/contact\\">联系卖家</a>核实。</div>"}else{res.innerHTML="<div class=\\"hint\\">⏳ 订单核对中，系统核对通过后自动发卡，一般 ' + CLAIM_WAIT_MINUTES + ' 分钟内完成；如遇系统繁忙或高峰期可能稍有延迟，请稍后再查看。长时间还没看到卡密，请<a href=\\"/contact\\">联系卖家</a>核实，不要重复提交。</div>"}}catch(e){res.innerHTML="<div class=\\"tip\\" style=\\"color:#c60\\">网络不太顺，请稍后再试</div>"}}'
     + '</' + 'script></body></html>';
 }
 function orderPageHtml(o, lang) {
@@ -5376,6 +5689,7 @@ const server = http.createServer(async (req, res) => {
 
     // ===== 自建购买（v8.7）公开路由 =====
     if (req.method === 'GET' && u.pathname === '/buy') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(buyPageHtml(buyLangOf(req))); }
+    if (req.method === 'GET' && u.pathname === '/claim') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(claimPageHtml()); }
     // 跳转路由：指令里「去购买/联系卖家」只打开本站 /shop、/contact，真实地址在后台 linkCfg 里改
     if (req.method === 'GET' && u.pathname === '/shop') { normalizeData(); res.writeHead(302, { 'Location': data.linkCfg.shop, 'Cache-Control': 'no-store' }); return res.end(); }
     if (req.method === 'GET' && u.pathname === '/contact') { normalizeData(); res.writeHead(302, { 'Location': data.linkCfg.contact, 'Cache-Control': 'no-store' }); return res.end(); }
@@ -5445,6 +5759,44 @@ const server = http.createServer(async (req, res) => {
       // 只回状态和订单页地址，绝不回卡密——卡密仍只在订单页凭订单号查看
       if (o && String(o.contact || '').trim() === contact) return json(res, 200, { ok: true, url: '/buy/' + o.orderNo, status: o.status });
       return json(res, 200, { ok: false, error: BUY_STR[buyLangOf(req)].L10 });
+    }
+
+    // ===== 小红书订单取卡（核对后发卡）：小红书订单号无法自动核验，绝不即时发卡——
+    // 买家提交只生成一条待核对申请；卡密在卖家后台点「发卡」的那一刻才当场生成，系统里没有预生成卡池。
+    if (req.method === 'POST' && u.pathname === '/api/claim/submit') {
+      const ip = (req.socket && req.socket.remoteAddress) || '';
+      if (!claimRateOk(ip)) return json(res, 429, { ok: false, error: '提交太频繁了，请稍后再试' });
+      const b = await readBody(req);
+      normalizeData();
+      const orderNo = String(b.orderNo || '').trim();
+      const contact = String(b.contact || '').trim().slice(0, 100);
+      if (!/^[A-Za-z0-9-]{8,32}$/.test(orderNo)) return json(res, 400, { ok: false, error: '订单号格式不对，请到小红书的订单详情里复制完整订单号' });
+      const rawTier = (b.tier === undefined || b.tier === null || b.tier === '') ? 'all' : String(b.tier);
+      if (rawTier !== 'cn' && rawTier !== 'global' && rawTier !== 'all') return json(res, 400, { ok: false, error: '版本选择不对' });
+      if (!contact) return json(res, 400, { ok: false, error: '请填写联系方式，系统核对后靠它确认是你本人取卡' });
+      // 去重：一单一卡，同一订单号重复提交（哪怕填错重填）只返回原申请，绝不生成第二条、更不会发第二张卡
+      const existing = findClaim(orderNo);
+      if (existing) return json(res, 200, { ok: true, status: existing.status, dup: true });
+      const claim = { id: crypto.randomBytes(8).toString('hex'), orderNo, tier: rawTier, contact, status: 'pending', card: null, ip, createdAt: new Date().toISOString(), decidedAt: null };
+      data.claims.push(claim);
+      if (data.claims.length > 500) data.claims = data.claims.slice(-500);
+      saveData(data);
+      pushNewClaim(claim);
+      return json(res, 200, { ok: true, status: 'pending' });
+    }
+    if (req.method === 'POST' && u.pathname === '/api/claim/status') {
+      const ip = (req.socket && req.socket.remoteAddress) || '';
+      if (!lookupRateOk(ip)) return json(res, 429, { ok: false, error: '查询太频繁了，请稍后再试' });
+      const b = await readBody(req);
+      normalizeData();
+      const contact = String(b.contact || '').trim();
+      const c = findClaim(b.orderNo);
+      // 订单号与申请时填的联系方式必须同时对上才给结果；对不上统一一句话，不透露是哪一项错（防枚举）
+      if (!c || !contact || String(c.contact || '').trim() !== contact) return json(res, 200, { ok: false, error: '订单号或联系方式不对，或申请不存在' });
+      // 卡密只在卖家已发卡后才下发；未核对通过的订单号在任何接口都拿不到卡
+      if (c.status === 'issued' && c.card) return json(res, 200, { ok: true, status: 'issued', card: c.card, tier: normTier(c.tier) });
+      if (c.status === 'rejected') return json(res, 200, { ok: true, status: 'rejected' });
+      return json(res, 200, { ok: true, status: 'pending' });
     }
 
     if (req.method === 'POST' && u.pathname === '/api/activate') {
@@ -5528,7 +5880,7 @@ const server = http.createServer(async (req, res) => {
         const r = await ledgerAls.run(ledCtx, () => parseMediaCached(String(b.url || ''), String(b.farmat || ''), pPlat));
         v.card.useCount++; v.card.lastUsedAt = new Date().toISOString(); saveData(data);
         recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: true, ms: Date.now() - parseT0 });
-        ledgerEmit({ card: pCard, platform: pPlat, tier: ctier, ok: true, ms: Date.now() - parseT0, calls: ledCtx.calls, cacheHit: ledCtx.cacheHit });
+        ledgerEmit({ url: String(b.url || ''), card: pCard, platform: pPlat, tier: ctier, ok: true, ms: Date.now() - parseT0, calls: ledCtx.calls, cacheHit: ledCtx.cacheHit });
         const resp = { ok: true, media: r.media, platform: pPlat, daysLeft: daysLeftOf(v.card), expiresAt: v.card.expiresAt };
         if (r.text) resp.text = r.text; // 帖子正文（备忘录备份用）：没正文就不带这个字段，老版指令无感
         return json(res, 200, resp);
@@ -5547,8 +5899,13 @@ const server = http.createServer(async (req, res) => {
           }
         } catch {}
         recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: false, ms: Date.now() - parseT0, error: String(e.message || e), logged: loggedPf });
-        ledgerEmit({ card: pCard, platform: pPlat, tier: ctier, ok: false, ms: Date.now() - parseT0, calls: ledCtx.calls, cacheHit: false });
-        return json(res, 422, { ok: false, error: e.message });
+        ledgerEmit({ url: String(b.url || ''), card: pCard, platform: pPlat, tier: ctier, ok: false, ms: Date.now() - parseT0, calls: ledCtx.calls, cacheHit: false });
+        // 买家只看净化后的文案（Jn 定 2026-12-09：对内细节——通道名、上游原始报错——绝不外露）；完整原文已在上面记进 parseFailures/usage 供后台诊断。
+        const rawErr = String(e.message || e);
+        const buyerErr = /暂不支持小红书/.test(rawErr) ? '暂不支持小红书链接'
+          : /链接格式不对/.test(rawErr) ? '链接格式不对，请粘贴完整的分享链接'
+          : '这个链接暂时没解析成功，可能是平台拦截或系统繁忙，请稍后重试，或换一条分享链接';
+        return json(res, 422, { ok: false, error: buyerErr });
       }
     }
     if (req.method === 'POST' && u.pathname === '/api/feedback') {
@@ -5644,12 +6001,19 @@ const server = http.createServer(async (req, res) => {
           parseFailures: data.parseFailures.slice(-50).reverse(),
         });
       }
+      if (req.method === 'GET' && u.pathname === '/api/admin/claims') {
+        normalizeData();
+        return json(res, 200, { ok: true, claims: data.claims.slice(-200).reverse() });
+      }
       if (req.method === 'GET' && u.pathname === '/api/admin/orders') {
         normalizeData();
         return json(res, 200, { ok: true, orders: data.orders.slice(-100).reverse(), buyConfig: data.buyConfig, linkCfg: data.linkCfg });
       }
       if (req.method === 'GET' && u.pathname === '/api/admin/stats') {
         return json(res, 200, computeStats());
+      }
+      if (req.method === 'GET' && u.pathname === '/api/admin/dashboard') {
+        return json(res, 200, await computeDashboard());
       }
       const b = await readBody(req);
       if (u.pathname === '/api/admin/generate') {
@@ -5688,7 +6052,7 @@ const server = http.createServer(async (req, res) => {
         normalizeData();
         if (req.method === 'GET') return json(res, 200, { ok: true, config: data.appConfig });
         if (req.method === 'POST') {
-          data.appConfig = { latestVer: Math.max(0, parseInt(b.latestVer) || 0), updateNote: String(b.updateNote || '').slice(0, 1000), updateUrl: String(b.updateUrl || '').slice(0, 500) };
+          data.appConfig = { latestVer: Math.max(0, parseInt(b.latestVer) || 0), updateNote: String(b.updateNote || '').slice(0, 1000), updateUrl: String(b.updateUrl || '').slice(0, 500), saverPlanExpiry: b.saverPlanExpiry === undefined ? (data.appConfig.saverPlanExpiry || '') : (/^\d{4}-\d{2}-\d{2}$/.test(String(b.saverPlanExpiry || '')) ? String(b.saverPlanExpiry) : '') };
           saveData(data);
           return json(res, 200, { ok: true, config: data.appConfig });
         }
@@ -5745,6 +6109,27 @@ const server = http.createServer(async (req, res) => {
         o.card = key; o.status = 'issued'; o.issuedAt = new Date().toISOString();
         saveData(data);
         return json(res, 200, { ok: true, order: o });
+      }
+      if (u.pathname === '/api/admin/claims/issue') {
+        normalizeData();
+        const c = (data.claims || []).find(x => x.id === String(b.id || ''));
+        if (!c) return json(res, 404, { ok: false, error: '申请不存在' });
+        if (c.status !== 'pending') return json(res, 400, { ok: false, error: '该申请已处理，不能重复操作' });
+        // 核对后发卡：卡密在卖家点发卡的这一刻才当场生成（无预生成卡池），卡备注绑定小红书订单号可追溯
+        let key = genKey(); while (findCard(key)) key = genKey();
+        data.cards.push({ key, tier: normTier(c.tier), note: '小红书订单 ' + c.orderNo, createdAt: new Date().toISOString(), activatedAt: null, expiresAt: null, deviceId: null, status: 'active', useCount: 0, lastUsedAt: null });
+        c.card = key; c.status = 'issued'; c.decidedAt = new Date().toISOString();
+        saveData(data);
+        return json(res, 200, { ok: true, claim: c });
+      }
+      if (u.pathname === '/api/admin/claims/reject') {
+        normalizeData();
+        const c = (data.claims || []).find(x => x.id === String(b.id || ''));
+        if (!c) return json(res, 404, { ok: false, error: '申请不存在' });
+        if (c.status !== 'pending') return json(res, 400, { ok: false, error: '该申请已处理，不能重复操作' });
+        c.status = 'rejected'; c.decidedAt = new Date().toISOString();
+        saveData(data);
+        return json(res, 200, { ok: true, claim: c });
       }
       if (u.pathname === '/api/admin/orders/cancel') {
         normalizeData();
