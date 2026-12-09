@@ -279,6 +279,53 @@ function ledgerPersist() {
   redisCmd(['SET', 'mediasaver:ledger:day:' + ledgerMem.day, JSON.stringify(ledgerMem.agg), 'EX', String(LEDGER_DAY_EX_SEC)]).catch(() => {});
   redisCmd(['SET', 'mediasaver:ledger:events', JSON.stringify(ledgerMem.events), 'EX', String(LEDGER_DAY_EX_SEC)]).catch(() => {});
 }
+// ---------- 历史补录（ytfix25）：账本（2026-12-09）开始记账之前的日子，经营看板趋势是空的，
+// 而旧「使用统计」的 usageEvents 里有那些天的解析流水。启动时一次性把 usageEvents 按天聚合成
+// 账本日聚合，让两个板块的历史对得上。口径与 computeStats 完全一致：只算 kind==='parse' 的事件
+// （含解析前被拒的那些——旧板块就是这么算的，补录只是搬运，不改口径）。
+// 补录日只有次数/成败/耗时：成本未知（不是 0），故 totalCost=0 且打 backfilled:true 标记；
+// 看板凡涉及钱的计算（续航、缓存省钱估算、买家成本榜）一律跳过 backfilled 日（见 computeDashboard）。
+// 只补「没有账本日聚合」的日子，已有日聚合一个字节都不动；data.ledgerBackfillV1 打过标记后永不重跑。
+// 无 Redis 时账本本身也只有内存态，补录日暂存内存 Map（ledgerBackfillMem），ledgerReadDay 会一并查它。
+const ledgerBackfillMem = new Map();
+async function ledgerWriteDayDoc(day, agg) {
+  if (USE_REDIS && redisReady) { await redisCmd(['SET', 'mediasaver:ledger:day:' + day, JSON.stringify(agg), 'EX', String(LEDGER_DAY_EX_SEC)]); return; }
+  ledgerBackfillMem.set(day, agg);
+}
+async function backfillLedgerFromUsage() {
+  try {
+    normalizeData();
+    if (data.ledgerBackfillV1) return;
+    const byDay = new Map();
+    for (const e of data.usageEvents || []) {
+      if (!e || e.kind !== 'parse') continue; // 与 computeStats 同口径：只认 kind==='parse'
+      const ts = Date.parse(e.at);
+      if (!Number.isFinite(ts)) continue;
+      const day = ledgerDayStr(ts);
+      let agg = byDay.get(day);
+      if (!agg) { agg = ledgerNewAgg(day); byDay.set(day, agg); }
+      agg.parses++;
+      if (e.ok) agg.successes++; else agg.failures++;
+      if (typeof e.ms === 'number' && Number.isFinite(e.ms)) agg.totalMs += Math.max(0, Math.round(e.ms));
+      const pk = String(e.platform || 'unknown');
+      const pl = agg.platforms[pk] || (agg.platforms[pk] = { n: 0, ok: 0, fail: 0, cost: 0 });
+      pl.n++; if (e.ok) pl.ok++; else pl.fail++;
+      if (e.card) { const cd = agg.cards[e.card] || (agg.cards[e.card] = { n: 0, cost: 0 }); cd.n++; }
+    }
+    let made = 0;
+    for (const day of [...byDay.keys()].sort()) {
+      const existing = await ledgerReadDay(day);
+      if (existing) continue; // 已有真实账本的日子绝不覆盖/合并
+      const agg = byDay.get(day);
+      agg.backfilled = true;
+      await ledgerWriteDayDoc(day, agg);
+      made++;
+    }
+    data.ledgerBackfillV1 = new Date().toISOString();
+    saveData(data);
+    console.log('[ledger-backfill] done, backfilled days=' + made);
+  } catch (e) { console.log('[ledger-backfill] FAIL (ignored):', e && e.message); }
+}
 // 记一笔解析事件（fire-and-forget：调用方不 await；内部异常全吞）
 function ledgerEmit(ev) {
   const seq = ++ledgerSeq;
@@ -329,12 +376,14 @@ async function initData() {
       if (raw) { const p = JSON.parse(raw); if (p && Array.isArray(p.cards)) data = p; }
       normalizeData();
       redisReady = true;
+      await backfillLedgerFromUsage();
       console.log('[data] redis loaded, cards=' + data.cards.length);
       return;
     } catch (e) { console.log('[data] redis load FAIL, fallback to file:', e.message); }
   }
   data = loadData();
   normalizeData();
+  await backfillLedgerFromUsage();
   console.log('[data] file loaded, cards=' + (data.cards || []).length);
 }
 function saveData(d) {
@@ -736,7 +785,7 @@ async function ledgerReadDay(day) {
   if (USE_REDIS && redisReady) {
     try { const raw = await redisCmd(['GET', 'mediasaver:ledger:day:' + day]); if (raw) { const p = JSON.parse(raw); if (p && typeof p.parses === 'number') return p; } } catch {}
   }
-  return null;
+  return ledgerBackfillMem.get(day) || null; // 无 Redis 时补录日只在内存里（与账本本身的内存兜底同级）
 }
 // 某天「每次未命中缓存解析的平均付费成本」——缓存省钱估算用的单价
 function aggAvgPaid(a) {
@@ -813,14 +862,14 @@ async function computeDashboard() {
   const parses = tAgg.parses || 0;
   const cost = rmb4(tAgg.totalCost || 0);
   // 缓存省钱估算：命中 × 单价；单价优先今日均价，今日无付费解析时用近 7 天均价（均为估算）
-  const avgPaidOf = list => { let c = 0, n = 0; for (const a of list) { if (!a) continue; c += a.totalCost || 0; n += Math.max(0, (a.parses || 0) - (a.cacheHits || 0)); } return n > 0 ? c / n : 0; };
+  const avgPaidOf = list => { let c = 0, n = 0; for (const a of list) { if (!a || a.backfilled) continue; c += a.totalCost || 0; n += Math.max(0, (a.parses || 0) - (a.cacheHits || 0)); } return n > 0 ? c / n : 0; }; // 补录日成本未知，省钱估算的单价不能拿它算
   const last7Aggs = dayStrs.slice(0, 7).map(aggOf);
   const todayAvgPaid = aggAvgPaid(tAgg);
   const savedToday = rmb4((tAgg.cacheHits || 0) * (todayAvgPaid > 0 ? todayAvgPaid : avgPaidOf(last7Aggs)));
   const allAvg = avgPaidOf(dayStrs.map(aggOf));
   let cumSaved = 0;
-  for (const ds of dayStrs) { const a = aggOf(ds); if (!a || !a.cacheHits) continue; const p = aggAvgPaid(a); cumSaved += a.cacheHits * (p > 0 ? p : allAvg); }
-  const trendOf = ds => { const a = aggOf(ds); return { day: ds, parses: a ? a.parses || 0 : 0, ok: a ? a.successes || 0 : 0, fail: a ? a.failures || 0 : 0, cost: a ? rmb4(a.totalCost || 0) : 0, cacheHits: a ? a.cacheHits || 0 : 0 }; };
+  for (const ds of dayStrs) { const a = aggOf(ds); if (!a || a.backfilled || !a.cacheHits) continue; const p = aggAvgPaid(a); cumSaved += a.cacheHits * (p > 0 ? p : allAvg); }
+  const trendOf = ds => { const a = aggOf(ds); return { day: ds, parses: a ? a.parses || 0 : 0, ok: a ? a.successes || 0 : 0, fail: a ? a.failures || 0 : 0, cost: a ? rmb4(a.totalCost || 0) : 0, cacheHits: a ? a.cacheHits || 0 : 0, backfilled: !!(a && a.backfilled) }; };
   const trend7 = dayStrs.slice(0, 7).map(trendOf).reverse();
   const trend30 = dayStrs.slice(0, 30).map(trendOf).reverse();
   // 买家成本榜：近 35 天 per-card 累计，结果缓存 60 秒
@@ -828,15 +877,15 @@ async function computeDashboard() {
   if (cardCostTopCache.val && now - cardCostTopCache.at < 60000) cardCostTop = cardCostTopCache.val;
   else {
     const acc = {};
-    for (const ds of dayStrs) { const a = aggOf(ds); if (!a || !a.cards) continue; for (const k of Object.keys(a.cards)) { const e = acc[k] || (acc[k] = { card: k, n: 0, cost: 0 }); e.n += a.cards[k].n || 0; e.cost = rmb4(e.cost + (a.cards[k].cost || 0)); } }
+    for (const ds of dayStrs) { const a = aggOf(ds); if (!a || a.backfilled || !a.cards) continue; for (const k of Object.keys(a.cards)) { const e = acc[k] || (acc[k] = { card: k, n: 0, cost: 0 }); e.n += a.cards[k].n || 0; e.cost = rmb4(e.cost + (a.cards[k].cost || 0)); } } // 补录日的 per-card 成本未知（记的是 0），不能进成本榜充数
     const noteOf = {}; for (const c of data.cards) noteOf[c.key] = c.note || '';
     cardCostTop = Object.values(acc).sort((x, y) => y.cost - x.cost).slice(0, 10).map(e => ({ card: e.card, note: noteOf[e.card] || '', n: e.n, cost: e.cost }));
     cardCostTopCache = { at: now, val: cardCostTop };
   }
   // 余额与续航：续航天数 = TikHub 余额（¥）÷ 近 7 天 TikHub 日均成本；<3 天亮红灯
   const bal = await tikhubBalance();
-  let tikCost7 = 0; for (const a of last7Aggs) if (a && a.channels && a.channels.tikhub) tikCost7 += a.channels.tikhub.cost || 0;
-  const avgDailyTik = tikCost7 / 7;
+  let tikCost7 = 0, tikDays7 = 0; for (const a of last7Aggs) { if (a && a.backfilled) continue; tikDays7++; if (a && a.channels && a.channels.tikhub) tikCost7 += a.channels.tikhub.cost || 0; }
+  const avgDailyTik = tikDays7 ? tikCost7 / tikDays7 : 0; // 补录日成本未知：既不计成本、也不占日均分母（无账本的日子仍按 0 成本计入）
   const runwayDays = bal && avgDailyTik > 0 ? Math.round(bal.rmb / avgDailyTik * 10) / 10 : null;
   let cumCost35 = 0; for (const ds of dayStrs) { const a = aggOf(ds); if (a) cumCost35 += a.totalCost || 0; }
   const saverExp = (data.appConfig && data.appConfig.saverPlanExpiry) || '';
@@ -4616,8 +4665,8 @@ function cpTxt(t){if(!t)return;if(navigator.clipboard&&navigator.clipboard.write
 function cpCard(btn){cpTxt(btn.getAttribute('data-card')||'');var old=btn.textContent;btn.textContent='已复制';setTimeout(function(){btn.textContent=old},1500)}
 function renderBuyerRows(){var wrap=document.getElementById('buyerRows');if(!wrap)return;var q=(buyerQuery||'').trim().toLowerCase();var list=statBuyerData.filter(function(p){if(!q)return true;return [p.note||'',p.card||'',p.deviceId||'',p.model||'',p.ip||''].join(' ').toLowerCase().indexOf(q)>=0});
 wrap.innerHTML=list.length?'<div class=\"tscroll\"><table style=\"min-width:1020px\"><tr><th>买家</th><th>卡</th><th>设备</th><th>最近 IP</th><th>解析次数</th><th>保存成功</th><th>失败</th><th>保存平台</th><th>最近使用</th></tr>'+list.map(function(p){var lt='';try{lt=new Date(p.lastAt).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false})}catch(e){lt=p.lastAt||''}var dev=String(p.deviceId||'');return '<tr><td>'+escH(p.note||'—')+(p.shareSuspect?' <span style="color:#E53917;font-weight:700">⚠️疑似分享</span>':'')+'</td><td><span style=\"font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px\">'+escH(p.card||'')+'</span> <button onclick=\"cpCard(this)\" data-card=\"'+escH(p.card||'')+'\">复制</button></td><td>'+escH(p.model||'型号待上报')+'<br><span style=\"color:#5f666e;font-size:12px\">'+escH(dev.slice(0,13))+(dev.length>13?'…':'')+'</span></td><td><span style=\"font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px\">'+escH(p.ip||'—')+'</span></td><td>'+p.runs+'</td><td>'+p.saves+'</td><td>'+p.failures+'</td><td>'+(p.platforms&&p.platforms.length?p.platforms.map(function(x){return escH(x.name)+'×'+x.count}).join(' · '):'—')+'</td><td>'+lt+'</td></tr>'}).join('')+'</table></div>':'<span style=\"color:#5f666e;font-size:13px\">没有匹配的买家，换个关键词试试。</span>'}
-async function loadStats(){try{const d=await api('/api/admin/stats');if(!d.ok)return;const t=d.totals;const cell=function(v,l){return '<div class="stat-tile"><div class="stat-num">'+v+'</div><div class="stat-lab">'+l+'</div></div>'};
-statsBox.innerHTML='<div style="display:flex;flex-wrap:wrap;gap:10px">'+cell(t.users,'累计用户')+cell(t.devices,'设备数')+cell(t.runs,'总解析人次')+cell(t.todayUsers,'今日使用人数')+cell(t.todayRuns,'今日人次')+cell(t.active24hUsers,'24h 活跃')+cell((t.avgParseMs/1000).toFixed(2)+' 秒','平均解析耗时')+cell(t.parseSuccessRate+'%','解析成功率')+'</div>';
+async function loadStats(){try{const d=await api('/api/admin/stats');if(!d.ok)return;const t=d.totals;const tl=d.todayLedger;const cell=function(v,l){return '<div class="stat-tile"><div class="stat-num">'+v+'</div><div class="stat-lab">'+l+'</div></div>'};
+statsBox.innerHTML='<div style="display:flex;flex-wrap:wrap;gap:10px">'+cell(t.users,'累计用户')+cell(t.devices,'设备数')+cell(t.runs,'总解析人次')+cell(t.todayUsers,'今日使用人数')+cell(t.todayRuns,'今日人次')+cell(t.active24hUsers,'24h 活跃')+cell((t.avgParseMs/1000).toFixed(2)+' 秒','平均解析耗时')+cell(t.parseSuccessRate+'%','解析成功率')+cell(tl&&tl.successRate!==null&&tl.successRate!==undefined?tl.successRate+'%':'—','今日解析成功率')+cell(tl?(tl.avgMs/1000).toFixed(2)+' 秒':'—','今日平均解析耗时')+'</div><div class="sec-note" style="margin-top:8px">「今日解析成功率 / 今日平均解析耗时」与经营看板同口径：只算真正进入解析的次数（不含卡无效、未激活、档位外平台等解析前拒绝）。</div>';
 statBuyerData=d.perBuyer||[];
 if(!statBuyerData.length)buyerBox.innerHTML='<span style=\"color:#5f666e;font-size:13px\">暂无使用记录。买家运行指令后，这里会实时出现。</span>';
 else if(!document.getElementById('buyerSearch')){buyerBox.innerHTML='<b style=\"font-size:15px;color:#111\">买家使用明细</b> <input id=\"buyerSearch\" placeholder=\"🔍 查询：备注 / 卡号 / 设备 / 型号 / IP\" style=\"width:300px;margin-left:8px\" oninput=\"buyerQuery=this.value;renderBuyerRows()\"><div id=\"buyerRows\" style=\"margin-top:10px\"></div>';var bs0=document.getElementById('buyerSearch');if(bs0)bs0.value=buyerQuery;renderBuyerRows()}
@@ -4694,8 +4743,9 @@ function renderDash(d){
   cacheBox.innerHTML='<div class="sub-h">⚡ 缓存战绩（省钱系统）</div><div>今日命中 <b>'+t.cacheHits+'</b> 次 · 命中率 <b>'+t.cacheHitRate+'%</b> · 今日省下 <b style="color:#0A6635">'+money(t.cacheSavedEst)+'</b>（估算）</div><div class="sec-note" style="margin-top:6px">累计命中省下约 '+money(c.cumSavedEst)+'（估算）· 当前缓存帖子约 '+c.entries+' 篇</div>';
   var maxP=0;d.trend7.forEach(function(x){if(x.parses>maxP)maxP=x.parses});
   var tr='<div class="sub-h">📈 近 7 天趋势</div>';
-  d.trend7.forEach(function(x){var w=maxP?Math.max(2,Math.round(x.parses/maxP*100)):0;tr+='<div class="bar-row"><span class="bar-lab">'+x.day.slice(5)+'</span><span class="bar-track"><span class="bar-fill" style="width:'+w+'%"></span></span><span class="bar-val">'+x.parses+' 次 · 成功 '+x.ok+' · 失败 '+x.fail+' · '+money(x.cost)+'</span></div>'});
-  tr+='<div class="sub-h">近 30 天明细</div><div class="tscroll"><table style="min-width:640px"><tr><th>日期</th><th>解析</th><th>成功</th><th>失败</th><th>成功率</th><th>成本</th><th>缓存命中</th></tr>'+d.trend30.slice().reverse().map(function(x){return '<tr><td>'+x.day+'</td><td>'+x.parses+'</td><td>'+x.ok+'</td><td>'+x.fail+'</td><td>'+(x.parses?Math.round(x.ok/x.parses*1000)/10+'%':'—')+'</td><td>'+money(x.cost)+'</td><td>'+x.cacheHits+'</td></tr>'}).join('')+'</table></div>';
+  d.trend7.forEach(function(x){var w=maxP?Math.max(2,Math.round(x.parses/maxP*100)):0;tr+='<div class="bar-row"><span class="bar-lab">'+x.day.slice(5)+'</span><span class="bar-track"><span class="bar-fill" style="width:'+w+'%"></span></span><span class="bar-val">'+x.parses+' 次 · 成功 '+x.ok+' · 失败 '+x.fail+' · '+(x.backfilled?'—':money(x.cost))+'</span></div>'});
+  tr+='<div class="sub-h">近 30 天明细</div><div class="tscroll"><table style="min-width:640px"><tr><th>日期</th><th>解析</th><th>成功</th><th>失败</th><th>成功率</th><th>成本</th><th>缓存命中</th></tr>'+d.trend30.slice().reverse().map(function(x){return '<tr><td>'+x.day+'</td><td>'+x.parses+'</td><td>'+x.ok+'</td><td>'+x.fail+'</td><td>'+(x.parses?Math.round(x.ok/x.parses*1000)/10+'%':'—')+'</td><td>'+(x.backfilled?'—':money(x.cost))+'</td><td>'+x.cacheHits+'</td></tr>'}).join('')+'</table></div>';
+  if(d.trend30.some(function(x){return x.backfilled}))tr+='<div class="sec-note" style="margin-top:8px">账本开始之前的日期为历史数据补录（只有次数，没有成本）</div>';
   trendBox.innerHTML=tr;
   var es=d.expiringSoon||[];
   expBox.innerHTML='<div class="sub-h">⏰ 未来 7 天到期的卡</div>'+(es.length?'<div class="tscroll"><table style="min-width:640px"><tr><th>卡密</th><th>备注</th><th>档位</th><th>到期</th><th>剩余</th></tr>'+es.map(function(e){return '<tr><td>'+escH(e.key)+'</td><td>'+escH(e.note||'')+'</td><td>'+({cn:'国内版',global:'海外版'}[e.tier]||'通用版')+'</td><td>'+String(e.expiresAt||'').slice(0,10)+'</td><td>'+e.daysLeft+' 天</td></tr>'}).join('')+'</table></div>':'<span class="sec-note">未来 7 天没有要到期的卡。</span>');
@@ -5110,7 +5160,7 @@ function claimPageHtml() {
     + '<div class="foot"><a href="/contact">联系卖家</a> · <a href="/shop">小红书店铺</a></div>'
     + '</div><script>'
     + 'async function submitClaim(){var btn=document.getElementById("sGo");var res=document.getElementById("sRes");btn.disabled=true;btn.textContent="提交中…";try{var r=await fetch("/api/claim/submit",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({orderNo:document.getElementById("sNo").value,tier:document.getElementById("sTier").value,contact:document.getElementById("sContact").value})});var d=await r.json();if(d.ok){res.innerHTML="<div class=\\"hint\\">✅ 已提交，系统正在核对订单，一般 ' + CLAIM_WAIT_MINUTES + ' 分钟内发卡；之后凭订单号回到本页查看卡密。如遇系统繁忙或高峰期可能稍有延迟，长时间还没看到卡密，请<a href=\\"/contact\\">联系卖家</a>核实，不要重复提交。</div>"}else{res.innerHTML="<div class=\\"tip\\" style=\\"color:#c60\\">"+(d.error||"提交失败，请稍后再试")+"</div>";btn.disabled=false;btn.textContent="提交申请"}}catch(e){res.innerHTML="<div class=\\"tip\\" style=\\"color:#c60\\">网络不太顺，请稍后再试</div>";btn.disabled=false;btn.textContent="提交申请"}}'
-    + 'async function queryClaim(){var res=document.getElementById("qRes");res.innerHTML="<div class=\\"tip\\">查询中…</div>";try{var r=await fetch("/api/claim/status",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({orderNo:document.getElementById("qNo").value,contact:document.getElementById("qContact").value})});var d=await r.json();if(!d.ok){res.innerHTML="<div class=\\"tip\\" style=\\"color:#c60\\">"+(d.error||"订单号或联系方式不对，或申请不存在")+"</div>"}else if(d.status==="issued"){res.innerHTML="<div class=\\"tip\\">✅ 你的卡密（点一下即可复制）：</div><div class=\\"keybox\\" id=\\"ckey\\" title=\\"点击复制\\">"+d.card+"</div><div class=\\"tip\\">打开 LU 保存助手，按提示粘贴卡密即可激活；年卡自首次激活之日起 365 天有效。</div>";var kb=document.getElementById("ckey");kb.style.cursor="pointer";kb.onclick=function(){if(navigator.clipboard)navigator.clipboard.writeText(d.card)}}else if(d.status==="rejected"){res.innerHTML="<div class=\\"hint\\">这笔订单系统暂时没能核对通过。如果订单号填错了，确认后可以重新提交；有疑问请<a href=\\"/contact\\">联系卖家</a>核实。</div>"}else{res.innerHTML="<div class=\\"hint\\">⏳ 订单核对中，系统核对通过后自动发卡，一般 ' + CLAIM_WAIT_MINUTES + ' 分钟内完成；如遇系统繁忙或高峰期可能稍有延迟，请稍后再查看。长时间还没看到卡密，请<a href=\\"/contact\\">联系卖家</a>核实，不要重复提交。</div>"}}catch(e){res.innerHTML="<div class=\\"tip\\" style=\\"color:#c60\\">网络不太顺，请稍后再试</div>"}}'
+    + 'async function queryClaim(){var res=document.getElementById("qRes");res.innerHTML="<div class=\\"tip\\">查询中…</div>";try{var r=await fetch("/api/claim/status",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({orderNo:document.getElementById("qNo").value,contact:document.getElementById("qContact").value})});var d=await r.json();if(!d.ok){res.innerHTML="<div class=\\"tip\\" style=\\"color:#c60\\">"+(d.error||"订单号或联系方式不对，或申请不存在")+"</div>"}else if(d.status==="issued"){res.innerHTML="<div class=\\"tip\\">✅ 你的卡密（点一下即可复制）：</div><div class=\\"keybox\\" id=\\"ckey\\" title=\\"点击复制\\">"+d.card+"</div><div class=\\"tip\\">打开 LU 保存助手，按提示粘贴卡密即可激活；年卡自首次激活之日起 365 天有效。</div>"+(d.shortcutUrl?"<a class=\\"btn\\" href=\\""+d.shortcutUrl+"\\" target=\\"_blank\\" rel=\\"noopener\\">📥 安装 LU 保存助手</a><div class=\\"tip\\">还没装快捷指令？先点这里安装，再打开粘贴卡密激活。</div>":"");var kb=document.getElementById("ckey");kb.style.cursor="pointer";kb.onclick=function(){if(navigator.clipboard)navigator.clipboard.writeText(d.card)}}else if(d.status==="rejected"){res.innerHTML="<div class=\\"hint\\">这笔订单系统暂时没能核对通过。如果订单号填错了，确认后可以重新提交；有疑问请<a href=\\"/contact\\">联系卖家</a>核实。</div>"}else{res.innerHTML="<div class=\\"hint\\">⏳ 订单核对中，系统核对通过后自动发卡，一般 ' + CLAIM_WAIT_MINUTES + ' 分钟内完成；如遇系统繁忙或高峰期可能稍有延迟，请稍后再查看。长时间还没看到卡密，请<a href=\\"/contact\\">联系卖家</a>核实，不要重复提交。</div>"}}catch(e){res.innerHTML="<div class=\\"tip\\" style=\\"color:#c60\\">网络不太顺，请稍后再试</div>"}}'
     + '</' + 'script></body></html>';
 }
 function orderPageHtml(o, lang) {
@@ -5794,7 +5844,7 @@ const server = http.createServer(async (req, res) => {
       // 订单号与申请时填的联系方式必须同时对上才给结果；对不上统一一句话，不透露是哪一项错（防枚举）
       if (!c || !contact || String(c.contact || '').trim() !== contact) return json(res, 200, { ok: false, error: '订单号或联系方式不对，或申请不存在' });
       // 卡密只在卖家已发卡后才下发；未核对通过的订单号在任何接口都拿不到卡
-      if (c.status === 'issued' && c.card) return json(res, 200, { ok: true, status: 'issued', card: c.card, tier: normTier(c.tier) });
+      if (c.status === 'issued' && c.card) return json(res, 200, { ok: true, status: 'issued', card: c.card, tier: normTier(c.tier), shortcutUrl: data.buyConfig.shortcutUrl || '' });
       if (c.status === 'rejected') return json(res, 200, { ok: true, status: 'rejected' });
       return json(res, 200, { ok: true, status: 'pending' });
     }
@@ -6010,7 +6060,15 @@ const server = http.createServer(async (req, res) => {
         return json(res, 200, { ok: true, orders: data.orders.slice(-100).reverse(), buyConfig: data.buyConfig, linkCfg: data.linkCfg });
       }
       if (req.method === 'GET' && u.pathname === '/api/admin/stats') {
-        return json(res, 200, computeStats());
+        const s = computeStats();
+        // 今日成功率/平均耗时与经营看板同口径：都读今天的账本日聚合（只记真正进入解析阶段的尝试），
+        // 保证两个板块显示同一个数。computeStats 的累计口径不变（它数的是全部 kind=parse 事件，
+        // 含卡校验未过/未激活/小红书拒绝/档位拦截这些解析前拒绝，且平均耗时只按成功事件算）。
+        try {
+          const a = await ledgerReadDay(ledgerDayStr(Date.now()));
+          s.todayLedger = a ? { parses: a.parses || 0, successes: a.successes || 0, failures: a.failures || 0, successRate: a.parses ? Math.round((a.successes || 0) / a.parses * 1000) / 10 : null, avgMs: a.parses ? Math.round((a.totalMs || 0) / a.parses) : 0 } : { parses: 0, successes: 0, failures: 0, successRate: null, avgMs: 0 };
+        } catch { s.todayLedger = null; }
+        return json(res, 200, s);
       }
       if (req.method === 'GET' && u.pathname === '/api/admin/dashboard') {
         return json(res, 200, await computeDashboard());
