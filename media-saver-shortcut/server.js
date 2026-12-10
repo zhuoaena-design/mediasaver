@@ -74,13 +74,15 @@ async function redisCmd(cmd) {
 // ---------- 解析缓存（两档：签名结果自适应 TTL；无签名结果永久存 + 30 天刷新） ----------
 // 设计（Jn 2026-12-09 批准）：
 //  - 签名档：解析完成后逐条读结果里媒体地址的过期时间，TTL = 最早过期 − 现在 − 20 分钟
-//    安全余量，夹在 [600s, 6h]；抽不到过期时间但地址带签名痕迹时，用平台保守回落值。
+//    安全余量，上限 6h、无下限硬顶（ytfix35：旧版 600s 下限会让缓存比直链多活，
+//    下发死链——剩余寿命扣掉余量不足 60s 时干脆不缓存）；抽不到过期时间但地址
+//    带签名痕迹时，用平台保守回落值。过期扫描覆盖 media[].url/urls[]/variants[].url。
 //  - 永久档：结果里一条签名/会过期地址都没有（如 X/Pinterest/Reddit/公众号图片）时，
 //    与小红书版同款：Redis 不设 EX、包内带存入时间戳 t，满 30 天视为过期，下次命中时
 //    重解析覆盖（永久存 + 30 天刷新）。
 const PARSE_CACHE_OFF = process.env.MS_PARSE_CACHE === '0';
 const PARSE_CACHE_MARGIN_SEC = 1200;                          // 安全余量 20 分钟
-const PARSE_CACHE_MIN_SEC = 600;                              // 自适应 TTL 下限
+const PARSE_CACHE_MIN_SEC = 60;                               // 自适应 TTL 值得缓存的最小值（低于此不缓存，绝不让缓存比直链多活）
 const PARSE_CACHE_MAX_SEC = 6 * 3600;                         // 签名档 TTL 上限 6 小时
 const PARSE_CACHE_PROXY_TTL_SEC = 7200;                       // 本站代理令牌寿命（yt/bili/ig-proxy、ig-file 均为 2h）
 const PARSE_CACHE_PERM_REFRESH_MS = 30 * 24 * 3600 * 1000;    // 永久档刷新周期 30 天
@@ -110,14 +112,31 @@ function parseUrlExpiry(rawUrl, nowSec) {
   }
   const q = u.searchParams;
   const epochOf = (v) => { const n = Number(v); return Number.isFinite(n) && n > 1e9 && n < 4e9 ? Math.floor(n) : null; };
-  let exp = epochOf(q.get('expire')) ?? epochOf(q.get('x-expires')) ?? epochOf(q.get('deadline')) ?? epochOf(q.get('Expires'));
+  let exp = epochOf(q.get('expire')) ?? epochOf(q.get('expires')) ?? epochOf(q.get('exp'))
+    ?? epochOf(q.get('x-expires')) ?? epochOf(q.get('deadline')) ?? epochOf(q.get('Expires'));
   if (!exp && q.get('oe')) { // fbcdn/cdninstagram 的 oe= 是十六进制 epoch
     const h = parseInt(q.get('oe'), 16);
     if (Number.isFinite(h) && h > 1e9 && h < 4e9) exp = h;
   }
+  if (!exp && q.get('auth_key')) { // 阿里云 CDN auth_key=<epoch>-<rand>-<uid>-<md5>（weibocdn 等，ytfix35）
+    const m = String(q.get('auth_key')).match(/^(\d{9,11})-/);
+    if (m) exp = epochOf(m[1]);
+  }
+  // zjcdn/weibocdn 路径式过期（ytfix35）：抖音 zjcdn 直链寿命约 3 小时、微博 weibocdn 约
+  // 1 小时，旧版不认这两个域名，缓存 TTL 被夹到 6 小时上限，窗口内下发死链（2026-12-11
+  // 复盘：视频存了相册看不见的最可疑根因）。过期时刻藏在路径段里：8 位十六进制 epoch
+  // 或 10 位十进制 epoch；只认落在「昨天~未来 7 天」内的候选，避免把文件 ID 误当过期。
+  if (!exp && /(zjcdn\.com|weibocdn\.com)$/i.test(u.hostname)) {
+    for (const seg of u.pathname.split('/')) {
+      let cand = null;
+      if (/^[0-9a-f]{8}$/i.test(seg)) cand = parseInt(seg, 16);
+      else if (/^\d{10}$/.test(seg)) cand = Number(seg);
+      if (cand && cand > nowSec - 86400 && cand < nowSec + 7 * 86400 && (!exp || cand < exp)) exp = cand;
+    }
+  }
   // 签名痕迹（抽不到具体过期时间时，用来判定「签名但寿命未知」→ 走平台回落 TTL）
-  const signedHost = /(fbcdn\.net|cdninstagram\.com|googlevideo\.com|douyinvod\.com|bytecdn|bytedance|akamaized\.net|video\.weibo\.com|telegram|kwaicdn)/i.test(u.hostname);
-  const signedParam = ['ssig', 'sig', 'signature', 'policy', 'auth_key', 'hdnea', 'token', 'hmac'].some((k) => q.has(k));
+  const signedHost = /(fbcdn\.net|cdninstagram\.com|googlevideo\.com|douyinvod\.com|zjcdn\.com|weibocdn\.com|bytecdn|bytedance|akamaized\.net|video\.weibo\.com|telegram|kwaicdn)/i.test(u.hostname);
+  const signedParam = ['ssig', 'sig', 'signature', 'x-signature', 'policy', 'auth_key', 'hdnea', 'token', 'hmac'].some((k) => q.has(k));
   return { exp, signed: !!exp || signedHost || signedParam };
 }
 
@@ -129,6 +148,8 @@ function parseCachePlanFor(media, platId) {
     if (typeof item === 'string') urls.push(item);
     else if (item && typeof item.url === 'string') urls.push(item.url);
     if (item && Array.isArray(item.urls)) for (const x of item.urls) if (typeof x === 'string') urls.push(x);
+    // variants[] 同样是会下发给手机下载的直链，过期扫描必须覆盖（ytfix35，旧版漏扫）
+    if (item && Array.isArray(item.variants)) for (const v of item.variants) if (v && typeof v.url === 'string') urls.push(v.url);
   }
   let earliest = Infinity, anySigned = false;
   for (const u of urls) {
@@ -138,10 +159,12 @@ function parseCachePlanFor(media, platId) {
   }
   // 一条签名地址都没有 → 永久档
   if (!anySigned && earliest === Infinity) return { tier: 'permanent', ttlSec: null };
-  // 有明确过期时间 → 自适应：最早过期 − 20 分钟余量，夹在 [600s, 6h]
+  // 有明确过期时间 → 自适应：最早过期 − 20 分钟余量，上限 6h、无下限硬顶（ytfix35）；
+  // 扣掉余量后不足 PARSE_CACHE_MIN_SEC → ttlSec=0 表示不缓存（调用方跳过存入），
+  // 绝不让缓存活得比直链久、下发死链。
   if (earliest !== Infinity) {
-    const ttl = Math.max(PARSE_CACHE_MIN_SEC, Math.min(PARSE_CACHE_MAX_SEC, earliest - nowSec - PARSE_CACHE_MARGIN_SEC));
-    return { tier: 'signed', ttlSec: ttl };
+    const ttl = Math.min(PARSE_CACHE_MAX_SEC, earliest - nowSec - PARSE_CACHE_MARGIN_SEC);
+    return { tier: 'signed', ttlSec: ttl >= PARSE_CACHE_MIN_SEC ? ttl : 0 };
   }
   // 签名但抽不到过期时间 → 平台保守回落
   return { tier: 'signed', ttlSec: PARSE_CACHE_FALLBACK_TTL[platId] || PARSE_CACHE_FALLBACK_TTL._default };
@@ -212,7 +235,9 @@ function rewriteImgProxyMedia(result) {
   if (!result || !Array.isArray(result.media)) return result;
   let changed = false;
   const rw = (u) => {
-    if (typeof u === 'string' && imgProxyRuleFor(u)) { changed = true; return imgProxyUrl(u); }
+    // 微博图先升真原图规格再签代理（ytfix35）：旧缓存里存的 orh1080/mw1024 裸地址
+    // 命中时一并修复，不用等缓存过期；/large/ 不存在时 img-proxy 降级链兜底。
+    if (typeof u === 'string' && imgProxyRuleFor(u)) { changed = true; return imgProxyUrl(weiboLargestUrl(u)); }
     return u;
   };
   const media = result.media.map(m => {
@@ -236,23 +261,38 @@ async function handleImgProxy(req, res, uParam, sParam) {
   const want = Buffer.from(expect, 'utf8');
   if (got.length !== want.length || !crypto.timingSafeEqual(got, want)) return notFound();
   try {
-    const ctl = new AbortController();
-    const to = setTimeout(() => ctl.abort(), 30000);
-    let up;
-    try {
-      up = await fetch(target, {
-        redirect: 'follow',
-        signal: ctl.signal,
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-          'Referer': rule.referer,
-          'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
-        },
-      });
-    } finally { clearTimeout(to); }
-    if (!up.ok || !up.body) { console.log('[img-proxy] upstream HTTP ' + up.status); return notFound(); }
-    const ct = up.headers.get('content-type') || 'application/octet-stream';
-    if (!/^image\//i.test(ct)) { console.log('[img-proxy] upstream non-image ct=' + ct); try { await up.body.cancel(); } catch {} return notFound(); }
+    // 微博真原图降级链（ytfix35）：下发地址已升 /large/，个别图该规格不存在时
+    // 依次降 mw1024 → orh1080 再取，绝不把错误页当图发给手机。
+    const candidates = [target];
+    if (/\/large\//i.test(target)) {
+      candidates.push(target.replace(/\/large\//i, '/mw1024/'));
+      candidates.push(target.replace(/\/large\//i, '/orh1080/'));
+    }
+    let up = null, ct = '';
+    for (const cand of candidates) {
+      const ctl = new AbortController();
+      const to = setTimeout(() => ctl.abort(), 30000);
+      let r;
+      try {
+        r = await fetch(cand, {
+          redirect: 'follow',
+          signal: ctl.signal,
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+            'Referer': rule.referer,
+            'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+          },
+        });
+      } finally { clearTimeout(to); }
+      const rct = r.headers.get('content-type') || 'application/octet-stream';
+      // sinaimg 对部分 IP 302 到占位图 images/default_*.gif（200 + image/gif），
+      // 也是坏图：判失败走降级链，绝不把占位图发给手机（ytfix35 实测）。
+      const placeholder = /\/images\/default_/i.test(r.url || '');
+      if (r.ok && r.body && /^image\//i.test(rct) && !placeholder) { up = r; ct = rct; break; }
+      console.log('[img-proxy] upstream HTTP ' + r.status + ' ct=' + rct + (cand !== target ? ' (fallback spec)' : ''));
+      try { if (r.body) await r.body.cancel(); } catch {}
+    }
+    if (!up) return notFound();
     const headers = { 'Content-Type': ct, 'Cache-Control': 'public, max-age=86400' };
     const len = up.headers.get('content-length');
     if (len) headers['Content-Length'] = len;
@@ -288,6 +328,9 @@ async function parseMediaCached(rawUrl, farmat, platId) {
   if (r && Array.isArray(r.media) && r.media.length) {
     try {
       const plan = parseCachePlanFor(r.media, platId);
+      // ttlSec=0 = 直链剩余寿命太短、不值得缓存（ytfix35）；跳过存入，
+      // 否则 parseCacheSet 会把 0 当永久档（不带 EX）存下死链。
+      if (plan.tier === 'signed' && !plan.ttlSec) throw new Error('skip-cache-short-lived');
       const wrapper = {
         t: Date.now(),
         tier: plan.tier,
@@ -337,6 +380,8 @@ const TIKHUB_PRICE_USD = {
   '/api/v1/instagram/v2/fetch_post_comments': 0.002,
   '/api/v1/youtube/web_v2/get_video_comments': 0.001,
   '/api/v1/twitter/web/fetch_post_comments': 0.001,
+  // Threads 主通道（ytfix35）：fetch_post_detail_v2 公开价目 $0.002/次。
+  '/api/v1/threads/web/fetch_post_detail_v2': 0.002,
 };
 const ledgerAls = new AsyncLocalStorage();
 const LEDGER_DAY_EX_SEC = 40 * 24 * 3600; // 每日聚合在 Redis 里保留约 40 天
@@ -2779,11 +2824,26 @@ function extractDouyin(data) {
     if (cu && !out.find(x => x.url === cu)) out.push({ url: cu, type: 'image', role: 'cover' });
   }
   if (Array.isArray(aw.images)) {
+    // 图文同图去重（ytfix35）：同一张图会以 noop/q75 两档处理后缀各出现一次
+    // （2026-12-11 复盘实测两档 MD5 相同，买家存两遍）。按「路径去处理后缀+扩展名」
+    // 归一键去重；重复时优先保留 noop（无处理）档。封面 role 项不参与（保存封面要用）。
+    const seenImg = new Map(); // 归一键 -> out 中的条目引用
+    const imgKey = (u) => {
+      try {
+        const p = new URL(u).pathname;
+        return p.replace(/~[^/]*$/, '').replace(/\.(jpe?g|png|webp|heic|avif)$/i, '');
+      } catch { return u; }
+    };
     for (const img of aw.images) {
       const list = (img && img.url_list) || [];
       // 同一张图有多个档位：优先 jpeg（url_list[0] 常是最压缩的 webp）；不要用 download_url_list，那是带官方水印的版本
       const u = list.find(x => /\.jpe?g(\?|&|$)/i.test(x)) || list[0];
-      if (u) out.push({ url: u, type: 'image' });
+      if (u) {
+        const k = imgKey(u);
+        const prev = seenImg.get(k);
+        if (!prev) { const item = { url: u, type: 'image' }; seenImg.set(k, item); out.push(item); }
+        else if (/noop/i.test(u) && !/noop/i.test(prev.url)) prev.url = u; // noop 档优先
+      }
       // 实况图：图片条目自带嵌套 video（动图部分）——取最高档作 video 条目（不用 download_addr，那是带水印的版本）
       const iv = img && img.video;
       if (iv) {
@@ -3256,6 +3316,22 @@ function weiboPlaybackRends(mediaInfo) {
   return rends;
 }
 
+// 微博图床规格段升真原图（ytfix35）：pic_infos 的 original 字段名不副实——实测是 orh1080
+// HEIC（短边封顶 1080），真原图在 largest 字段 / sinaimg 同 pic_id 的 /large/ 规格
+//（2026-12-11 复盘实测：白鹿 18 图帖服务器给 1080×1440 HEIC 91KB，真原图 /large/ 为
+// 3000×4000 JPEG 1.9MB）。已知规格段一律改写到 /large/；万一某图 /large/ 不存在，
+// img-proxy 上游失败时自动降级 mw1024→orh1080 兜底（见 handleImgProxy），不会存到坏图。
+const SINAIMG_SPEC_RE = /\/(orh1080|orj1080|orj480|mw\d+|bmiddle|thumbnail|small|square)\//i;
+function weiboLargestUrl(u) {
+  if (typeof u !== 'string' || !/(^|\.)sinaimg\.cn/i.test(u)) return u;
+  return u.replace(SINAIMG_SPEC_RE, '/large/');
+}
+function picInfoUrl(v) {
+  if (typeof v === 'string') return v;
+  if (v && typeof v.url === 'string') return v.url;
+  return null;
+}
+
 function extractWeibo(data, out) {
   const picInfos = deepFind(data, 'pic_infos');
   const picIds = deepFind(data, 'pic_ids');
@@ -3263,8 +3339,9 @@ function extractWeibo(data, out) {
     const ids = (Array.isArray(picIds) && picIds.length) ? picIds : Object.keys(picInfos);
     for (const id of ids) {
       const info = picInfos[id];
-      const u = info && ((info.original && info.original.url) || (info.large && info.large.url) || (info.bmiddle && info.bmiddle.url));
-      if (u) out.push({ url: u, type: 'image' });
+      // 优先 largest 真原图，其次任一规格字段改写 /large/（ytfix35；旧版恒取 original=orh1080）
+      const u = info && (picInfoUrl(info.largest) || picInfoUrl(info.original) || picInfoUrl(info.large) || picInfoUrl(info.bmiddle));
+      if (u) out.push({ url: weiboLargestUrl(u), type: 'image' });
     }
   }
   const mediaInfo = deepFind(data, 'media_info');
@@ -3298,9 +3375,9 @@ function extractWeibo(data, out) {
       out.unshift(item);
       // 视频封面（page_pic）：有视频时附带并标 role=cover
       const pp = deepFind(data, 'page_pic');
-      // 封面升规格（ytfix29）：page_pic 常是 orj480（480 宽）；sinaimg 同图 mw1024 规格
-      // 直接换路径段即得大图。非 orj480 形态原样保留，行为与旧版一致。
-      const ppBig = (typeof pp === 'string') ? pp.replace(/\/orj480\//, '/mw1024/') : pp;
+      // 封面升规格（ytfix29 orj480→mw1024；ytfix35 一步到真原图 /large/，与正文图同规则，
+      // img-proxy 降级链兜底）。非 sinaimg 规格形态原样保留。
+      const ppBig = (typeof pp === 'string') ? weiboLargestUrl(pp) : pp;
       if (typeof ppBig === 'string' && isImageUrl(ppBig) && !out.find(x => x.url === ppBig)) out.push({ url: ppBig, type: 'image', role: 'cover' });
     }
   }
@@ -4247,7 +4324,7 @@ async function parseLemon8(url) {
 // 它失败时先试这里、再回落 OG（见 parseMediaCore 的分流）。TikHub 按次计费，只在付费通道失败后才调用。
 // 三家的提取器都按 TikHub 已知载荷形态防御式写：字段路径对不上时退到 collectMedia 通用收集，
 // 还是空才报失败——绝不编造媒体。真实载荷要等上线后实测（2026-12-07 建，待部署验收）。
-const BIG3_HOSTS = /(youtube\.com|youtu\.be|instagram\.com|tiktok\.com)/i;
+const BIG3_HOSTS = /(youtube\.com|youtu\.be|instagram\.com|tiktok\.com|threads\.net|threads\.com)/i;
 
 // url_list 里挑第一个 https 地址（元素可能是字符串，也可能是 {url} 对象）
 function firstUrl(list) {
@@ -5054,9 +5131,31 @@ async function parseYouTubeViaTikHub(url, farmat) {
   return { media: out, text };
 }
 
+// ---- Threads（主通道，ytfix35）：TikHub fetch_post_detail_v2（$0.002/次）返回 IG 同构
+// 字段（video_versions / image_versions2 / carousel_media），复用 extractIgNode 选最高档。
+// 旧路线只有 SaverAPI：时而 fbcdn 直链、时而第三方中转域名压画质（2026-12-11 实测
+// 292×640 中转压缩），SaverAPI 退为兜底（包月零边际成本）。顶档规格未实测前购买页不标徽标。
+async function parseThreadsViaTikHub(url) {
+  const codeM = String(url).match(/threads\.(?:net|com)\/(?:@[^/]+\/)?(?:post|t)\/([A-Za-z0-9_-]+)/i);
+  const q = codeM ? 'post_id=' + encodeURIComponent(codeM[1]) : 'url=' + encodeURIComponent(url);
+  const data = await tikhub('/api/v1/threads/web/fetch_post_detail_v2?' + q);
+  const node = deepFindWhere(data, o => o && typeof o === 'object' && (o.video_versions || (o.image_versions2 && o.image_versions2.candidates) || o.carousel_media || typeof o.display_url === 'string'));
+  const out = [];
+  if (node) extractIgNode(node, out);
+  if (!out.length) collectMedia(data, out);
+  const seen = new Set(); const media = out.filter(x => x && x.url && !seen.has(x.url) && seen.add(x.url));
+  if (!media.length) throw new Error('备用通道没有返回媒体');
+  const cap = node && node.caption && typeof node.caption === 'object' ? node.caption.text
+    : (node && typeof node.caption_text === 'string' ? node.caption_text : '');
+  const usr = node && ((node.user && typeof node.user === 'object' && node.user) || (node.owner && typeof node.owner === 'object' && node.owner));
+  const text = makeText({ body: typeof cap === 'string' && cap ? cap : strFieldDeep(data, ['caption_text', 'caption']), author: (usr && (usr.username || usr.full_name)) || strFieldDeep(data, ['username']) }, url);
+  return { media, text };
+}
+
 async function parseViaTikHubBig3(url, farmat) {
   if (/(tiktok\.com)/i.test(url)) return parseTikTokViaTikHub(url);
   if (/instagram\.com/i.test(url)) return parseInstagramViaTikHub(url);
+  if (/threads\.(net|com)/i.test(url)) return parseThreadsViaTikHub(url);
   if (/(youtube\.com|youtu\.be)/i.test(url)) return parseYouTubeViaTikHub(url, farmat);
   throw new Error('备用通道没有返回媒体');
 }
@@ -5631,6 +5730,8 @@ async function parseMediaCore(url, farmat) {
   // TikHub 的 video_versions 能到 1080×1920；SaverAPI 退为 IG 的兜底。YouTube/TikTok 维持
   // Saver 优先（包月划算）、TikHub 兜底，顺序不变。
   const igPrimary = /instagram\.com/i.test(url);
+  // Threads 同理（ytfix35）：TikHub 主通道选最高档，SaverAPI 中转压画质退为兜底。
+  const threadsPrimary = /threads\.(net|com)/i.test(url);
   let saverMsg = '';
   let big3Msg = '';
   const trySaver = async () => {
@@ -5690,6 +5791,9 @@ async function parseMediaCore(url, farmat) {
     }, e => { console.log('[parse] via=ig-session FAIL', e.message || ''); }]);
     if (TIKHUB_KEY && BIG3_HOSTS.test(url)) attempts.push(['tikhub-big3', tryBig3, e => { big3Msg = e.message || ''; }]);
     if (SAVER_KEY && SAVER_HOSTS.test(url)) attempts.push(['saver', trySaver, e => { saverMsg = e.message || ''; }]);
+  } else if (threadsPrimary) {
+    if (TIKHUB_KEY && BIG3_HOSTS.test(url)) attempts.push(['tikhub-big3', tryBig3, e => { big3Msg = e.message || ''; }]);
+    if (SAVER_KEY && SAVER_HOSTS.test(url)) attempts.push(['saver', trySaver, e => { saverMsg = e.message || ''; }]);
   } else {
     if (SAVER_KEY && SAVER_HOSTS.test(url)) attempts.push(['saver', trySaver, e => { saverMsg = e.message || ''; }]);
     if (TIKHUB_KEY && BIG3_HOSTS.test(url)) attempts.push(['tikhub-big3', tryBig3, e => { big3Msg = e.message || ''; }]);
@@ -5699,7 +5803,7 @@ async function parseMediaCore(url, farmat) {
     catch (e) { recordFail(e); console.log('[parse] via=' + via + ' FAIL', e.message || ''); }
   }
   // 组合错误文案按实际尝试顺序拼（IG：先备用通道后付费通道；其余：先付费后备用）
-  const channelFailMsg = igPrimary
+  const channelFailMsg = (igPrimary || threadsPrimary)
     ? (big3Msg ? '｜备用通道返回：' + big3Msg : '') + (saverMsg ? '｜付费通道返回：' + saverMsg : '')
     : (saverMsg ? '｜付费通道返回：' + saverMsg : '') + (big3Msg ? '｜备用通道返回：' + big3Msg : '');
   // 国内平台 + TikHub 海外平台（Reddit/Lemon8）：先走 TikHub 通道，失败回落
@@ -6326,14 +6430,14 @@ const MKT = {
     cta1: '立即购买年卡', cta2: '看看怎么用',
     note: '年卡自首次激活起 365 天 · 系统自动发卡 · 一人一卡',
     cap: '超可爱的猫猫视频🐱<br>#萌宠 #治愈', dim1: '复制链接', dim2: '举报', lurow: 'LU 保存助手 · 保存视频', toast: '✅ 视频已保存到相册',
-    modesE: '功能', modesT: '一个指令，8 个功能', modesS: '保存时从菜单里选，每个平台支持哪些功能，在下面的平台墙上。',
-    modes: [['📸', '保存图片', '图文、图集、原图，一篇帖子里的图一次存全'], ['🎬', '保存视频', '点开就能选画质，多档视频任选一档保存'], ['🖼', '保存封面', '视频封面图单独保存，做素材、做壁纸都方便'], ['🎧', '提取音频', '把视频里的声音单独存成音频文件'], ['📋', '复制文案', '标题、正文、话题标签，一键复制走'], ['📥', '备份到备忘录', '文案连同图片视频，一起存进备忘录长期留底'], ['◎', '实况照片', '动态 Live 图保存，配 LU Moment App 还原实况效果'], ['💬', '反馈给卖家', '用着有问题，在指令里直接反馈，卖家看得到']],
+    modesE: '功能', modesT: '一个指令，11 个功能', modesS: '保存时从菜单里选，每个平台支持哪些功能，在下面的平台墙上。',
+    modes: [['🌸', '一键全存 · 全部保存', '图片、视频、封面，一次全部存进相册'], ['💾', '存到文件 · 文件归档', '整帖素材存进文件夹，编号命名好整理'], ['📸', '保存图片 · 原图直存', '图文、图集、原图，一篇帖子里的图一次存全'], ['🎬', '保存视频 · 最高画质', '点开就能选画质，多档视频任选一档保存'], ['🖼', '保存封面 · 高清大图', '视频封面图单独保存，做素材、做壁纸都方便'], ['🎧', '提取音频 · 原声提取', '把视频里的声音单独存成音频文件'], ['📋', '复制文案 · 标题正文', '标题、正文、话题标签，一键复制走'], ['📥', '备份到备忘录 · 整帖保存', '文案连同图片视频，一起存进备忘录长期留底'], ['💬', '热门评论 · 点赞最高', '点赞最高的热门评论，存进备忘录慢慢看'], ['◎', '实况照片 · 动态Live图', '动态 Live 图保存，配 LU Moment App 还原实况效果'], ['💬', '反馈给卖家', '用着有问题，在指令里直接反馈，卖家看得到']],
     platsE: '支持平台', platsT: '23 个平台，一个指令全搞定', platsS: '国内、海外全覆盖 —— 你常刷的平台，都在这里。', platsHint: '点一点图标，看每个平台能存什么',
     groups: [
       { t: '国内平台', n: '9 个 · 国内版 / 通用版可用', tiles: [["douyin", "抖音", "rgba(32,34,42,.35)", ["4K", "b4k"], [["图片"], ["视频"], ["封面"], ["音频"], ["文案"], ["备忘录"], ["实况", 1]], "图文原图最高 2160×3840 · 视频最高 4K"], ["bilibili", "B站", "rgba(251,114,153,.42)", ["高清", "bhd"], [["图片"], ["视频"], ["封面"], ["音频"], ["文案"], ["备忘录"]], "视频最高 1080p 直存"], ["weibo", "微博", "rgba(230,22,45,.34)", ["高清", "bhd"], [["图片"], ["视频"], ["封面"], ["音频"], ["文案"], ["备忘录"]], "图片原图 · 视频 · 动图"], ["wechat", "微信公众号", "rgba(7,193,96,.36)", ["标清", "bsd"], [["图片"], ["视频"], ["封面"], ["音频"], ["文案"], ["备忘录"]], "正文原图（含动图）· 语音音频也能存"], ["xigua", "西瓜视频", "rgba(255,23,68,.36)", ["4K", "b4k"], [["视频"], ["封面"], ["音频"], ["文案"], ["备忘录"]], "App 分享最高 4K 直存"], ["kuaishou", "快手", "rgba(255,73,6,.38)", ["高清", "bhd"], [["图片"], ["视频"], ["文案"], ["备忘录"]], "图集原图全集保存 · 视频最高 1080p"], ["zhihu", "知乎", "rgba(0,102,255,.36)", null, [["图片"], ["文案"], ["备忘录"]], "回答 / 文章原图与全文"], ["pipixia", "皮皮虾", "rgba(255,84,112,.40)", ["标清", "bsd"], [["视频"], ["封面"], ["音频"], ["备忘录"]], "视频 + 封面原图"], ["toutiao", "今日头条", "rgba(255,46,46,.34)", null, [["图片"], ["文案"]], "文章原图与全文"]] },
-      { t: '海外平台', n: '14 个 · 海外版 / 通用版可用', tiles: [["youtube", "YouTube", "rgba(255,0,51,.34)", ["高清", "bhd"], [["图片"], ["视频"], ["封面"], ["音频"], ["文案"], ["备忘录"]], "可选画质 · 社区帖图片也能存"], ["tiktok", "TikTok", "rgba(32,34,42,.38)", ["高清", "bhd"], [["图片"], ["视频"], ["音频"], ["文案"], ["备忘录"]], "最高 1080×1920 原画 · 图文帖可存"], ["x", "X（推特）", "rgba(32,34,42,.38)", ["4K", "b4k"], [["视频"], ["音频"], ["文案"], ["备忘录"]], "视频最高 3840×2160"], ["reddit", "Reddit", "rgba(255,69,0,.38)", ["高清", "bhd"], [["图片"], ["视频"], ["封面"], ["音频"], ["文案"], ["备忘录"]], "图集原图 · 视频带原声"], ["instagram", "Instagram", "rgba(238,42,123,.40)", ["标清", "bsd"], [["图片"], ["视频"], ["音频"], ["文案"], ["备忘录"]], "帖子 · Reels · Stories · 图文"], ["telegram", "Telegram", "rgba(34,158,217,.40)", null, [["图片"], ["视频"], ["封面"], ["文案"], ["备忘录"]], "公开频道帖子整帖保存"], ["facebook", "Facebook", "rgba(8,102,255,.36)", ["标清", "bsd"], [["视频"], ["音频"]], "视频 · Reels"], ["pinterest", "Pinterest", "rgba(189,8,28,.38)", ["标清", "bsd"], [["图片"], ["视频"], ["音频"]], "图片原图 · 视频"], ["snapchat", "Snapchat", "rgba(230,200,0,.42)", ["标清", "bsd"], [["视频"], ["音频"], ["文案"], ["备忘录"]], "Spotlight 视频"], ["threads", "Threads", "rgba(32,34,42,.38)", null, [["图片"], ["文案"], ["备忘录"]], "图片帖整帖保存"], ["lemon8", "Lemon8", "rgba(230,210,0,.40)", null, [["图片"], ["文案"], ["备忘录"]], "图文帖保存"], ["likee", "Likee", "rgba(255,46,99,.36)", null, [["视频"], ["音频"]], "短视频"], ["vimeo", "Vimeo", "rgba(26,183,234,.40)", ["高清", "bhd"], [["视频"], ["封面"]], "视频最高 1920×1080"], ["twitch", "Twitch", "rgba(145,70,255,.42)", ["高清", "bhd"], [["视频"], ["封面"]], "剪辑最高 1920×1080"]] }
+      { t: '海外平台', n: '14 个 · 海外版 / 通用版可用', tiles: [["youtube", "YouTube", "rgba(255,0,51,.34)", ["高清", "bhd"], [["图片"], ["视频"], ["封面"], ["音频"], ["文案"], ["备忘录"]], "可选画质 · 社区帖图片也能存"], ["tiktok", "TikTok", "rgba(32,34,42,.38)", ["高清", "bhd"], [["图片"], ["视频"], ["音频"], ["文案"], ["备忘录"]], "最高 1080×1920 原画 · 图文帖可存"], ["x", "X（推特）", "rgba(32,34,42,.38)", ["4K", "b4k"], [["视频"], ["音频"], ["文案"], ["备忘录"]], "视频最高 3840×2160"], ["reddit", "Reddit", "rgba(255,69,0,.38)", ["高清", "bhd"], [["图片"], ["视频"], ["封面"], ["音频"], ["文案"], ["备忘录"]], "图集原图 · 视频带原声"], ["instagram", "Instagram", "rgba(238,42,123,.40)", ["标清", "bsd"], [["图片"], ["视频"], ["音频"], ["文案"], ["备忘录"]], "帖子 · Reels · Stories · 图文"], ["telegram", "Telegram", "rgba(34,158,217,.40)", null, [["图片"], ["视频"], ["封面"], ["文案"], ["备忘录"]], "公开频道帖子整帖保存"], ["facebook", "Facebook", "rgba(8,102,255,.36)", ["标清", "bsd"], [["视频"], ["音频"]], "视频 · Reels"], ["pinterest", "Pinterest", "rgba(189,8,28,.38)", ["标清", "bsd"], [["图片"], ["视频"], ["音频"]], "图片原图 · 视频"], ["snapchat", "Snapchat", "rgba(230,200,0,.42)", ["标清", "bsd"], [["视频"], ["音频"], ["文案"], ["备忘录"]], "Spotlight 视频"], ["threads", "Threads", "rgba(32,34,42,.38)", null, [["图片"], ["视频"], ["文案"], ["备忘录"]], "视频 · 图片帖整帖保存"], ["lemon8", "Lemon8", "rgba(230,210,0,.40)", null, [["图片"], ["文案"], ["备忘录"]], "图文帖保存"], ["likee", "Likee", "rgba(255,46,99,.36)", null, [["视频"], ["音频"]], "短视频"], ["vimeo", "Vimeo", "rgba(26,183,234,.40)", ["高清", "bhd"], [["视频"], ["封面"]], "视频最高 1920×1080"], ["twitch", "Twitch", "rgba(145,70,255,.42)", ["高清", "bhd"], [["视频"], ["封面"]], "剪辑最高 1920×1080"]] }
     ],
-    stripG: '✅ <b>保存的是平台原始文件</b>，LU 不额外添加任何水印。',
+    stripG: '✅ <b>保存的是平台原始文件</b>，LU 不额外添加任何水印。原文件直存、不二次压缩，格式随源文件。',
     stripA: '知乎图片带平台作者署名；个别创作者自行压入视频的台标为原文件自带。',
     howE: '使用方法', howT: '三步保存，不用复制链接', howS: '不用注册账号，买完 5 分钟内就能用上。',
     how: [['在 App 里点分享', '刷到想存的帖子，点它自己的分享按钮，不用复制链接、不用跳来跳去。'], ['选 LU 保存助手', '在分享菜单里点 LU 保存助手，再选要保存图片、视频还是文案。'], ['存好了', '内容直接进相册；文案自动复制，想长期留底还能备份到备忘录。']],
@@ -6360,14 +6464,14 @@ const MKT = {
     cta1: 'Get the Annual Pass', cta2: 'See how it works',
     note: '365 days from first activation · Instant automatic delivery · One pass per person',
     cap: 'The cutest cat video 🐱<br>#pets #feelgood', dim1: 'Copy Link', dim2: 'Report', lurow: 'LU Saver · Save Video', toast: '✅ Video saved to Photos',
-    modesE: 'FEATURES', modesT: 'One Shortcut, 8 Features', modesS: 'Pick a mode from the menu when you save — the platform wall below shows what each platform supports.',
-    modes: [['📸', 'Save Photos', 'Galleries and original images — every picture in a post, saved at once'], ['🎬', 'Save Videos', 'Pick the quality you want when a post offers several'], ['🖼', 'Save Covers', 'Grab the video cover on its own — handy for materials and wallpapers'], ['🎧', 'Extract Audio', 'Save just the sound from a video as an audio file'], ['📋', 'Copy Text', 'Titles, captions and hashtags, copied in one tap'], ['📥', 'Back Up to Notes', 'Text together with photos and videos, filed into Notes for keeps'], ['◎', 'Live Photos', 'Save motion Live images; with the LU Moment app they play as Live Photos'], ['💬', 'Feedback', 'Something off? Send feedback right inside the Shortcut — it reaches the seller']],
+    modesE: 'FEATURES', modesT: 'One Shortcut, 11 Features', modesS: 'Pick a mode from the menu when you save — the platform wall below shows what each platform supports.',
+    modes: [['🌸', 'Save All · Everything', 'Photos, videos and cover — the whole post into Photos at once'], ['💾', 'Save to Files · Organized', 'The whole post filed into a folder, numbered and tidy'], ['📸', 'Save Photos · Originals', 'Galleries and original images — every picture in a post, saved at once'], ['🎬', 'Save Videos · Best Quality', 'Pick the quality you want when a post offers several'], ['🖼', 'Save Covers · Large & Clear', 'Grab the video cover on its own — handy for materials and wallpapers'], ['🎧', 'Extract Audio · Original Sound', 'Save just the sound from a video as an audio file'], ['📋', 'Copy Text · Title & Caption', 'Titles, captions and hashtags, copied in one tap'], ['📥', 'Back Up to Notes · Whole Post', 'Text together with photos and videos, filed into Notes for keeps'], ['💬', 'Top Comments · Most Liked', 'The most-liked comments, saved into Notes to read later'], ['◎', 'Live Photos · Motion', 'Save motion Live images; with the LU Moment app they play as Live Photos'], ['💬', 'Feedback', 'Something off? Send feedback right inside the Shortcut — it reaches the seller']],
     platsE: 'PLATFORMS', platsT: '23 platforms, one Shortcut', platsS: 'China and overseas, covered — the apps you scroll every day are all here.', platsHint: 'Tap an icon to see what each platform can save',
     groups: [
       { t: 'Chinese Platforms', n: '9 platforms · Domestic / Universal plans', tiles: [["douyin", "Douyin", "rgba(32,34,42,.35)", ["4K", "b4k"], [["Photos"], ["Videos"], ["Cover"], ["Audio"], ["Text"], ["Notes"], ["Live", 1]], "Photos up to 2160×3840 · Video up to 4K"], ["bilibili", "Bilibili", "rgba(251,114,153,.42)", ["HD", "bhd"], [["Photos"], ["Videos"], ["Cover"], ["Audio"], ["Text"], ["Notes"]], "Video up to 1080p"], ["weibo", "Weibo", "rgba(230,22,45,.34)", ["HD", "bhd"], [["Photos"], ["Videos"], ["Cover"], ["Audio"], ["Text"], ["Notes"]], "Original photos · Video · GIFs"], ["wechat", "WeChat Articles", "rgba(7,193,96,.36)", ["SD", "bsd"], [["Photos"], ["Videos"], ["Cover"], ["Audio"], ["Text"], ["Notes"]], "Original article images (incl. GIFs) · Voice audio too"], ["xigua", "Xigua", "rgba(255,23,68,.36)", ["4K", "b4k"], [["Videos"], ["Cover"], ["Audio"], ["Text"], ["Notes"]], "Up to 4K via app share"], ["kuaishou", "Kuaishou", "rgba(255,73,6,.38)", ["HD", "bhd"], [["Photos"], ["Videos"], ["Text"], ["Notes"]], "Full photo sets, originals · Video up to 1080p"], ["zhihu", "Zhihu", "rgba(0,102,255,.36)", null, [["Photos"], ["Text"], ["Notes"]], "Original images & full text from answers & articles"], ["pipixia", "Pipixia", "rgba(255,84,112,.40)", ["SD", "bsd"], [["Videos"], ["Cover"], ["Audio"], ["Notes"]], "Video + cover original"], ["toutiao", "Toutiao", "rgba(255,46,46,.34)", null, [["Photos"], ["Text"]], "Article images & full text"]] },
-      { t: 'Overseas Platforms', n: '14 platforms · Overseas / Universal plans', tiles: [["youtube", "YouTube", "rgba(255,0,51,.34)", ["HD", "bhd"], [["Photos"], ["Videos"], ["Cover"], ["Audio"], ["Text"], ["Notes"]], "Pick your quality · Community post photos too"], ["tiktok", "TikTok", "rgba(32,34,42,.38)", ["HD", "bhd"], [["Photos"], ["Videos"], ["Audio"], ["Text"], ["Notes"]], "Up to 1080×1920 original · Photo posts too"], ["x", "X", "rgba(32,34,42,.38)", ["4K", "b4k"], [["Videos"], ["Audio"], ["Text"], ["Notes"]], "Video up to 3840×2160"], ["reddit", "Reddit", "rgba(255,69,0,.38)", ["HD", "bhd"], [["Photos"], ["Videos"], ["Cover"], ["Audio"], ["Text"], ["Notes"]], "Original gallery images · Video with sound"], ["instagram", "Instagram", "rgba(238,42,123,.40)", ["SD", "bsd"], [["Photos"], ["Videos"], ["Audio"], ["Text"], ["Notes"]], "Posts · Reels · Stories · Photos"], ["telegram", "Telegram", "rgba(34,158,217,.40)", null, [["Photos"], ["Videos"], ["Cover"], ["Text"], ["Notes"]], "Whole public-channel posts"], ["facebook", "Facebook", "rgba(8,102,255,.36)", ["SD", "bsd"], [["Videos"], ["Audio"]], "Video · Reels"], ["pinterest", "Pinterest", "rgba(189,8,28,.38)", ["SD", "bsd"], [["Photos"], ["Videos"], ["Audio"]], "Original images · Video"], ["snapchat", "Snapchat", "rgba(230,200,0,.42)", ["SD", "bsd"], [["Videos"], ["Audio"], ["Text"], ["Notes"]], "Spotlight videos"], ["threads", "Threads", "rgba(32,34,42,.38)", null, [["Photos"], ["Text"], ["Notes"]], "Photo posts, whole"], ["lemon8", "Lemon8", "rgba(230,210,0,.40)", null, [["Photos"], ["Text"], ["Notes"]], "Photo posts"], ["likee", "Likee", "rgba(255,46,99,.36)", null, [["Videos"], ["Audio"]], "Short videos"], ["vimeo", "Vimeo", "rgba(26,183,234,.40)", ["HD", "bhd"], [["Videos"], ["Cover"]], "Video up to 1920×1080"], ["twitch", "Twitch", "rgba(145,70,255,.42)", ["HD", "bhd"], [["Videos"], ["Cover"]], "Clips up to 1920×1080"]] }
+      { t: 'Overseas Platforms', n: '14 platforms · Overseas / Universal plans', tiles: [["youtube", "YouTube", "rgba(255,0,51,.34)", ["HD", "bhd"], [["Photos"], ["Videos"], ["Cover"], ["Audio"], ["Text"], ["Notes"]], "Pick your quality · Community post photos too"], ["tiktok", "TikTok", "rgba(32,34,42,.38)", ["HD", "bhd"], [["Photos"], ["Videos"], ["Audio"], ["Text"], ["Notes"]], "Up to 1080×1920 original · Photo posts too"], ["x", "X", "rgba(32,34,42,.38)", ["4K", "b4k"], [["Videos"], ["Audio"], ["Text"], ["Notes"]], "Video up to 3840×2160"], ["reddit", "Reddit", "rgba(255,69,0,.38)", ["HD", "bhd"], [["Photos"], ["Videos"], ["Cover"], ["Audio"], ["Text"], ["Notes"]], "Original gallery images · Video with sound"], ["instagram", "Instagram", "rgba(238,42,123,.40)", ["SD", "bsd"], [["Photos"], ["Videos"], ["Audio"], ["Text"], ["Notes"]], "Posts · Reels · Stories · Photos"], ["telegram", "Telegram", "rgba(34,158,217,.40)", null, [["Photos"], ["Videos"], ["Cover"], ["Text"], ["Notes"]], "Whole public-channel posts"], ["facebook", "Facebook", "rgba(8,102,255,.36)", ["SD", "bsd"], [["Videos"], ["Audio"]], "Video · Reels"], ["pinterest", "Pinterest", "rgba(189,8,28,.38)", ["SD", "bsd"], [["Photos"], ["Videos"], ["Audio"]], "Original images · Video"], ["snapchat", "Snapchat", "rgba(230,200,0,.42)", ["SD", "bsd"], [["Videos"], ["Audio"], ["Text"], ["Notes"]], "Spotlight videos"], ["threads", "Threads", "rgba(32,34,42,.38)", null, [["Photos"], ["Videos"], ["Text"], ["Notes"]], "Videos · Photo posts, whole"], ["lemon8", "Lemon8", "rgba(230,210,0,.40)", null, [["Photos"], ["Text"], ["Notes"]], "Photo posts"], ["likee", "Likee", "rgba(255,46,99,.36)", null, [["Videos"], ["Audio"]], "Short videos"], ["vimeo", "Vimeo", "rgba(26,183,234,.40)", ["HD", "bhd"], [["Videos"], ["Cover"]], "Video up to 1920×1080"], ["twitch", "Twitch", "rgba(145,70,255,.42)", ["HD", "bhd"], [["Videos"], ["Cover"]], "Clips up to 1920×1080"]] }
     ],
-    stripG: '✅ <b>You get the platform\'s original file</b> — LU never adds a watermark of its own.',
+    stripG: '✅ <b>You get the platform\'s original file</b> — LU never adds a watermark of its own. Original files, saved as-is — no recompression, and the format follows the source file.',
     stripA: 'Zhihu images carry the platform\'s author credit; a logo baked into a video by its creator is part of the original file.',
     howE: 'HOW IT WORKS', howT: 'Three steps — no link copying', howS: 'No account needed — ready to use within 5 minutes of buying.',
     how: [['Tap Share in the app', 'On the post you want, tap its own Share button. No copying links, no jumping between apps.'], ['Choose LU Saver', 'Pick LU Saver in the share sheet, then choose photos, video or text.'], ['Saved', 'Everything lands in your Photos; text is copied for you, and you can file it into Notes for keeps.']],
