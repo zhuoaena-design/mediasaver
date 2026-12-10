@@ -2068,45 +2068,97 @@ function kuaishouRepUrl(rep) {
   for (const k of ['url', 'main_mv_url', 'play_url']) {
     if (typeof rep[k] === 'string' && /^https?:\/\//i.test(rep[k])) return rep[k];
   }
-  for (const k of ['main_mv_urls', 'urls', 'url_list', 'backup_urls', 'backupUrls']) {
+  // backupUrl（单数，ytfix30 实测形状）：可能是字符串、字符串数组或 [{url}]，与主址同文件不同签名
+  if (typeof rep.backupUrl === 'string' && /^https?:\/\//i.test(rep.backupUrl)) return rep.backupUrl;
+  for (const k of ['main_mv_urls', 'urls', 'url_list', 'backupUrl', 'backup_urls', 'backupUrls']) {
     const u = firstUrlListEntry(rep[k]);
     if (u) return u;
   }
   return null;
 }
 
-// 快手清晰度阶梯（app 载荷 photos[].streamManifest.adaptationSet[].representation[]）：
-// streamManifest 可能是对象、也可能是 JSON 字符串；只取第一个带阶梯的 photo（视频帖只有一个主视频）。
+// tt= 档位参数的相对排序（ytfix30 假设，写明）：快手 CDN 地址带 tt= 标记档位，
+// 实测出现 hd15（高档）与 b（低档）。假设：hd<数字> 随数字增大而更高（hd15 最高一类），
+// 纯 hd 次之，b 为低档，其它字母档居中偏低。此序只在 representation 缺 width/height/bitrate
+// 时用作相对排序，不据此给买家标分辨率（无尺寸时标签仍走 variantLabel 的默认口径）。
+function kuaishouTtRank(u) {
+  const m = String(u || '').match(/[?&]tt=([^&]+)/i);
+  if (!m) return 0;
+  const t = decodeURIComponent(m[1]).toLowerCase();
+  const hd = t.match(/^hd(\d+)$/);
+  if (hd) return 1000 + parseInt(hd[1], 10) * 10;
+  if (t === 'hd') return 900;
+  if (/^\d+$/.test(t)) return 400 + parseInt(t, 10);
+  if (t === 'b') return 200;
+  return 300;
+}
+
+// 快手清晰度阶梯（ytfix30 根因修复）：真实载荷阶梯在 data.photo.manifest.adaptationSet[]
+// .representation[]（单数 photo、字段 manifest，web 载荷里就有）；旧代码只走
+// photos[].streamManifest，两个通道永远取空。现按序找：photo.manifest → photo.streamManifest
+// → photos[].streamManifest / photos[].manifest（旧形状）→ 深找任意带 adaptationSet 的 manifest。
+// manifest 可能是对象、也可能是 JSON 字符串。取第一个产出档位的 manifest，不跨帖合并。
+// 同档去重：url 与 backupUrl 是同文件不同签名，按 clientCacheKey（或 URL 路径）去重。
 // 返回 rends（{url,width,height,score,name}），阶梯缺失/畸形时返回空数组，调用方回落旧逻辑。
-function kuaishouLadderRends(data) {
+function kuaishouManifestRends(sm) {
+  if (typeof sm === 'string') { try { sm = JSON.parse(sm); } catch { return []; } }
+  if (!sm || typeof sm !== 'object') return [];
   const rends = [];
-  const photos = data && Array.isArray(data.photos) ? data.photos : [];
-  for (const ph of photos) {
-    let sm = ph && ph.streamManifest;
-    if (typeof sm === 'string') { try { sm = JSON.parse(sm); } catch { sm = null; } }
-    if (!sm || typeof sm !== 'object') continue;
-    const sets = Array.isArray(sm.adaptationSet) ? sm.adaptationSet : (sm.adaptationSet ? [sm.adaptationSet] : []);
-    for (const set of sets) {
-      const reps = set ? (Array.isArray(set.representation) ? set.representation : (set.representation ? [set.representation] : [])) : [];
-      for (const rep of reps) {
-        if (!rep || typeof rep !== 'object') continue;
-        const u = kuaishouRepUrl(rep);
-        if (!u) continue;
-        const w = Number(rep.width) || 0, h = Number(rep.height) || 0;
-        const name = rep.quality_label || rep.label || rep.name || '';
-        let score = (w * h) || Number(rep.bitrate) || 0;
-        if (!score && name) { const mm = String(name).match(/(\d{3,4})\s*p/i); if (mm) score = parseInt(mm[1], 10) * parseInt(mm[1], 10); }
-        rends.push({ url: u, width: w, height: h, score, name });
-      }
+  const seenKey = new Set();
+  const sets = Array.isArray(sm.adaptationSet) ? sm.adaptationSet : (sm.adaptationSet ? [sm.adaptationSet] : []);
+  for (const set of sets) {
+    if (!set || typeof set !== 'object') continue;
+    if (/audio/i.test(String(set.mimeType || set.contentType || ''))) continue;
+    const reps = Array.isArray(set.representation) ? set.representation : (set.representation ? [set.representation] : []);
+    for (const rep of reps) {
+      if (!rep || typeof rep !== 'object') continue;
+      if (/audio/i.test(String(rep.mimeType || rep.contentType || ''))) continue;
+      const u = kuaishouRepUrl(rep);
+      if (!u) continue;
+      const w = Number(rep.width) || Number(rep.videoWidth) || Number(rep.w) || 0;
+      const h = Number(rep.height) || Number(rep.videoHeight) || Number(rep.h) || 0;
+      const bitrate = Number(rep.bitrate) || Number(rep.bandwidth) || Number(rep.avgBitrate) || 0;
+      const name = rep.quality_label || rep.label || rep.name || '';
+      let score = (w * h) || bitrate || 0;
+      if (!score && name) { const mm = String(name).match(/(\d{3,4})\s*p/i); if (mm) score = parseInt(mm[1], 10) * parseInt(mm[1], 10); }
+      if (!score) score = kuaishouTtRank(u) * 1000;
+      // 同档去重键：clientCacheKey 优先，否则 URL 路径（签名参数不同、路径相同即同文件）
+      const dedupeKey = String(rep.clientCacheKey || rep.cacheKey || u.split('?')[0]);
+      if (seenKey.has(dedupeKey)) continue;
+      seenKey.add(dedupeKey);
+      rends.push({ url: u, width: w, height: h, score, name });
     }
-    if (rends.length) break;
   }
   return rends;
 }
-
+function kuaishouLadderRends(data) {
+  if (!data || typeof data !== 'object') return [];
+  const candidates = [];
+  const pushCand = v => { if (v != null && !candidates.includes(v)) candidates.push(v); };
+  if (data.photo && typeof data.photo === 'object') { pushCand(data.photo.manifest); pushCand(data.photo.streamManifest); }
+  if (Array.isArray(data.photos)) for (const ph of data.photos) { if (ph && typeof ph === 'object') { pushCand(ph.streamManifest); pushCand(ph.manifest); } }
+  pushCand(data.manifest); pushCand(data.streamManifest);
+  for (const c of candidates) {
+    const rends = kuaishouManifestRends(c);
+    if (rends.length) return rends;
+  }
+  // 深找兜底：任意层级的 manifest（带 adaptationSet 才算，防误认同名字段）
+  const deep = (node, depth) => {
+    if (!node || depth > 8) return null;
+    if (Array.isArray(node)) { for (const n of node) { const r = deep(n, depth + 1); if (r) return r; } return null; }
+    if (typeof node === 'object') {
+      const m = node.manifest;
+      if (m && typeof m === 'object' && m.adaptationSet) return m;
+      for (const v of Object.values(node)) { const r = deep(v, depth + 1); if (r) return r; }
+    }
+    return null;
+  };
+  const found = deep(data, 0);
+  return found ? kuaishouManifestRends(found) : [];
+}
 function extractKuaishou(data) {
   const out = [];
-  // 多档位（2026-12-09 实测升级）：photos[].streamManifest 自带完整清晰度阶梯，最高档
+  // 多档位（2026-12-09 实测升级，ytfix30 修取址路径）：photo.manifest 自带完整清晰度阶梯，最高档
   // （实测 1440×1080 / 1080×1920 HEVC）比 mainMvUrls 的默认档（960×720 / 720×1280）高。
   // 阶梯可用时以它为准（最高档作主视频、其余挂 variants，与抖音同机制）；
   // 阶梯缺失/畸形时完全走下面的 mainMvUrls 旧逻辑，结果与旧版一致。
@@ -2114,6 +2166,9 @@ function extractKuaishou(data) {
   const ladderSorted = sortedRenditions(ladder);
   if (ladderSorted.length) {
     const item = { url: ladderSorted[0].url, type: 'video' };
+    // 主档尺寸随条目带出（附加字段，指令侧无感）：阶梯补取门控靠它判短边是否已 >720
+    if (ladderSorted[0].width) item.width = ladderSorted[0].width;
+    if (ladderSorted[0].height) item.height = ladderSorted[0].height;
     const vs = variantsFromRends(ladder);
     if (vs) item.variants = vs;
     out.push(item);
@@ -2130,7 +2185,19 @@ function extractKuaishou(data) {
     // poster/coverImage 等 app 载荷常见字段。封面字段专属取址不强制图片扩展名（快手 CDN
     // 地址可能无扩展名），但排除视频文件地址，避免把视频本体误标成封面。
     const covOk = u => typeof u === 'string' && /^https?:\/\//i.test(u) && !isVideoUrl(u);
-    for (const k of ['coverUrl', 'cover_url', 'coverURL', 'coverUrls', 'cover_urls', 'poster_url', 'poster', 'coverImage', 'cover_image', 'webpCoverUrl', 'thumbnail']) {
+    // ytfix30：coverUrls 若带尺寸且有大于 360×640 的档，取最大档（旧逻辑恒取首个小图）
+    for (const k of ['coverUrls', 'cover_urls']) {
+      const v = deepFind(data, k);
+      if (!Array.isArray(v)) continue;
+      let best = null, bestArea = 360 * 640;
+      for (const e of v) {
+        if (!e || typeof e !== 'object' || !covOk(e.url)) continue;
+        const area = (Number(e.width) || 0) * (Number(e.height) || 0);
+        if (area > bestArea) { bestArea = area; best = e.url; }
+      }
+      if (best) { cov = best; break; }
+    }
+    for (const k of cov ? [] : ['coverUrl', 'cover_url', 'coverURL', 'coverUrls', 'cover_urls', 'poster_url', 'poster', 'coverImage', 'cover_image', 'webpCoverUrl', 'thumbnail']) {
       const v = deepFind(data, k);
       if (covOk(v)) { cov = v; break; }
       if (Array.isArray(v) && v.length) { const e = v[0]; const u = typeof e === 'string' ? e : (e && e.url); if (covOk(u)) { cov = u; break; } }
@@ -4455,11 +4522,11 @@ async function parseViaTikHub(url) {
     // 2026-12-06 修：app 版 fetch_one_video_by_url 的必填参数是 share_text 不是 url——旧代码传 url，
     // TikHub 直接回 HTTP 422，快手从来没通过（此前未拿真链接验过）。改走 web 版（参数就叫 url），
     // 取不到媒体再回落 app 版（share_text 传链接本身）。
-    let data = null;
+    let ksData = null; // 载荷局部变量改名，避免遮蔽全局 data 存储（阶梯补取失败要写 parseFailures）
     let ksAppFetched = false;
-    try { data = await tikhub('/api/v1/kuaishou/web/fetch_one_video_by_url?url=' + encodeURIComponent(url)); } catch {}
-    out = data ? extractKuaishou(data) : [];
-    if (!out.length && data) collectMedia(data, out);
+    try { ksData = await tikhub('/api/v1/kuaishou/web/fetch_one_video_by_url?url=' + encodeURIComponent(url)); } catch {}
+    out = ksData ? extractKuaishou(ksData) : [];
+    if (!out.length && ksData) collectMedia(ksData, out);
     if (!out.length) {
       let data2 = null;
       ksAppFetched = true;
@@ -4467,22 +4534,41 @@ async function parseViaTikHub(url) {
       if (data2) {
         const out2 = extractKuaishou(data2);
         if (!out2.length) collectMedia(data2, out2);
-        if (out2.length) { out = out2; data = data2; }
+        if (out2.length) { out = out2; ksData = data2; }
       }
     }
-    // 阶梯补取（ytfix29，Jn 批准 +1 次付费调用）：web 通道成功但没带 streamManifest
-    // 阶梯时（线上实测常态：只有 720 档、无 variants），再问一次 app 通道——阶梯在
-    // app 载荷 photos[].streamManifest 里。app 结果带 variants 才替换视频条目（最高档
-    // 作主视频、阶梯挂 variants，封面一并补上）；app 没阶梯/失败则结果与旧版一字不变。
-    // 已有 variants（阶梯已触发）或已问过 app 时不重复花钱；解析缓存命中不进这里，不重花。
-    // 账本由 tikhub() 统一记录（ledgerNote），与其它付费调用同口径。
+    // 阶梯补取（ytfix29 Jn 批准 +1 次付费调用；ytfix30 改门控）：阶梯其实在 web 载荷
+    // photo.manifest 里，web 已出 >720 档时不再花钱问 app；只有 web 阶梯缺失、或最高档
+    // 短边 ≤720（web manifest 被截断的帖子）才补取 app。app 主档短边更高才替换（不再要求
+    // 必须带 variants，单文件更高档也换）；app 没更高档则结果不变。已问过 app 不重复花钱；
+    // 解析缓存命中不进这里。账本由 tikhub() 统一记录（ledgerNote，调用前记账，失败也记）。
+    // 补取失败不静默吞：记 console + 后台失败流（source ks-ladder，买家无感、文案不变）。
+    const ksShortSide = it => {
+      if (!it) return 0;
+      const w = Number(it.width) || 0, h = Number(it.height) || 0;
+      if (w && h) return Math.min(w, h);
+      const v0 = Array.isArray(it.variants) && it.variants[0];
+      if (v0) {
+        const vw = Number(v0.width) || 0, vh = Number(v0.height) || 0;
+        if (vw && vh) return Math.min(vw, vh);
+        const mm = String(v0.label || '').match(/(\d{3,4})P/);
+        if (mm) return parseInt(mm[1], 10);
+      }
+      return 0;
+    };
     const ksVid = out.find(x => x.type === 'video');
-    if (ksVid && !ksVid.variants && !ksAppFetched) {
+    const ksWebShort = ksShortSide(ksVid);
+    if (ksVid && !ksAppFetched && !(ksWebShort > 720)) {
+      ksAppFetched = true;
       try {
         const data2 = await tikhub('/api/v1/kuaishou/app/fetch_one_video_by_url?share_text=' + encodeURIComponent(url));
         const out2 = data2 ? extractKuaishou(data2) : [];
-        const appVid = out2.find(x => x.type === 'video' && x.variants);
-        if (appVid) {
+        const appVid = out2.find(x => x.type === 'video');
+        const appShort = ksShortSide(appVid);
+        const replace = !!appVid && (appShort > 0
+          ? (ksWebShort > 0 ? appShort > ksWebShort : (appShort > 720 || !!appVid.variants))
+          : (!!appVid.variants && !ksVid.variants));
+        if (replace) {
           out[out.indexOf(ksVid)] = appVid;
           const appCov = out2.find(x => x.type === 'image' && x.role === 'cover');
           if (appCov && !out.find(x => x.url === appCov.url)) {
@@ -4490,7 +4576,15 @@ async function parseViaTikHub(url) {
             if (oldCov >= 0) out[oldCov] = appCov; else out.push(appCov);
           }
         }
-      } catch {}
+      } catch (e) {
+        console.log('[kuaishou] ladder app fetch failed, keep web result: ' + String((e && e.message) || e).slice(0, 160));
+        try {
+          normalizeData();
+          data.parseFailures.push({ at: new Date().toISOString(), platform: 'kuaishou', url: String(url).slice(0, 500), error: '快手阶梯补取失败（已回落 web 结果）：' + String((e && e.message) || e).slice(0, 140), card: '', source: 'ks-ladder', step: '阶梯补取' });
+          if (data.parseFailures.length > 200) data.parseFailures = data.parseFailures.slice(-200);
+          saveData(data);
+        } catch {}
+      }
     }
     // 图集补全（2026-12-06 晚）：web 通道对图文帖常只给一张图，完整图集在 app 通道的
     // photos[] 里；旧逻辑"拿到一张就不问 app"，导致图集只存一张。结果里没有视频时
@@ -4518,7 +4612,7 @@ async function parseViaTikHub(url) {
         }
       } catch {}
     }
-    text = makeText({ body: strField(data, ['caption', 'description', 'desc']), author: strField(data, ['userName', 'user_name', 'nickname', 'author_name']) }, url);
+    text = makeText({ body: strField(ksData, ['caption', 'description', 'desc']), author: strField(ksData, ['userName', 'user_name', 'nickname', 'author_name']) }, url);
   } else if (/(bilibili\.com|b23\.tv)/i.test(url)) {
     // 动态（opus / t.bilibili.com 数字帖）走动态提取，其余仍是视频解析（b23 短链在各自函数里跟随跳转后判定）
     if (/opus\/\d{10,}|t\.bilibili\.com\/\d{10,}/i.test(url)) {
