@@ -294,6 +294,14 @@ async function handleImgProxy(req, res, uParam, sParam) {
     }
     if (!up) return notFound();
     const headers = { 'Content-Type': ct, 'Cache-Control': 'public, max-age=86400' };
+    // ytfix37：补文件名+扩展名，快捷指令靠它给下载文件定型（代理地址本身无扩展名）。
+    try {
+      const base = decodeURIComponent(new URL(target).pathname.split('/').filter(Boolean).pop() || 'image');
+      const extByCt = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'image/heic': '.heic', 'image/gif': '.gif', 'image/avif': '.avif' };
+      const ext = extByCt[String(ct).split(';')[0].trim().toLowerCase()] || '.jpg';
+      const stem = base.replace(/\.[A-Za-z0-9]{2,5}$/, '').replace(/[^A-Za-z0-9._-]/g, '_') || 'image';
+      headers['Content-Disposition'] = 'inline; filename="' + stem + ext + '"';
+    } catch {}
     const len = up.headers.get('content-length');
     if (len) headers['Content-Length'] = len;
     res.writeHead(200, headers);
@@ -3383,37 +3391,92 @@ function extractWeibo(data, out) {
   }
 }
 
+// 微博视频 oid 抽取（ytfix37）：tv/show/1034:<oid>、1034%3A<oid>、
+// video.weibo.com/show?fid=1034:<oid> 三种形态。oid 是视频对象 ID，不是帖子
+// status_id——旧版把 oid 当 status_id 传详情接口必 422（Jn 2026-12-11 实测）。
+function weiboVideoOidOf(target) {
+  let t = String(target || '');
+  try { t = decodeURIComponent(t); } catch {}
+  const m = t.match(/\/tv\/show\/(\d+:[0-9A-Za-z]+)/)
+    || t.match(/[?&]fid=(\d+:[0-9A-Za-z]+)/)
+    || t.match(/\/tv\/show\/(\d{10,})/);
+  if (!m) return null;
+  return m[1].includes(':') ? m[1] : '1034:' + m[1];
+}
+
+// 微博 tv 组件免费路线（ytfix37）：weibo.com/tv/api/component 的 Playinfo 组件按
+// oid 返回播放数据（playback_list 多档 + 封面），与 web_v2 详情同形状，extractWeibo
+// 可直接吃。无登录态时可能被访客验证拦——失败静默回落，不影响其它路线。
+async function weiboTvComponent(oid) {
+  const ctl = new AbortController();
+  const to = setTimeout(() => ctl.abort(), 15000);
+  try {
+    const r = await fetch('https://weibo.com/tv/api/component?page=' + encodeURIComponent('/tv/show/' + oid), {
+      method: 'POST',
+      signal: ctl.signal,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        'Referer': 'https://weibo.com/tv/show/' + oid,
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'Accept': 'application/json, text/plain, */*',
+      },
+      body: 'data=' + encodeURIComponent(JSON.stringify({ Component_Play_Playinfo: { oid } })),
+    });
+    if (!r.ok) throw new Error('tv component HTTP ' + r.status);
+    const d = await r.json().catch(() => null);
+    const info = d && d.data && (d.data.Component_Play_Playinfo || d.data.component_play_playinfo);
+    if (!info || typeof info !== 'object') throw new Error('tv component 无 Playinfo');
+    return info;
+  } finally { clearTimeout(to); }
+}
+
 async function parseWeibo(url) {
   let target = url;
   if (/t\.cn/i.test(url)) { try { const r = await fetch(url, { redirect: 'follow', headers: { 'User-Agent': 'Mozilla/5.0' } }); target = r.url || url; } catch {} }
-  // 2026-12-06 修：旧版第二式 weibo.com/\d+/([0-9A-Za-z]+) 会把新版详情页 /2/detail/<id> 里的
-  // 字面量 "detail" 误当帖子 ID 传给 TikHub（回 HTTP 400）。detail 形态并入第一式先行匹配；
-  // 第二式命中保留词时不算数。
-  // tv/show 形态（ytfix29）：weibo.com/tv/show/<id> 旧正则取不到 ID 直接 422；
-  // 抽出 id 后与 detail 形态走同一提取链。id 可能带 1034: 前缀段，一并捕获。
-  let m = target.match(/\/tv\/show\/([0-9A-Za-z]+(?::[0-9A-Za-z]+)?)/)
-    || target.match(/\/(?:status|statuses|detail)\/([0-9A-Za-z]+)/) || target.match(/weibo\.(?:com|cn)\/\d+\/([0-9A-Za-z]+)/);
-  if (m && /^(detail|status|statuses|video|tv|hot|search|discover|home)$/i.test(m[1])) m = null;
-  if (!m) throw new Error('微博链接里没找到帖子ID');
   const out = [];
   let data = null, firstErr = null;
-  try {
-    data = await tikhub('/api/v1/weibo/app/fetch_status_detail?status_id=' + encodeURIComponent(m[1]));
-    extractWeibo(data, out);
-    if (!out.length) collectMedia(data, out);
-  } catch (e) { firstErr = e; }
-  if (!out.length) {
-    // app 接口拿不到媒体时，用 web_v2 帖子详情兜底（参数名是 id，不是 status_id）
+  const tryExtract = async (fn) => {
     try {
-      const d2 = await tikhub('/api/v1/weibo/web_v2/fetch_post_detail?id=' + encodeURIComponent(m[1]));
-      extractWeibo(d2, out);
-      if (!out.length) collectMedia(d2, out);
-      if (!data) data = d2;
-    } catch (e) { if (!firstErr) firstErr = e; }
+      const d = await fn();
+      const before = out.length;
+      extractWeibo(d, out);
+      if (out.length === before) collectMedia(d, out);
+      if (out.length > before) { if (!data) data = d; return true; }
+      if (!firstErr) firstErr = new Error('微博上游返回无媒体');
+      return false;
+    } catch (e) { if (e && e.capBlocked) throw e; if (!firstErr) firstErr = e; return false; }
+  };
+  const oid = weiboVideoOidOf(target);
+  if (oid) {
+    // ytfix37：TikHub 目录无微博视频详情专用接口（web_v2 只有 fetch_video_comments
+    // 按 oid 取评论、fetch_post_detail 按帖子 id 取详情）。oid 路线依次试：
+    // web_v2 详情传 oid → app 详情传 oid 后缀 → web_v2 详情传后缀 → tv 组件免费路线。
+    // 任一出媒体即停；全失败给买家引导文案（复制原帖分享链接），不再裸 422。
+    const suffix = oid.split(':').pop();
+    if (await tryExtract(() => tikhub('/api/v1/weibo/web_v2/fetch_post_detail?id=' + encodeURIComponent(oid)))) { /* ok */ }
+    else if (/^\d{10,}$/.test(suffix) && await tryExtract(() => tikhub('/api/v1/weibo/app/fetch_status_detail?status_id=' + encodeURIComponent(suffix)))) { /* ok */ }
+    else if (/^\d{10,}$/.test(suffix) && await tryExtract(() => tikhub('/api/v1/weibo/web_v2/fetch_post_detail?id=' + encodeURIComponent(suffix)))) { /* ok */ }
+    else await tryExtract(() => weiboTvComponent(oid));
+    if (!out.length) {
+      const e = new Error('微博视频 oid 解析失败: ' + oid + (firstErr ? ' (' + String(firstErr.message || firstErr).slice(0, 80) + ')' : ''));
+      e.buyer = '这个视频链接暂时存不了，请在微博里打开原帖，复制原帖的分享链接再试';
+      throw e;
+    }
+  } else {
+    // 2026-12-06 修：旧版第二式 weibo.com/\d+/([0-9A-Za-z]+) 会把新版详情页 /2/detail/<id> 里的
+    // 字面量 "detail" 误当帖子 ID 传给 TikHub（回 HTTP 400）。detail 形态并入第一式先行匹配；
+    // 第二式命中保留词时不算数。
+    let m = target.match(/\/(?:status|statuses|detail)\/([0-9A-Za-z]+)/) || target.match(/weibo\.(?:com|cn)\/\d+\/([0-9A-Za-z]+)/);
+    if (m && /^(detail|status|statuses|video|tv|hot|search|discover|home)$/i.test(m[1])) m = null;
+    if (!m) throw new Error('微博链接里没找到帖子ID');
+    if (!await tryExtract(() => tikhub('/api/v1/weibo/app/fetch_status_detail?status_id=' + encodeURIComponent(m[1])))) {
+      // app 接口拿不到媒体时，用 web_v2 帖子详情兜底（参数名是 id，不是 status_id）
+      await tryExtract(() => tikhub('/api/v1/weibo/web_v2/fetch_post_detail?id=' + encodeURIComponent(m[1])));
+    }
+    if (!out.length && firstErr) throw firstErr;
   }
-  if (!out.length && firstErr) throw firstErr;
   const textSrc = data || {};
-  const rawText = deepFind(textSrc, 'text');
+  const rawText = deepFind(textSrc, 'text') || deepFind(textSrc, 'title');
   return { media: out, text: makeText({ body: typeof rawText === 'string' ? rawText : '', bodyIsHtml: true, author: strField(textSrc, ['screen_name']) }, url) };
 }
 
@@ -5816,7 +5879,12 @@ async function parseMediaCore(url, farmat) {
       console.log('[parse] via=tikhub ok n=' + m.length, m.map(x => x.type + ':' + x.url.slice(0, 60)).join(' | '));
       return { media: m, text: r.text };
     }
-    catch (e) { tikMsg = e.message || ''; console.log('[parse] via=tikhub FAIL', tikMsg); /* 回落到免费解析 */ }
+    catch (e) {
+      // ytfix37：带买家引导文案的失败（如微博视频 oid 全路线失败）直接上抛，
+      // 不再落 OG 兜底把引导文案冲成通用报错；封顶拦截同理不多花。
+      if (e && (e.buyer || e.capBlocked)) throw e;
+      tikMsg = e.message || ''; console.log('[parse] via=tikhub FAIL', tikMsg); /* 回落到免费解析 */
+    }
   }
   const res = await fetch(url, {
     redirect: 'follow',
@@ -7447,7 +7515,8 @@ const server = http.createServer(async (req, res) => {
         ledgerEmit({ url: String(b.url || ''), card: pCard, platform: pPlat, tier: ctier, ok: false, ms: Date.now() - parseT0, calls: ledCtx.calls, cacheHit: false, capBudgetBlocked: cap.blockedPaid });
         // 买家只看净化后的文案（Jn 定 2026-12-09：对内细节——通道名、上游原始报错——绝不外露）；完整原文已在上面记进 parseFailures/usage 供后台诊断。
         const rawErr = String(e.message || e);
-        const buyerErr = /暂不支持小红书/.test(rawErr) ? '暂不支持小红书链接'
+        const buyerErr = (e && e.buyer) ? String(e.buyer)
+          : /暂不支持小红书/.test(rawErr) ? '暂不支持小红书链接'
           : /链接格式不对/.test(rawErr) ? '链接格式不对，请粘贴完整的分享链接'
           : '这个链接暂时没解析成功，可能是平台拦截或系统繁忙，请稍后重试，或换一条分享链接';
         return json(res, 422, { ok: false, error: buyerErr });
