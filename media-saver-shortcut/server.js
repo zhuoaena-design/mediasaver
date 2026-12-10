@@ -230,6 +230,21 @@ const TIKHUB_PRICE_USD = {
   '/api/v1/instagram/v2/fetch_post_info': 0.002,
   '/api/v1/instagram/v3/get_post_info_by_code': 0.008,
   '/api/v1/instagram/v1/fetch_post_by_url': 0.001,
+  // 热门评论（ytfix31）：公开价目口径 $0.001/次；IG 评论 $0.002/次。
+  // 短链实在解析不出帖子 ID 时的详情补取也按各自公开价目记账。
+  '/api/v1/douyin/app/v3/fetch_video_comments': 0.001,
+  '/api/v1/douyin/web/fetch_one_video_by_share_url': 0.001,
+  '/api/v1/bilibili/app/fetch_video_comments': 0.001,
+  '/api/v1/bilibili/web/fetch_one_video_v3': 0.001,
+  '/api/v1/weibo/app/fetch_status_comments': 0.001,
+  '/api/v1/weibo/web_v2/fetch_video_comments': 0.001,
+  '/api/v1/kuaishou/app/fetch_video_comment': 0.001,
+  '/api/v1/kuaishou/web/fetch_one_video_by_url': 0.002,
+  '/api/v1/tiktok/app/v3/fetch_video_comments': 0.001,
+  '/api/v1/tiktok/app/v3/fetch_one_video_by_share_url': 0.001,
+  '/api/v1/instagram/v2/fetch_post_comments': 0.002,
+  '/api/v1/youtube/web_v2/get_video_comments': 0.001,
+  '/api/v1/twitter/web/fetch_post_comments': 0.001,
 };
 const ledgerAls = new AsyncLocalStorage();
 const LEDGER_DAY_EX_SEC = 40 * 24 * 3600; // 每日聚合在 Redis 里保留约 40 天
@@ -241,7 +256,7 @@ function ledgerDayStr(ts) {
   return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(ts || Date.now()));
 }
 function ledgerNewAgg(day) {
-  return { day, parses: 0, successes: 0, failures: 0, cacheHits: 0, totalCost: 0, totalMs: 0, channels: { tikhub: { calls: 0, cost: 0 }, saver: { calls: 0, cost: 0 } }, platforms: {}, cards: {}, urls: {} };
+  return { day, parses: 0, successes: 0, failures: 0, cacheHits: 0, comments: 0, commentSuccesses: 0, commentFailures: 0, commentCacheHits: 0, commentCost: 0, capDailyHits: 0, capBudgetBlocks: 0, totalCost: 0, totalMs: 0, channels: { tikhub: { calls: 0, cost: 0 }, saver: { calls: 0, cost: 0 } }, platforms: {}, cards: {}, urls: {} };
 }
 const rmb4 = n => Math.round((Number(n) || 0) * 10000) / 10000;
 // 通道调用点记一笔（无解析上下文时静默跳过）；在 fetch 之前记——调用失败也花了钱
@@ -338,25 +353,53 @@ function ledgerEmit(ev) {
       if (!agg) return;
       const calls = Array.isArray(ev.calls) ? ev.calls : [];
       const total = rmb4(calls.reduce((s, c) => s + (Number(c.cost) || 0), 0));
-      const evt = { seq, at: new Date(now).toISOString(), day, platform: String(ev.platform || ''), card: String(ev.card || ''), tier: String(ev.tier || ''), ok: !!ev.ok, cacheHit: !!ev.cacheHit, url: String(ev.url || '').slice(0, 200), ms: Math.max(0, Math.round(Number(ev.ms) || 0)), cost: total, calls: calls.map(c => ({ ch: c.ch, route: String(c.route || ''), cost: rmb4(c.cost) })) };
-      agg.parses++;
-      if (evt.ok) agg.successes++; else agg.failures++;
-      if (evt.cacheHit) agg.cacheHits++;
+      const evt = { seq, at: new Date(now).toISOString(), day, kind: ev.kind === 'comments' ? 'comments' : 'parse', platform: String(ev.platform || ''), card: String(ev.card || ''), tier: String(ev.tier || ''), ok: !!ev.ok, cacheHit: !!ev.cacheHit, url: String(ev.url || '').slice(0, 200), ms: Math.max(0, Math.round(Number(ev.ms) || 0)), cost: total, calls: calls.map(c => ({ ch: c.ch, route: String(c.route || ''), cost: rmb4(c.cost) })) };
+      if (ev.capBudgetBlocked) { evt.cap = 'budget'; agg.capBudgetBlocks = (agg.capBudgetBlocks || 0) + 1; }
+      if (ev.capOnly) {
+        // 封顶拦截事件（ytfix32）：只记拦截计数与事件环，不污染解析/评论次数与成功率
+        evt.cap = String(ev.capOnly);
+        if (ev.capOnly === 'daily') agg.capDailyHits = (agg.capDailyHits || 0) + 1;
+        ledgerMem.events.push(evt);
+        ledgerMem.events.sort((a, b) => (b.seq || 0) - (a.seq || 0));
+        if (ledgerMem.events.length > 300) ledgerMem.events.length = 300;
+        ledgerPersist();
+        return;
+      }
+      if (evt.kind === 'comments') {
+        // 评论花费进总成本/通道/平台/买家成本榜，但不污染解析次数、成功率、平均耗时与解析缓存命中率。
+        agg.comments = (agg.comments || 0) + 1;
+        if (evt.ok) agg.commentSuccesses = (agg.commentSuccesses || 0) + 1; else agg.commentFailures = (agg.commentFailures || 0) + 1;
+        if (evt.cacheHit) agg.commentCacheHits = (agg.commentCacheHits || 0) + 1;
+        agg.commentCost = rmb4((agg.commentCost || 0) + total);
+      } else {
+        agg.parses++;
+        if (evt.ok) agg.successes++; else agg.failures++;
+        if (evt.cacheHit) agg.cacheHits++;
+        agg.totalMs += evt.ms;
+      }
       agg.totalCost = rmb4(agg.totalCost + total);
-      agg.totalMs += evt.ms;
       for (const c of evt.calls) {
         const ch = agg.channels[c.ch] || (agg.channels[c.ch] = { calls: 0, cost: 0 });
         ch.calls++; ch.cost = rmb4(ch.cost + (Number(c.cost) || 0));
       }
       const pl = agg.platforms[evt.platform || 'unknown'] || (agg.platforms[evt.platform || 'unknown'] = { n: 0, ok: 0, fail: 0, cost: 0 });
-      pl.n++; if (evt.ok) pl.ok++; else pl.fail++;
+      if (evt.kind === 'comments') {
+        pl.comments = (pl.comments || 0) + 1;
+        pl.commentCost = rmb4((pl.commentCost || 0) + total);
+      } else {
+        pl.n++; if (evt.ok) pl.ok++; else pl.fail++;
+      }
       pl.cost = rmb4(pl.cost + total);
       if (evt.card) {
         const cd = agg.cards[evt.card] || (agg.cards[evt.card] = { n: 0, cost: 0 });
-        cd.n++; cd.cost = rmb4(cd.cost + total);
+        if (evt.kind === 'comments') {
+          cd.comments = (cd.comments || 0) + 1;
+          cd.commentCost = rmb4((cd.commentCost || 0) + total);
+        } else cd.n++;
+        cd.cost = rmb4(cd.cost + total);
       }
       // 当日热门帖子计数：不同 URL 上限 200 个/天（超限后只给已有 URL 计数，防日聚合膨胀）
-      if (evt.url) {
+      if (evt.kind !== 'comments' && evt.url) {
         if (!agg.urls || typeof agg.urls !== 'object') agg.urls = {};
         if (agg.urls[evt.url] !== undefined) agg.urls[evt.url]++;
         else if (Object.keys(agg.urls).length < 200) agg.urls[evt.url] = 1;
@@ -367,6 +410,96 @@ function ledgerEmit(ev) {
       ledgerPersist();
     } catch {}
   })().catch(() => {});
+}
+
+// ===== 成本封顶（ytfix32，Jn 2026-12-10 批准，与小红书版同一套机制）：
+//  - 每卡每月付费预算（默认 ¥1）：只算 TikHub 按次花费（账本同口径折算）；SaverAPI 包月
+//    边际成本为 0 不计数；缓存命中不花钱。预算耗尽后付费路线自动跳过，免费/包月/缓存
+//    路线照常服务；只能靠付费路线时回既有净化失败文案，绝不提预算/上限/成本。
+//  - 每卡每天请求上限（默认 200，解析+评论合计，门禁后计数，缓存命中也算一次请求）：
+//    超限回「平台风控/IP 限制」口径文案，绝不提我方上限。
+//  - 备注含「测试」或 test 的卡豁免（卖家自测不封顶）。配置在 appConfig
+//    （monthlyPaidBudgetYuan / dailyCap，后台 app-config 接口可改；设 0 = 关闭该项封顶）。
+//  - 计数存 Redis（mediasaver:cap:day:/month:），无 Redis 时内存兜底；月份按 Asia/Shanghai
+//    自然月，换月自动归零（新键）。计数故障一律放行，绝不拖垮解析。
+const CAP_DAILY_MSG = '⚠️ 触发平台风控了：使用太频繁，平台把当前网络 IP 临时限制了，换个网络或晚点再试试';
+const capMem = new Map();
+function capCfg() {
+  normalizeData();
+  const c = data.appConfig || {};
+  const budget = (typeof c.monthlyPaidBudgetYuan === 'number' && Number.isFinite(c.monthlyPaidBudgetYuan) && c.monthlyPaidBudgetYuan > 0) ? c.monthlyPaidBudgetYuan : (c.monthlyPaidBudgetYuan === 0 ? 0 : 1);
+  const daily = (typeof c.dailyCap === 'number' && Number.isFinite(c.dailyCap) && c.dailyCap >= 0) ? Math.floor(c.dailyCap) : 200;
+  return { budget, daily };
+}
+function capExempt(card) {
+  const n = String((card && card.note) || '');
+  return n.includes('测试') || /test/i.test(n);
+}
+function capMonthStr(ts) { return ledgerDayStr(ts).slice(0, 7); }
+async function capGet(key) {
+  try {
+    if (USE_REDIS && redisReady) { const v = await redisCmd(['GET', key]); return Number(v) || 0; }
+  } catch {}
+  return capMem.get(key) || 0;
+}
+async function capAdd(key, delta, ttlSec) {
+  const nv = rmb4((capMem.get(key) || 0) + delta);
+  capMem.set(key, nv);
+  if (USE_REDIS && redisReady) {
+    try {
+      const r = await redisCmd(['INCRBYFLOAT', key, String(delta)]);
+      redisCmd(['EXPIRE', key, String(ttlSec)]).catch(() => {});
+      const v = Number(r);
+      if (Number.isFinite(v)) { capMem.set(key, rmb4(v)); return rmb4(v); }
+    } catch {}
+  }
+  return nv;
+}
+// 每日请求计数（门禁后调用）：返回 {ok}；超限 ok=false，调用方回风控口径文案
+async function capDailyCheck(card) {
+  try {
+    if (capExempt(card)) return { ok: true, exempt: true };
+    const { daily } = capCfg();
+    if (!(daily > 0)) return { ok: true };
+    const key = 'mediasaver:cap:day:' + ledgerDayStr() + ':' + card.key;
+    const n = await capAdd(key, 1, 3 * 24 * 3600);
+    return { ok: n <= daily, count: n };
+  } catch { return { ok: true }; }
+}
+// 月付费预算上下文：请求开始时读本月已花，付费调用入口逐笔校验（capPaidGuard），
+// 请求结束 capCommit 落账。并发请求各自按开始时余额校验，极端并发下可小幅超支（可接受）。
+async function capBegin(card) {
+  const cfg = capCfg();
+  const exempt = capExempt(card);
+  const month = capMonthStr();
+  const key = 'mediasaver:cap:month:' + month + ':' + card.key;
+  let spentBefore = 0;
+  if (!exempt && cfg.budget > 0) spentBefore = await capGet(key);
+  return { card: card.key, exempt, budget: cfg.budget, month, key, spentBefore, spentReq: 0, blockedPaid: false };
+}
+// TikHub 调用入口守卫：本笔会超预算则抛内部标记错误（不调用、不记账），
+// 上层尝试链自动落到免费/包月路线；无路可走时由既有净化文案兜底。
+function capPaidGuard(route) {
+  try {
+    const s = ledgerAls.getStore();
+    if (!s || !s.cap || s.cap.exempt || !(s.cap.budget > 0)) return;
+    const cost = rmb4(((TIKHUB_PRICE_USD[route] ?? TIKHUB_DEFAULT_USD)) * USD_CNY);
+    if (s.cap.spentBefore + s.cap.spentReq + cost > s.cap.budget + 1e-9) {
+      s.cap.blockedPaid = true;
+      const e = new Error('cap-paid-blocked');
+      e.capBlocked = true;
+      throw e;
+    }
+    s.cap.spentReq = rmb4(s.cap.spentReq + cost);
+  } catch (e) {
+    if (e && e.capBlocked) throw e;
+  }
+}
+async function capCommit(cap) {
+  try {
+    if (!cap || cap.exempt || !(cap.spentReq > 0)) return;
+    await capAdd(cap.key, cap.spentReq, 40 * 24 * 3600);
+  } catch {}
 }
 
 async function initData() {
@@ -536,8 +669,11 @@ function normalizeData() {
   if (!Array.isArray(data.feedback)) data.feedback = [];
   if (!Array.isArray(data.parseFailures)) data.parseFailures = [];
   if (!Array.isArray(data.usageEvents)) data.usageEvents = [];
-  if (!data.appConfig || typeof data.appConfig !== 'object') data.appConfig = { latestVer: 0, updateNote: '', updateUrl: '', saverPlanExpiry: '' };
+  if (!data.appConfig || typeof data.appConfig !== 'object') data.appConfig = { latestVer: 0, updateNote: '', updateUrl: '', saverPlanExpiry: '', monthlyPaidBudgetYuan: 1, dailyCap: 200 };
   if (typeof data.appConfig.saverPlanExpiry !== 'string') data.appConfig.saverPlanExpiry = '';
+  // 成本封顶配置（ytfix32）：月付费预算（元）/ 每日请求上限；0 = 关闭该项
+  if (typeof data.appConfig.monthlyPaidBudgetYuan !== 'number' || !Number.isFinite(data.appConfig.monthlyPaidBudgetYuan) || data.appConfig.monthlyPaidBudgetYuan < 0) data.appConfig.monthlyPaidBudgetYuan = 1;
+  if (typeof data.appConfig.dailyCap !== 'number' || !Number.isFinite(data.appConfig.dailyCap) || data.appConfig.dailyCap < 0) data.appConfig.dailyCap = 200;
   if (!Array.isArray(data.orders)) data.orders = [];
   if (!Array.isArray(data.claims)) data.claims = [];
   for (const c of data.cards) {
@@ -791,7 +927,8 @@ async function ledgerReadDay(day) {
 function aggAvgPaid(a) {
   if (!a) return 0;
   const denom = (a.parses || 0) - (a.cacheHits || 0);
-  return denom > 0 ? (a.totalCost || 0) / denom : 0;
+  const parseCost = Math.max(0, (a.totalCost || 0) - (a.commentCost || 0));
+  return denom > 0 ? parseCost / denom : 0;
 }
 // TikHub 余额：官方 get_user_info（user_data.balance，美元）；服务器侧缓存 15 分钟，失败回 null 不阻塞看板
 let tikhubBalCache = { at: 0, val: undefined };
@@ -862,14 +999,14 @@ async function computeDashboard() {
   const parses = tAgg.parses || 0;
   const cost = rmb4(tAgg.totalCost || 0);
   // 缓存省钱估算：命中 × 单价；单价优先今日均价，今日无付费解析时用近 7 天均价（均为估算）
-  const avgPaidOf = list => { let c = 0, n = 0; for (const a of list) { if (!a || a.backfilled) continue; c += a.totalCost || 0; n += Math.max(0, (a.parses || 0) - (a.cacheHits || 0)); } return n > 0 ? c / n : 0; }; // 补录日成本未知，省钱估算的单价不能拿它算
+  const avgPaidOf = list => { let c = 0, n = 0; for (const a of list) { if (!a || a.backfilled) continue; c += Math.max(0, (a.totalCost || 0) - (a.commentCost || 0)); n += Math.max(0, (a.parses || 0) - (a.cacheHits || 0)); } return n > 0 ? c / n : 0; }; // 补录日成本未知，省钱估算的单价不能拿它算
   const last7Aggs = dayStrs.slice(0, 7).map(aggOf);
   const todayAvgPaid = aggAvgPaid(tAgg);
   const savedToday = rmb4((tAgg.cacheHits || 0) * (todayAvgPaid > 0 ? todayAvgPaid : avgPaidOf(last7Aggs)));
   const allAvg = avgPaidOf(dayStrs.map(aggOf));
   let cumSaved = 0;
   for (const ds of dayStrs) { const a = aggOf(ds); if (!a || a.backfilled || !a.cacheHits) continue; const p = aggAvgPaid(a); cumSaved += a.cacheHits * (p > 0 ? p : allAvg); }
-  const trendOf = ds => { const a = aggOf(ds); return { day: ds, parses: a ? a.parses || 0 : 0, ok: a ? a.successes || 0 : 0, fail: a ? a.failures || 0 : 0, cost: a ? rmb4(a.totalCost || 0) : 0, cacheHits: a ? a.cacheHits || 0 : 0, backfilled: !!(a && a.backfilled) }; };
+  const trendOf = ds => { const a = aggOf(ds); return { day: ds, parses: a ? a.parses || 0 : 0, ok: a ? a.successes || 0 : 0, fail: a ? a.failures || 0 : 0, comments: a ? a.comments || 0 : 0, commentCost: a ? rmb4(a.commentCost || 0) : 0, cost: a ? rmb4(a.totalCost || 0) : 0, cacheHits: a ? a.cacheHits || 0 : 0, backfilled: !!(a && a.backfilled) }; };
   const trend7 = dayStrs.slice(0, 7).map(trendOf).reverse();
   const trend30 = dayStrs.slice(0, 30).map(trendOf).reverse();
   // 买家成本榜：近 35 天 per-card 累计，结果缓存 60 秒
@@ -905,6 +1042,13 @@ async function computeDashboard() {
       cacheHits: tAgg.cacheHits || 0,
       cacheHitRate: parses ? Math.round((tAgg.cacheHits || 0) / parses * 1000) / 10 : 0,
       cacheSavedEst: savedToday,
+      comments: tAgg.comments || 0,
+      commentSuccesses: tAgg.commentSuccesses || 0,
+      commentFailures: tAgg.commentFailures || 0,
+      commentCacheHits: tAgg.commentCacheHits || 0,
+      commentCost: rmb4(tAgg.commentCost || 0),
+      capDailyHits: tAgg.capDailyHits || 0,
+      capBudgetBlocks: tAgg.capBudgetBlocks || 0,
     },
     balances: {
       tikhub: bal,
@@ -1761,6 +1905,7 @@ const DOMESTIC_HOSTS = new RegExp(CN_HOST_SRC + '|xiaohongshu\\.com|xhslink\\.co
 const TIKHUB_GLOBAL_HOSTS = /(reddit\.com|redd\.it|lemon8|t\.me|telegram\.me)/i;
 
 async function tikhub(p) {
+  capPaidGuard(String(p).split('?')[0]);
   ledgerNote('tikhub', String(p).split('?')[0]);
   const r = await fetch(TIKHUB_BASE + p, { headers: { 'Authorization': 'Bearer ' + TIKHUB_KEY, 'Accept': 'application/json' } });
   const d = await r.json().catch(() => null);
@@ -1771,6 +1916,7 @@ async function tikhub(p) {
 
 // 公众号 wechat_mp/v2 系列是 POST + JSON 体（{url, raw}），与上面的 GET 助手同款错误处理
 async function tikhubPost(p, bodyObj) {
+  capPaidGuard(String(p).split('?')[0]);
   ledgerNote('tikhub', String(p).split('?')[0]);
   const r = await fetch(TIKHUB_BASE + p, {
     method: 'POST',
@@ -1878,6 +2024,496 @@ function bytedanceAuthor(data) {
   if (ui && typeof ui === 'object') return ui.name || ui.nickname || ui.screen_name || '';
   return '';
 }
+
+
+// ===== 热门评论（ytfix31，Jn 2026-12-10 批准）：首批 8 平台，取一级评论前 20、按点赞降序 =====
+// 设计口径：
+// - 只在买家主动点「热门评论」时调用；每帖结果缓存 6 小时（Redis，内存兜底），错误/空结果不缓存。
+// - 短链先免费跟随跳转抽帖子 ID；实在抽不到才补一次详情调用换 ID（抖音/TikTok/快手/B站），
+// 补取与评论调用都走 tikhub() 统一记账，经营看板能看到评论花费。
+// - 不为补标题/作者额外花钱：优先复用解析缓存里的 text，其次用评论载荷自带信息/链接里的作者名，
+// 都没有就留空字符串（响应形状不变）。
+// - 上游字段各平台不一，全部防御式取；文本统一去 HTML/实体/多余空白。
+const COMMENT_PLATFORMS = new Set(['douyin', 'bilibili', 'weibo', 'kuaishou', 'tiktok', 'instagram', 'youtube', 'x']);
+const COMMENT_CACHE_TTL_SEC = 6 * 3600;
+const COMMENT_CACHE_OFF = process.env.MS_COMMENTS_CACHE === '0';
+const commentCacheMem = new Map(); // key -> { payload, exp}
+
+function commentCacheKey(platform, identity) {
+return 'mediasaver:comments:v1:' + crypto.createHash('sha256').update(platform + '|' + identity).digest('hex');
+}
+async function commentCacheGet(key) {
+if (COMMENT_CACHE_OFF) return null;
+let raw = null;
+if (USE_REDIS && redisReady) {
+try { raw = await redisCmd(['GET', key]);} catch (e) { console.log('[comments-cache] redis get FAIL', e.message);}
+}
+if (!raw) {
+const e = commentCacheMem.get(key);
+if (e && e.exp > Date.now()) raw = e.payload;
+else if (e) commentCacheMem.delete(key);
+}
+if (!raw) return null;
+try {
+const w = JSON.parse(raw);
+if (!w ||!w.result ||!Array.isArray(w.result.comments) ||!w.result.comments.length) return null;
+if (w.exp && Date.now() > w.exp) return null;
+return w.result;
+} catch { return null;}
+}
+function commentCacheSet(key, result) {
+if (COMMENT_CACHE_OFF ||!result ||!Array.isArray(result.comments) ||!result.comments.length) return;
+const payload = JSON.stringify({ t: Date.now(), exp: Date.now() + COMMENT_CACHE_TTL_SEC * 1000, result});
+if (payload.length > 200 * 1024) return;
+if (USE_REDIS && redisReady) {
+redisCmd(['SET', key, payload, 'EX', String(COMMENT_CACHE_TTL_SEC)]).catch(e => console.log('[comments-cache] redis set FAIL', e.message));
+return;
+}
+if (commentCacheMem.size > 500) commentCacheMem.clear();
+commentCacheMem.set(key, { payload, exp: Date.now() + COMMENT_CACHE_TTL_SEC * 1000});
+}
+
+// 分享文案里抽第一条链接（与解析同款去尾随标点）
+function commentUrlOf(raw) {
+const m = String(raw || '').match(/https?:\/\/[^\s]+/);
+return m? m[0].replace(/[。，！？、；：""''（）《》.,!?;:'")\]]+$/, ''): '';
+}
+function commentIdentityOf(url) {
+let u = String(url || '');
+try { const x = new URL(u); x.hash = ''; x.hostname = x.hostname.toLowerCase(); u = x.toString();} catch {}
+return 'url:' + u;
+}
+// 免费跟随短链跳转（抖音/TikTok/快手/B站/微博短链）；失败原样返回，绝不抛错
+async function commentResolveUrl(url) {
+const ctl = new AbortController();
+const to = setTimeout(() => ctl.abort(), 8000);
+try {
+const r = await fetch(url, {
+redirect: 'follow',
+headers: { 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1'},
+signal: ctl.signal,
+});
+return r.url || url;
+} catch { return url;}
+finally { clearTimeout(to);}
+}
+
+function commentLikesOf(v) {
+if (typeof v === 'number' && Number.isFinite(v)) return Math.max(0, Math.round(v));
+if (typeof v!== 'string') return 0;
+const t = v.trim().replace(/,/g, '');
+const m = t.match(/([\d.]+)\s*([万wWkKmM亿])?/);
+if (!m) return 0;
+let n = parseFloat(m[1]) || 0;
+const unit = m[2] || '';
+if (unit === '万' || unit === 'w' || unit === 'W') n *= 10000;
+else if (unit === '亿') n *= 100000000;
+else if (unit === 'k' || unit === 'K') n *= 1000;
+else if (unit === 'm' || unit === 'M') n *= 1000000;
+return Math.max(0, Math.round(n));
+}
+function commentTimeOf(v) {
+if (v == null || v === '') return '';
+if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+const ms = v > 1e12? v: v * 1000;
+const d = new Date(ms);
+return Number.isNaN(d.getTime())? '': d.toISOString();
+}
+const t = capStr(toPlain(String(v)), 80);
+if (/^\d{10,13}$/.test(t)) return commentTimeOf(Number(t));
+return t;
+}
+function commentAvatarOf(v) {
+if (!v) return '';
+if (typeof v === 'string') return /^https?:\/\//i.test(v)? v: (v.startsWith('//')? 'https:' + v: '');
+if (Array.isArray(v)) { for (const x of v) { const u = commentAvatarOf(x); if (u) return u;} return '';}
+if (typeof v === 'object') {
+return commentAvatarOf(v.url_list || v.url || v.src || v.avatar_thumb || v.avatar_medium || v.avatar_larger || v.profile_pic_url || v.profile_image_url || v.avatar_hd || v.avatar || v.headUrl || v.authorHeadUrl || '');
+}
+return '';
+}
+function commentAuthorOf(user, fallback) {
+if (typeof user === 'string') return capStr(toPlain(user), 200);
+if (user && typeof user === 'object') {
+const name = user.nickname || user.nick_name || user.name || user.screen_name || user.uname || user.full_name || user.username || user.unique_id || user.authorName || user.author_name || '';
+if (typeof name === 'string' && name.trim()) return capStr(toPlain(name), 200);
+}
+return capStr(toPlain(fallback || ''), 200);
+}
+function commentItem(author, text, likes, time, avatar) {
+const clean = capStr(htmlToText(typeof text === 'string'? text: ''), 2000);
+if (!clean) return null;
+const out = { author: capStr(toPlain(author || ''), 200), text: clean, likes: commentLikesOf(likes)};
+const t = commentTimeOf(time);
+if (t) out.time = t;
+const a = commentAvatarOf(avatar);
+if (a) out.avatar = a;
+return out;
+}
+function finalizeComments(list) {
+const seen = new Set();
+const out = [];
+for (const c of list || []) {
+if (!c ||!c.text) continue;
+const k = c.author + '\n' + c.text + '\n' + (c.time || '');
+if (seen.has(k)) continue;
+seen.add(k);
+out.push(c);
+}
+// 稳定排序：点赞降序，同赞保持上游热度顺序
+return out.map((c, i) => [c, i]).sort((a, b) => (b[0].likes - a[0].likes) || (a[1] - b[1])).map(x => x[0]).slice(0, 20);
+}
+function asArray(v) { return Array.isArray(v)? v: [];}
+function firstArrayOf(data, keys, depth) {
+if (!data || typeof data !== 'object' || (depth || 0) > 3) return [];
+for (const k of keys) if (Array.isArray(data[k])) return data[k];
+// IG v2 等载荷会再嵌一层 data.data.items；只沿 data 键下钻，避免误抓无关数组
+if (data.data && typeof data.data === 'object') return firstArrayOf(data.data, keys, (depth || 0) + 1);
+return [];
+}
+
+// 抖音/TikTok 同系：data.comments[]，user.nickname / avatar_thumb.url_list / digg_count / create_time
+function normalizeAwemeComments(data) {
+const list = firstArrayOf(data, ['comments']);
+return finalizeComments(list.map(c => {
+if (!c || typeof c!== 'object') return null;
+const user = c.user || {};
+return commentItem(
+commentAuthorOf(user),
+c.text || c.content || '',
+c.digg_count?? c.like_count?? c.likes,
+c.create_time?? c.created_at,
+user.avatar_thumb || user.avatar_medium || user.avatar_larger || user.avatar || c.avatar
+);
+}));
+}
+// B站：data.replies[]（+ top_replies 置顶），member.uname/avatar，content.message，like，ctime
+function normalizeBilibiliComments(data) {
+const root = (data && data.data && (Array.isArray(data.data.replies) || Array.isArray(data.data.top_replies)))? data.data: data;
+const list = [...asArray(root && root.top_replies),...asArray(root && root.replies)];
+return finalizeComments(list.map(c => {
+if (!c || typeof c!== 'object') return null;
+const member = c.member || {};
+const content = c.content || {};
+return commentItem(
+commentAuthorOf(member),
+typeof content === 'string'? content: (content.message || c.message || ''),
+c.like?? c.like_count,
+c.ctime?? c.created_at,
+member.avatar || c.avatar
+);
+}));
+}
+// 微博 app：data.items[].data；web_v2：data[]。user.screen_name，text/text_raw，like_counts，created_at
+function normalizeWeiboComments(data) {
+let list = [];
+if (Array.isArray(data)) list = data;
+else if (data && Array.isArray(data.items)) list = data.items.map(x => (x && x.data && typeof x.data === 'object')? x.data: x);
+else if (data && Array.isArray(data.data)) list = data.data;
+else if (data && data.data && Array.isArray(data.data.items)) list = data.data.items.map(x => (x && x.data && typeof x.data === 'object')? x.data: x);
+return finalizeComments(list.map(c => {
+if (!c || typeof c!== 'object') return null;
+const user = c.user || {};
+return commentItem(
+commentAuthorOf(user),
+c.text_raw || c.text || '',
+c.like_counts?? c.like_count?? c.likes,
+c.created_at,
+user.profile_image_url || user.avatar_hd || user.avatar_large || user.avatar || c.avatar
+);
+}));
+}
+// 快手：data.rootComments[]，字段名 app/web 不一，防御式全候选
+function normalizeKuaishouComments(data) {
+const root = (data && data.data && Array.isArray(data.data.rootComments))? data.data: data;
+const list = asArray(root && root.rootComments).length? root.rootComments: firstArrayOf(root, ['comments', 'commentList', 'list']);
+return finalizeComments(list.map(c => {
+if (!c || typeof c!== 'object') return null;
+const user = c.author || c.user || c.userInfo || {};
+return commentItem(
+commentAuthorOf(user, c.authorName || c.author_name || c.userName || c.user_name || c.nickname || c.name || ''),
+c.content || c.text || c.comment || '',
+c.likeCount?? c.likedCount?? c.like_count?? c.likes?? c.digg_count,
+c.timestamp?? c.time?? c.createTime?? c.created_at?? c.create_time,
+c.authorHeadUrl || c.headUrl || c.avatar || c.authorAvatar || user.headUrl || user.avatar || user.profile_pic_url
+);
+}));
+}
+// Instagram v2：data.items[]（或 data.data.items[]），user.username，comment_like_count，created_at
+function normalizeInstagramComments(data) {
+const list = firstArrayOf(data, ['items', 'comments']);
+return finalizeComments(list.map(c => {
+if (!c || typeof c!== 'object') return null;
+const user = c.user || {};
+return commentItem(
+commentAuthorOf(user),
+c.text || '',
+c.comment_like_count?? c.like_count?? c.likes,
+c.created_at_utc?? c.created_at,
+user.profile_pic_url || user.avatar || c.avatar
+);
+}));
+}
+// YouTube web_v2 need_format：data.comments[]，content / like_count(字符串) / published_time / author.display_name
+function normalizeYoutubeComments(data) {
+const list = firstArrayOf(data, ['comments']);
+return finalizeComments(list.map(c => {
+if (!c || typeof c!== 'object') return null;
+const author = c.author || {};
+return commentItem(
+typeof author === 'string'? author: (author.display_name || author.name || author.channel_name || ''),
+c.content || c.text || '',
+c.like_count?? c.likes,
+c.published_time || c.created_at,
+(author && typeof author === 'object')? (author.avatar_url || author.avatar_thumbnails): c.avatar
+);
+}));
+}
+// X web：timeline 指令里深挖 tweet 对象（legacy.full_text + core.user_results），排除原帖；
+function collectXTweets(node, out, depth) {
+if (!node || (depth || 0) > 12 || out.length >= 200) return;
+if (Array.isArray(node)) { for (const n of node) collectXTweets(n, out, (depth || 0) + 1); return;}
+if (typeof node!== 'object') return;
+const legacy = node.legacy;
+if (legacy && typeof legacy === 'object' && typeof legacy.full_text === 'string') {
+const userLegacy = node.core && node.core.user_results && node.core.user_results.result && node.core.user_results.result.legacy;
+out.push({
+id: String(legacy.id_str || node.rest_id || ''),
+text: legacy.full_text,
+likes: legacy.favorite_count,
+time: legacy.created_at,
+author: userLegacy? (userLegacy.name || userLegacy.screen_name || ''): '',
+avatar: userLegacy? userLegacy.profile_image_url_https: '',
+});
+return; // 不再往推文内部挖，避免引用推文混入
+}
+if (typeof node.full_text === 'string' || (typeof node.text === 'string' && (node.user || node.author))) {
+const user = node.user || node.author || {};
+out.push({
+id: String(node.id_str || node.id || ''),
+text: node.full_text || node.text || '',
+likes: node.favorite_count?? node.like_count?? node.likes,
+time: node.created_at,
+author: commentAuthorOf(user, node.author_name || ''),
+avatar: (user && typeof user === 'object')? (user.profile_image_url_https || user.profile_image_url || user.avatar): node.avatar,
+});
+return;
+}
+for (const v of Object.values(node)) collectXTweets(v, out, (depth || 0) + 1);
+}
+function normalizeXComments(data, tweetId) {
+const tweets = [];
+collectXTweets(data, tweets, 0);
+const original = tweets.find(t => t.id && t.id === String(tweetId)) || null;
+const comments = finalizeComments(tweets.filter(t =>!t.id || t.id!== String(tweetId)).map(t => commentItem(t.author, t.text, t.likes, t.time, t.avatar)));
+return { comments, original};
+}
+
+// 解析缓存里现成的帖子文案（买家刚存过媒体时命中，零成本补标题/作者）
+async function commentPostFromParseCache(url, platform) {
+try {
+const keys = [parseCacheKey(url, '', platform)];
+if (platform === 'youtube') keys.push(parseCacheKey(url, '1080', platform));
+for (const k of keys) {
+const hit = await parseCacheGet(k).catch(() => null);
+if (hit && hit.text && (hit.text.title || hit.text.body || hit.text.author)) {
+return { title: capStr(toPlain(hit.text.title || hit.text.body || ''), 500), author: capStr(toPlain(hit.text.author || ''), 200)};
+}
+}
+} catch {}
+return { title: '', author: ''};
+}
+function commentAuthorFromUrl(platform, url) {
+let m = null;
+if (platform === 'tiktok' || platform === 'instagram' || platform === 'youtube') m = String(url).match(/\/@([^/?#]+)/);
+else if (platform === 'x') m = String(url).match(/(?:x|twitter)\.com\/([^/?#]+)\/status/i);
+if (!m) return '';
+try { return capStr(decodeURIComponent(m[1]), 200);} catch { return capStr(m[1], 200);}
+}
+
+// 短链抽不到 ID 时的详情补取：只换 ID + 标题/作者，失败抛错由上层净化
+async function commentDetailFallback(platform, url) {
+if (platform === 'douyin') {
+const data = await tikhub('/api/v1/douyin/web/fetch_one_video_by_share_url?share_url=' + encodeURIComponent(url));
+const aw = (data && (data.aweme_detail || (data.data && data.data.aweme_detail))) || deepFindWhere(data, o => o && typeof o === 'object' && o.aweme_id && (o.desc || o.video || o.image_post_info));
+if (!aw ||!aw.aweme_id) throw new Error('抖音详情未返回作品ID');
+return { id: String(aw.aweme_id), title: capStr(toPlain(aw.desc || ''), 500), author: commentAuthorOf(aw.author || {})};
+}
+if (platform === 'tiktok') {
+const data = await tikhub('/api/v1/tiktok/app/v3/fetch_one_video_by_share_url?share_url=' + encodeURIComponent(url));
+const aw = (data && (data.aweme_detail || (data.data && data.data.aweme_detail))) || deepFindWhere(data, o => o && typeof o === 'object' && o.aweme_id && (o.desc || o.video || o.image_post_info));
+if (!aw ||!aw.aweme_id) throw new Error('TikTok详情未返回作品ID');
+return { id: String(aw.aweme_id), title: capStr(toPlain(aw.desc || ''), 500), author: commentAuthorOf(aw.author || {})};
+}
+if (platform === 'kuaishou') {
+const data = await tikhub('/api/v1/kuaishou/web/fetch_one_video_by_url?url=' + encodeURIComponent(url));
+const photo = (data && (data.photo || (data.data && data.data.photo))) || deepFindWhere(data, o => o && typeof o === 'object' && (o.photoId || o.photo_id) && (o.caption || o.userName || o.manifest || o.mainMvUrls));
+const id = photo && (photo.photoId || photo.photo_id || photo.id);
+if (!id) throw new Error('快手详情未返回作品ID');
+return { id: String(id), title: capStr(toPlain(photo.caption || photo.description || ''), 500), author: commentAuthorOf(photo, photo.userName || photo.user_name || '')};
+}
+if (platform === 'bilibili') {
+const data = await tikhub('/api/v1/bilibili/web/fetch_one_video_v3?url=' + encodeURIComponent(url));
+const dd = (data && (data.data || data)) || {};
+const bvid = dd.bvid || deepFind(data, 'bvid');
+if (!bvid) throw new Error('B站详情未返回BV号');
+const owner = (dd.owner && typeof dd.owner === 'object')? dd.owner: (deepFind(dd, 'owner') || {});
+return { id: String(bvid), title: capStr(toPlain(dd.title || ''), 500), author: commentAuthorOf(owner || {})};
+}
+throw new Error('该平台无详情补取');
+}
+
+// 各平台帖子 ID 抽取；返回 { id, kind}，kind 区分微博视频对象等特殊形态
+function commentPostIdOf(platform, url) {
+const u = String(url || '');
+let m = null;
+if (platform === 'douyin' || platform === 'tiktok') {
+m = u.match(/\/(?:video|note|share\/video|share\/note)\/(\d{10,})/) || u.match(/[?&](?:modal_id|aweme_id|item_id|video_id)=(\d{10,})/);
+return m? { id: m[1], kind: 'aweme'}: null;
+}
+if (platform === 'bilibili') {
+m = u.match(/BV[0-9A-Za-z]{10}/);
+if (m) return { id: m[0], kind: 'bv'};
+m = u.match(/\/video\/av(\d+)/i) || u.match(/[?&]aid=(\d+)/);
+return m? { id: m[1], kind: 'av'}: null;
+}
+if (platform === 'weibo') {
+m = u.match(/\/tv\/show\/([0-9A-Za-z]+(?::[0-9A-Za-z]+)?)/);
+if (m) return { id: m[1].includes(':')? m[1]: '1034:' + m[1], kind: 'video_oid'};
+m = u.match(/\/(?:status|statuses|detail)\/([0-9A-Za-z]+)/) || u.match(/weibo\.(?:com|cn)\/\d+\/([0-9A-Za-z]+)/);
+if (m &&!/^(detail|status|statuses|video|tv|hot|search|discover|home)$/i.test(m[1])) return { id: m[1], kind: 'status'};
+return null;
+}
+if (platform === 'kuaishou') {
+m = u.match(/\/(?:short-video|photo|video)\/([0-9A-Za-z_-]{6,})/) || u.match(/[?&](?:photoId|photo_id|shareObjectId)=([0-9A-Za-z_-]{6,})/);
+return m? { id: m[1], kind: 'photo'}: null;
+}
+if (platform === 'instagram') {
+m = u.match(/\/(?:p|reel|reels|tv)\/([A-Za-z0-9_-]+)/);
+return m? { id: m[1], kind: 'code'}: { id: u, kind: 'url'};
+}
+if (platform === 'youtube') {
+m = u.match(/[?&]v=([A-Za-z0-9_-]{11})/) || u.match(/youtu\.be\/([A-Za-z0-9_-]{11})/) || u.match(/\/(?:shorts|live|embed)\/([A-Za-z0-9_-]{11})/);
+return m? { id: m[1], kind: 'video'}: null;
+}
+if (platform === 'x') {
+m = u.match(/\/status(?:es)?\/(\d{5,})/);
+return m? { id: m[1], kind: 'tweet'}: null;
+}
+return null;
+}
+
+async function fetchHotComments(platform, rawUrl) {
+const inputUrl = commentUrlOf(rawUrl);
+if (!inputUrl) { const e = new Error('链接格式不对'); e.buyer = '链接格式不对，请粘贴完整的分享链接'; throw e;}
+if (!COMMENT_PLATFORMS.has(platform)) { const e = new Error('unsupported comments platform: ' + platform); e.buyer = '这个平台的评论暂时存不了，换个平台试试'; throw e;}
+
+let url = inputUrl;
+let postRef = commentPostIdOf(platform, url);
+// 短链/无 ID：先免费跟随跳转再抽一次
+if (!postRef || postRef.kind === 'url') {
+const resolved = await commentResolveUrl(url);
+if (resolved && resolved!== url) {
+const ref2 = commentPostIdOf(platform, resolved);
+if (ref2 && ref2.kind!== 'url') { url = resolved; postRef = ref2;}
+else if (platform === 'instagram') url = resolved;
+}
+}
+
+const urlKey = commentCacheKey(platform, commentIdentityOf(inputUrl));
+let idKey = postRef? commentCacheKey(platform, postRef.kind + ':' + postRef.id): '';
+// 缓存先行：ID 键优先，其次原始链接键（短链别名）
+for (const key of [idKey, urlKey]) {
+if (!key) continue;
+const hit = await commentCacheGet(key);
+if (hit) { ledgerMarkCacheHit(); return hit;}
+}
+
+let detailMeta = { title: '', author: ''};
+if (!postRef || postRef.kind === 'url') {
+if (platform === 'instagram') {
+postRef = { id: url, kind: 'url'};
+} else if (['douyin', 'tiktok', 'kuaishou', 'bilibili'].includes(platform)) {
+const d = await commentDetailFallback(platform, url);
+postRef = { id: d.id, kind: platform === 'bilibili'? 'bv': platform === 'kuaishou'? 'photo': 'aweme'};
+detailMeta = { title: d.title || '', author: d.author || ''};
+idKey = commentCacheKey(platform, postRef.kind + ':' + postRef.id);
+const hit = await commentCacheGet(idKey);
+if (hit) { ledgerMarkCacheHit(); commentCacheSet(urlKey, hit); return hit;}
+} else {
+const e = new Error('链接里没找到帖子ID: ' + platform); e.buyer = '链接格式不对，请粘贴完整的分享链接'; throw e;
+}
+}
+
+const cachedPost = await commentPostFromParseCache(inputUrl, platform);
+let title = detailMeta.title || cachedPost.title || '';
+let author = detailMeta.author || cachedPost.author || '';
+let comments = [];
+
+if (platform === 'douyin') {
+const data = await tikhub('/api/v1/douyin/app/v3/fetch_video_comments?aweme_id=' + encodeURIComponent(postRef.id) + '&cursor=0&count=20');
+comments = normalizeAwemeComments(data);
+} else if (platform === 'tiktok') {
+const data = await tikhub('/api/v1/tiktok/app/v3/fetch_video_comments?aweme_id=' + encodeURIComponent(postRef.id) + '&cursor=0&count=20');
+comments = normalizeAwemeComments(data);
+} else if (platform === 'bilibili') {
+const q = postRef.kind === 'av'? 'av_id=' + encodeURIComponent(postRef.id): 'bv_id=' + encodeURIComponent(postRef.id);
+const data = await tikhub('/api/v1/bilibili/app/fetch_video_comments?' + q + '&mode=3&next_offset=1');
+comments = normalizeBilibiliComments(data);
+if (!author) {
+const upper = data && (data.upper || (data.data && data.data.upper));
+if (upper && typeof upper === 'object') author = commentAuthorOf(upper);
+}
+} else if (platform === 'weibo') {
+if (postRef.kind === 'video_oid') {
+const data = await tikhub('/api/v1/weibo/web_v2/fetch_video_comments?oid=' + encodeURIComponent(postRef.id) + '&count=20&max_id=');
+comments = normalizeWeiboComments(data);
+} else {
+const data = await tikhub('/api/v1/weibo/app/fetch_status_comments?status_id=' + encodeURIComponent(postRef.id) + '&sort_type=0');
+comments = normalizeWeiboComments(data);
+const pageData = data && (data.pageData || (data.data && data.data.pageData));
+if (pageData && typeof pageData === 'object') {
+if (!title) title = capStr(htmlToText(pageData.text || pageData.title || ''), 500);
+if (!author && pageData.user) author = commentAuthorOf(pageData.user);
+}
+}
+} else if (platform === 'kuaishou') {
+const data = await tikhub('/api/v1/kuaishou/app/fetch_video_comment?photo_id=' + encodeURIComponent(postRef.id));
+comments = normalizeKuaishouComments(data);
+} else if (platform === 'instagram') {
+const data = await tikhub('/api/v1/instagram/v2/fetch_post_comments?code_or_url=' + encodeURIComponent(postRef.id) + '&sort_by=popular');
+comments = normalizeInstagramComments(data);
+const caption = deepFind(data, 'caption');
+if (caption && typeof caption === 'object') {
+if (!title && typeof caption.text === 'string') title = capStr(toPlain(caption.text), 500);
+if (!author && caption.user) author = commentAuthorOf(caption.user);
+}
+} else if (platform === 'youtube') {
+const data = await tikhub('/api/v1/youtube/web_v2/get_video_comments?video_id=' + encodeURIComponent(postRef.id) + '&sort_by=top&need_format=true');
+comments = normalizeYoutubeComments(data);
+} else if (platform === 'x') {
+const data = await tikhub('/api/v1/twitter/web/fetch_post_comments?tweet_id=' + encodeURIComponent(postRef.id));
+const r = normalizeXComments(data, postRef.id);
+comments = r.comments;
+if (r.original) {
+if (!title) title = capStr(toPlain(r.original.text || ''), 500);
+if (!author) author = r.original.author || '';
+}
+}
+
+if (!author) author = commentAuthorFromUrl(platform, url) || '';
+const result = {
+platform,
+post: { title: capStr(toPlain(title), 500), author: capStr(toPlain(author), 200), url: inputUrl},
+comments,
+};
+if (comments.length) {
+if (idKey) commentCacheSet(idKey, result);
+if (urlKey!== idKey) commentCacheSet(urlKey, result);
+}
+return result;
+}
+
 
 // ===== 视频多档位（variants）：只用详情里已有的多档地址，单档平台不造假档位 =====
 // 档位标签：有高度用高度（如 1080P），没有就从档位名里找数字兜底
@@ -6481,12 +7117,17 @@ const server = http.createServer(async (req, res) => {
       const ctier = normTier(v.card.tier), cchan = channelOfUrl(purl);
       if (ctier === 'cn' && cchan === 'global') { recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: false, ms: Date.now() - parseT0, error: '该链接是海外平台，国内版不包含海外保存；升级通用版即可使用，可联系卖家补差价换卡' }); return json(res, 403, { ok: false, error: '该链接是海外平台，国内版不包含海外保存；升级通用版即可使用，可联系卖家补差价换卡' }); }
       if (ctier === 'global' && cchan === 'cn') { recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: false, ms: Date.now() - parseT0, error: '该链接是国内平台，海外版不包含国内保存；升级通用版即可使用，可联系卖家补差价换卡' }); return json(res, 403, { ok: false, error: '该链接是国内平台，海外版不包含国内保存；升级通用版即可使用，可联系卖家补差价换卡' }); }
-      const ledCtx = { calls: [], cacheHit: false };
+      // 成本封顶（ytfix32）：每日请求上限（门禁后计数）；超限回风控口径，绝不提我方上限
+      const capDaily = await capDailyCheck(v.card);
+      if (!capDaily.ok) { recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: false, ms: Date.now() - parseT0, error: CAP_DAILY_MSG }); ledgerEmit({ kind: 'parse', capOnly: 'daily', url: purl, card: pCard, platform: pPlat, tier: ctier, ok: false, ms: Date.now() - parseT0, calls: [] }); return json(res, 429, { ok: false, error: CAP_DAILY_MSG }); }
+      const cap = await capBegin(v.card);
+      const ledCtx = { calls: [], cacheHit: false, cap };
       try {
         const r = await ledgerAls.run(ledCtx, () => parseMediaCached(String(b.url || ''), String(b.farmat || ''), pPlat));
+        await capCommit(cap);
         v.card.useCount++; v.card.lastUsedAt = new Date().toISOString(); saveData(data);
         recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: true, ms: Date.now() - parseT0 });
-        ledgerEmit({ url: String(b.url || ''), card: pCard, platform: pPlat, tier: ctier, ok: true, ms: Date.now() - parseT0, calls: ledCtx.calls, cacheHit: ledCtx.cacheHit });
+        ledgerEmit({ url: String(b.url || ''), card: pCard, platform: pPlat, tier: ctier, ok: true, ms: Date.now() - parseT0, calls: ledCtx.calls, cacheHit: ledCtx.cacheHit, capBudgetBlocked: cap.blockedPaid });
         const resp = { ok: true, media: r.media, platform: pPlat, daysLeft: daysLeftOf(v.card), expiresAt: v.card.expiresAt };
         if (r.text) resp.text = r.text; // 帖子正文（备忘录备份用）：没正文就不带这个字段，老版指令无感
         return json(res, 200, resp);
@@ -6498,19 +7139,91 @@ const server = http.createServer(async (req, res) => {
           const fu = String(b.url || '').trim();
           if (/^https?:\/\//i.test(fu)) {
             normalizeData();
-            data.parseFailures.push({ at: new Date().toISOString(), platform: platformOf(fu).id, url: fu.slice(0, 500), error: String(e.message || e).slice(0, 200), card: String(v.card.key || '').slice(-4) });
+            data.parseFailures.push({ at: new Date().toISOString(), platform: platformOf(fu).id, url: fu.slice(0, 500), error: (e && e.capBlocked) ? '月付费预算已用完（封顶拦截）' : String(e.message || e).slice(0, 200), card: String(v.card.key || '').slice(-4) });
             if (data.parseFailures.length > 200) data.parseFailures = data.parseFailures.slice(-200);
             saveData(data);
             loggedPf = true;
           }
         } catch {}
+        await capCommit(cap);
         recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: false, ms: Date.now() - parseT0, error: String(e.message || e), logged: loggedPf });
-        ledgerEmit({ url: String(b.url || ''), card: pCard, platform: pPlat, tier: ctier, ok: false, ms: Date.now() - parseT0, calls: ledCtx.calls, cacheHit: false });
+        ledgerEmit({ url: String(b.url || ''), card: pCard, platform: pPlat, tier: ctier, ok: false, ms: Date.now() - parseT0, calls: ledCtx.calls, cacheHit: false, capBudgetBlocked: cap.blockedPaid });
         // 买家只看净化后的文案（Jn 定 2026-12-09：对内细节——通道名、上游原始报错——绝不外露）；完整原文已在上面记进 parseFailures/usage 供后台诊断。
         const rawErr = String(e.message || e);
         const buyerErr = /暂不支持小红书/.test(rawErr) ? '暂不支持小红书链接'
           : /链接格式不对/.test(rawErr) ? '链接格式不对，请粘贴完整的分享链接'
           : '这个链接暂时没解析成功，可能是平台拦截或系统繁忙，请稍后重试，或换一条分享链接';
+        return json(res, 422, { ok: false, error: buyerErr });
+      }
+    }
+    if (req.method === 'POST' && u.pathname === '/api/comments') {
+      // 热门评论（ytfix31）：门禁与 /api/parse 完全同序——验卡/激活 → 小红书拒绝 → 档位拦截 → 才调通道。
+      // 响应带 latestVer/updateNote/updateUrl/tier 等更新门字段，与 /api/check 口径一致；
+      // 买家只看净化文案，上游原始报错只进后台失败记录与账本。
+      const commentsT0 = Date.now();
+      const b = await readBody(req);
+      const cIp = clientIpOf(req), cModel = typeof b.model === 'string' ? b.model : '', cOs = typeof b.os === 'string' ? b.os : '';
+      const v = validateCard(b, cIp);
+      const rawUrl = String(b.url || '');
+      const inputUrl = commentUrlOf(rawUrl);
+      const pPlat = inputUrl ? platformOf(inputUrl).id : '';
+      const pCard = v.card ? v.card.key : String(b.card || '');
+      const pDev = b.deviceId || (v.card && v.card.deviceId) || '';
+      if (v.card) touchCardMeta(v.card, { ip: cIp, model: cModel, os: cOs });
+      if (v.error) { recordUsage({ kind: 'comments', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: false, ms: Date.now() - commentsT0, error: v.error }); return json(res, v.code, { ok: false, error: v.error, daysLeft: v.daysLeft ?? null }); }
+      if (!v.card.activatedAt) { recordUsage({ kind: 'comments', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: false, ms: Date.now() - commentsT0, error: '卡密尚未激活，请先激活' }); return json(res, 403, { ok: false, error: '卡密尚未激活，请先激活' }); }
+      if (/xiaohongshu\.com|xhslink\.com|xhslink\.cn|rednote\.com/i.test(rawUrl)) { recordUsage({ kind: 'comments', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: 'xiaohongshu', ok: false, ms: Date.now() - commentsT0, error: '暂不支持小红书链接' }); return json(res, 422, { ok: false, error: '暂不支持小红书链接' }); }
+      if (!inputUrl) { recordUsage({ kind: 'comments', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: false, ms: Date.now() - commentsT0, error: '链接格式不对' }); return json(res, 422, { ok: false, error: '链接格式不对，请粘贴完整的分享链接' }); }
+      const ctier = normTier(v.card.tier);
+      const CN_COMMENT_PLATFORMS = new Set(['douyin', 'kuaishou', 'bilibili', 'weibo', 'xigua', 'toutiao', 'pipixia', 'zhihu', 'wechatmp']);
+      const cchan = CN_COMMENT_PLATFORMS.has(pPlat) ? 'cn' : (pPlat && pPlat !== 'other' ? 'global' : channelOfUrl(inputUrl));
+      if (ctier === 'cn' && cchan === 'global') { recordUsage({ kind: 'comments', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: false, ms: Date.now() - commentsT0, error: '该链接是海外平台，国内版不包含海外保存；升级通用版即可使用，可联系卖家补差价换卡' }); return json(res, 403, { ok: false, error: '该链接是海外平台，国内版不包含海外保存；升级通用版即可使用，可联系卖家补差价换卡' }); }
+      if (ctier === 'global' && cchan === 'cn') { recordUsage({ kind: 'comments', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: false, ms: Date.now() - commentsT0, error: '该链接是国内平台，海外版不包含国内保存；升级通用版即可使用，可联系卖家补差价换卡' }); return json(res, 403, { ok: false, error: '该链接是国内平台，海外版不包含国内保存；升级通用版即可使用，可联系卖家补差价换卡' }); }
+      const capDaily = await capDailyCheck(v.card);
+      if (!capDaily.ok) { recordUsage({ kind: 'comments', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: false, ms: Date.now() - commentsT0, error: CAP_DAILY_MSG }); ledgerEmit({ kind: 'comments', capOnly: 'daily', url: inputUrl, card: pCard, platform: pPlat, tier: ctier, ok: false, ms: Date.now() - commentsT0, calls: [] }); return json(res, 429, { ok: false, error: CAP_DAILY_MSG }); }
+      const cap = await capBegin(v.card);
+      const ledCtx = { calls: [], cacheHit: false, cap };
+      try {
+        const r = await ledgerAls.run(ledCtx, () => fetchHotComments(pPlat, inputUrl));
+        await capCommit(cap);
+        v.card.lastUsedAt = new Date().toISOString(); saveData(data);
+        recordUsage({ kind: 'comments', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: true, ms: Date.now() - commentsT0 });
+        ledgerEmit({ kind: 'comments', url: inputUrl, card: pCard, platform: pPlat, tier: ctier, ok: true, ms: Date.now() - commentsT0, calls: ledCtx.calls, cacheHit: ledCtx.cacheHit, capBudgetBlocked: cap.blockedPaid });
+        const resp = {
+          ok: true,
+          platform: r.platform,
+          post: r.post,
+          comments: r.comments,
+          daysLeft: daysLeftOf(v.card),
+          expiresAt: v.card.expiresAt,
+          latestVer: (data.appConfig && data.appConfig.latestVer) || 0,
+          updateNote: (data.appConfig && data.appConfig.updateNote) || '',
+          updateUrl: (data.appConfig && data.appConfig.updateUrl) || '',
+          tier: ctier,
+          tierLabel: tierLabel(v.card.tier),
+        };
+        if (!r.comments.length) resp.message = '这条帖子暂时没有可保存的热门评论';
+        return json(res, 200, resp);
+      } catch (e) {
+        const rawErr = String((e && e.message) || e);
+        const buyerErr = (e && e.buyer) ? String(e.buyer)
+          : /暂不支持小红书/.test(rawErr) ? '暂不支持小红书链接'
+          : /链接格式不对/.test(rawErr) ? '链接格式不对，请粘贴完整的分享链接'
+          : '这个平台的评论暂时没存成功，可能是平台拦截或系统繁忙，请稍后重试，或换一条分享链接';
+        let loggedPf = false;
+        // 不支持平台/链接格式类是产品范围问题，不进失败流；真正的通道失败才记，供后台诊断
+        if (!/unsupported comments platform|链接格式不对|没找到帖子ID/.test(rawErr)) {
+          try {
+            normalizeData();
+            data.parseFailures.push({ at: new Date().toISOString(), platform: pPlat, url: inputUrl.slice(0, 500), error: ((e && e.capBlocked) ? '热门评论: 月付费预算已用完（封顶拦截）' : ('热门评论: ' + rawErr)).slice(0, 200), card: String(v.card.key || '').slice(-4), source: 'comments' });
+            if (data.parseFailures.length > 200) data.parseFailures = data.parseFailures.slice(-200);
+            saveData(data);
+            loggedPf = true;
+          } catch {}
+        }
+        await capCommit(cap);
+        recordUsage({ kind: 'comments', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: false, ms: Date.now() - commentsT0, error: rawErr, logged: loggedPf });
+        ledgerEmit({ kind: 'comments', url: inputUrl, card: pCard, platform: pPlat, tier: ctier, ok: false, ms: Date.now() - commentsT0, calls: ledCtx.calls, cacheHit: false, capBudgetBlocked: cap.blockedPaid });
         return json(res, 422, { ok: false, error: buyerErr });
       }
     }
@@ -6666,7 +7379,7 @@ const server = http.createServer(async (req, res) => {
         normalizeData();
         if (req.method === 'GET') return json(res, 200, { ok: true, config: data.appConfig });
         if (req.method === 'POST') {
-          data.appConfig = { latestVer: Math.max(0, parseInt(b.latestVer) || 0), updateNote: String(b.updateNote || '').slice(0, 1000), updateUrl: String(b.updateUrl || '').slice(0, 500), saverPlanExpiry: b.saverPlanExpiry === undefined ? (data.appConfig.saverPlanExpiry || '') : (/^\d{4}-\d{2}-\d{2}$/.test(String(b.saverPlanExpiry || '')) ? String(b.saverPlanExpiry) : '') };
+          data.appConfig = { latestVer: Math.max(0, parseInt(b.latestVer) || 0), updateNote: String(b.updateNote || '').slice(0, 1000), updateUrl: String(b.updateUrl || '').slice(0, 500), saverPlanExpiry: b.saverPlanExpiry === undefined ? (data.appConfig.saverPlanExpiry || '') : (/^\d{4}-\d{2}-\d{2}$/.test(String(b.saverPlanExpiry || '')) ? String(b.saverPlanExpiry) : ''), monthlyPaidBudgetYuan: (typeof b.monthlyPaidBudgetYuan === 'number' && Number.isFinite(b.monthlyPaidBudgetYuan) && b.monthlyPaidBudgetYuan >= 0) ? b.monthlyPaidBudgetYuan : (typeof data.appConfig.monthlyPaidBudgetYuan === 'number' ? data.appConfig.monthlyPaidBudgetYuan : 1), dailyCap: (typeof b.dailyCap === 'number' && Number.isFinite(b.dailyCap) && b.dailyCap >= 0) ? Math.floor(b.dailyCap) : (typeof data.appConfig.dailyCap === 'number' ? data.appConfig.dailyCap : 200) };
           saveData(data);
           return json(res, 200, { ok: true, config: data.appConfig });
         }
