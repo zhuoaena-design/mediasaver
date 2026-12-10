@@ -577,7 +577,8 @@ function capCfg() {
   return { budget, daily };
 }
 function capExempt(card) {
-  const n = String((card && card.note) || '');
+  // ytfix39: test-note card exempts BOTH monthly budget and daily cap (capDailyCheck + capBegin/capPaidGuard/capCommit)
+  const n = String((card && card.note) || '').trim();
   return n.includes('测试') || /test/i.test(n);
 }
 function capMonthStr(ts) { return ledgerDayStr(ts).slice(0, 7); }
@@ -6083,9 +6084,10 @@ async function api(u,o={}){const r=await fetch(u,{headers:{'Content-Type':'appli
 async function login(){const d=await api('/api/admin/login',{method:'POST',body:JSON.stringify({password:pw.value})});if(d.ok){loginBox.style.display='none';main.style.display='block';refresh();loadPlats();loadCfg();loadOrders(true);loadClaims();startOrdPoll();loadStats();startStatsPoll();loadDash();startDashPoll()}else alert(d.error||'口令错误')}
 async function loadCfg(){const d=await api('/api/admin/app-config');if(d.ok&&d.config){cfgVer.value=d.config.latestVer||0;cfgUrl.value=d.config.updateUrl||'';cfgNote.value=d.config.updateNote||'';cfgSaverExp.value=d.config.saverPlanExpiry||''}}
 async function saveCfg(){const d=await api('/api/admin/app-config',{method:'POST',body:JSON.stringify({latestVer:+cfgVer.value||0,updateUrl:cfgUrl.value.trim(),updateNote:cfgNote.value,saverPlanExpiry:cfgSaverExp.value})});cfgTip.textContent=d.ok?'已保存 ✅ 买家下次运行旧版就会看到更新提示':'保存失败';if(d.ok)setTimeout(()=>cfgTip.textContent='',4000)}
-async function refresh(){const d=await api('/api/admin/cards');list.innerHTML='<div class="tscroll"><table style="min-width:900px"><tr><th>卡密</th><th>档位</th><th>备注</th><th>状态</th><th>激活</th><th>到期</th><th>剩余</th><th>次数</th><th>操作</th></tr>'+d.cards.map(c=>'<tr><td>'+c.key+'</td><td>'+({cn:'国内版',global:'海外版'}[c.tier]||'通用版')+'</td><td>'+(c.note||'')+'</td><td>'+(c.status==='revoked'?'已作废':!c.activatedAt?'未激活':(c.daysLeft===0?'已过期':'使用中'))+(c.shareSuspect?' <span style=\"color:#E53917;font-weight:700\">⚠️疑似分享</span>':'')+'</td><td>'+(c.activatedAt||'-')+'</td><td>'+(c.expiresAt||'-')+'</td><td>'+(c.daysLeft==null?'-':c.daysLeft+'天')+'</td><td>'+c.useCount+'</td><td><button onclick="rev(\\''+c.key+'\\')">'+(c.status==='revoked'?'恢复':'作废')+'</button>'+(c.activatedAt&&c.deviceId?' <button onclick="unb(\\''+c.key+'\\')">解绑</button>':'')+'</td></tr>').join('')+'</table></div>'}
+async function refresh(){const d=await api('/api/admin/cards');list.innerHTML='<div class="tscroll"><table style="min-width:900px"><tr><th>卡密</th><th>档位</th><th>备注</th><th>状态</th><th>激活</th><th>到期</th><th>剩余</th><th>次数</th><th>操作</th></tr>'+d.cards.map(c=>'<tr><td>'+c.key+'</td><td>'+({cn:'国内版',global:'海外版'}[c.tier]||'通用版')+'</td><td>'+(c.note||'')+' <button onclick="editNote(\\''+c.key+'\\',\\''+encodeURIComponent(c.note||'')+'\\')">改</button></td><td>'+(c.status==='revoked'?'已作废':!c.activatedAt?'未激活':(c.daysLeft===0?'已过期':'使用中'))+(c.shareSuspect?' <span style=\"color:#E53917;font-weight:700\">⚠️疑似分享</span>':'')+'</td><td>'+(c.activatedAt||'-')+'</td><td>'+(c.expiresAt||'-')+'</td><td>'+(c.daysLeft==null?'-':c.daysLeft+'天')+'</td><td>'+c.useCount+'</td><td><button onclick="rev(\\''+c.key+'\\')">'+(c.status==='revoked'?'恢复':'作废')+'</button>'+(c.activatedAt&&c.deviceId?' <button onclick="unb(\\''+c.key+'\\')">解绑</button>':'')+'</td></tr>').join('')+'</table></div>'}
 async function gen(){const d=await api('/api/admin/generate',{method:'POST',body:JSON.stringify({count:+n.value,note:note.value,tier:genTier.value})});newKeys.textContent=d.keys.join('\\n');refresh()}
 async function rev(k){await api('/api/admin/revoke',{method:'POST',body:JSON.stringify({key:k})});refresh()}
+async function editNote(k,enc){const v=prompt('修改备注（备注含测试或 test 豁免封顶）',decodeURIComponent(enc||''));if(v===null)return;await api('/api/admin/card-note',{method:'POST',body:JSON.stringify({key:k,note:v})});refresh()}
 async function unb(k){if(!confirm('解绑这张卡的设备？解绑后买家可在任意设备上重新激活，到期日不变。'))return;await api('/api/admin/unbind',{method:'POST',body:JSON.stringify({key:k})});refresh()}
 async function exp(){const d=await api('/api/admin/export');const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(d,null,2)],{type:'application/json'}));a.download='media-saver-backup.json';a.click()}
 function impF(i){const f=i.files[0];f.text().then(async t=>{await api('/api/admin/import',{method:'POST',body:t});alert('导入完成，请用原口令重新登录');location.reload()})}
@@ -7796,6 +7798,7 @@ const server = http.createServer(async (req, res) => {
       }
       if (u.pathname === '/api/admin/revoke') { const c = findCard(b.key); if (c) { c.status = c.status === 'revoked' ? 'active' : 'revoked'; saveData(data); } return json(res, 200, { ok: true }); }
       if (u.pathname === '/api/admin/unbind') { const c = findCard(b.key); if (c) { c.deviceId = null; c.prevDeviceId = null; c.shareSuspect = false; c.deviceRotatedAt = 0; c.lastCurrentIp = null; saveData(data); } return json(res, 200, { ok: true }); }
+      if (u.pathname === '/api/admin/card-note') { const c = findCard(b.key); if (!c) return json(res, 404, { ok: false, error: 'card not found' }); c.note = String(b.note || '').slice(0, 200); saveData(data); return json(res, 200, { ok: true, note: c.note, capExempt: capExempt(c) }); }
       if (u.pathname === '/api/admin/test-parse') {
         // 平台状态页的实测：不查卡，直接跑一遍真实解析，结果记进 platformStatus 存云端
         normalizeData();
