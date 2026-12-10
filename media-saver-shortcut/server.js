@@ -238,6 +238,8 @@ const TIKHUB_PRICE_USD = {
   '/api/v1/bilibili/web/fetch_one_video_v3': 0.001,
   '/api/v1/weibo/app/fetch_status_comments': 0.001,
   '/api/v1/weibo/web_v2/fetch_video_comments': 0.001,
+  '/api/v1/weibo/web_v2/fetch_post_comments': 0.001,
+  '/api/v1/instagram/v3/get_post_comments': 0.008,
   '/api/v1/kuaishou/app/fetch_video_comment': 0.001,
   '/api/v1/kuaishou/web/fetch_one_video_by_url': 0.002,
   '/api/v1/tiktok/app/v3/fetch_video_comments': 0.001,
@@ -2204,24 +2206,52 @@ member.avatar || c.avatar
 );
 }));
 }
-// 微博 app：data.items[].data；web_v2：data[]。user.screen_name，text/text_raw，like_counts，created_at
+// 深挖评论形对象（ytfix33）：上游形状与预期不一时兜底——递归找带 text+user 的对象，
+// 排除帖子本体（pageData/caption 类带长正文但无 like_counts 的不算评论靠 like 字段区分太脆，
+// 这里要求对象同时有 user 且有 like 类字段或 floor_number/created_at 之一）。
+function collectCommentLike(node, out, depth) {
+if (!node || (depth || 0) > 8 || out.length >= 200) return;
+if (Array.isArray(node)) { for (const n of node) collectCommentLike(n, out, (depth || 0) + 1); return; }
+if (typeof node !== 'object') return;
+const c = (node.node && typeof node.node === 'object') ? node.node : node;
+const text = typeof c.text === 'string' ? c.text : (typeof c.text_raw === 'string' ? c.text_raw : '');
+const hasUser = !!(c.user && typeof c.user === 'object');
+const hasLike = c.like_counts !== undefined || c.like_count !== undefined || c.comment_like_count !== undefined || c.likes !== undefined || c.digg_count !== undefined;
+if (text && hasUser && (hasLike || c.floor_number !== undefined) && !c.is_caption) { out.push(c); return; }
+for (const v of Object.values(node)) collectCommentLike(v, out, (depth || 0) + 1);
+}
+// 微博 app：data.items[].data；web_v2：data[] / data.comments[]。user.screen_name/name，text/text_raw，like_counts，created_at
+// ytfix33：app 通道线上对普通帖 422（与解析侧 app 不稳同源），fetchHotComments 已加 web_v2 兜底；
+// 这里再加深挖兜底，web_v2 形状未知时也能捞到评论形对象。
 function normalizeWeiboComments(data) {
 let list = [];
 if (Array.isArray(data)) list = data;
-else if (data && Array.isArray(data.items)) list = data.items.map(x => (x && x.data && typeof x.data === 'object')? x.data: x);
+else if (data && Array.isArray(data.items)) list = data.items.map(x => (x && x.data && typeof x.data === 'object') ? x.data : x);
 else if (data && Array.isArray(data.data)) list = data.data;
-else if (data && data.data && Array.isArray(data.data.items)) list = data.data.items.map(x => (x && x.data && typeof x.data === 'object')? x.data: x);
-return finalizeComments(list.map(c => {
-if (!c || typeof c!== 'object') return null;
-const user = c.user || {};
+else if (data && data.data && Array.isArray(data.data.items)) list = data.data.items.map(x => (x && x.data && typeof x.data === 'object') ? x.data : x);
+else if (data && Array.isArray(data.comments)) list = data.comments;
+else if (data && data.data && Array.isArray(data.data.comments)) list = data.data.comments;
+let out = finalizeComments(list.map(c => {
+if (!c || typeof c !== 'object') return null;
+const cc = (c.data && typeof c.data === 'object' && (c.data.text || c.data.text_raw)) ? c.data : c;
+const user = cc.user || {};
 return commentItem(
 commentAuthorOf(user),
-c.text_raw || c.text || '',
-c.like_counts?? c.like_count?? c.likes,
-c.created_at,
-user.profile_image_url || user.avatar_hd || user.avatar_large || user.avatar || c.avatar
+cc.text_raw || cc.text || '',
+cc.like_counts ?? cc.like_count ?? cc.likes,
+cc.created_at,
+user.profile_image_url || user.avatar_hd || user.avatar_large || user.avatar || cc.avatar
 );
 }));
+if (!out.length) {
+const deep = [];
+collectCommentLike(data, deep, 0);
+out = finalizeComments(deep.map(c => {
+const user = c.user || {};
+return commentItem(commentAuthorOf(user), c.text_raw || c.text || '', c.like_counts ?? c.like_count ?? c.likes, c.created_at, user.profile_image_url || user.avatar_hd || user.avatar_large || user.avatar || c.avatar);
+}));
+}
+return out;
 }
 // 快手：data.rootComments[]，字段名 app/web 不一，防御式全候选
 function normalizeKuaishouComments(data) {
@@ -2240,19 +2270,36 @@ c.authorHeadUrl || c.headUrl || c.avatar || c.authorAvatar || user.headUrl || us
 }));
 }
 // Instagram v2：data.items[]（或 data.data.items[]），user.username，comment_like_count，created_at
+// ytfix33：线上 Reel 样本 popular 返回 0 条——形状可能嵌 edges/node 或 comments 键，
+// 先按已知形状取，空则深挖评论形对象（排除 caption 本体）；fetchHotComments 另有 recent/v3 兜底链。
 function normalizeInstagramComments(data) {
-const list = firstArrayOf(data, ['items', 'comments']);
-return finalizeComments(list.map(c => {
-if (!c || typeof c!== 'object') return null;
-const user = c.user || {};
+let list = firstArrayOf(data, ['items', 'comments']);
+if (!list.length && data && typeof data === 'object') {
+const edges = (data.edges && Array.isArray(data.edges)) ? data.edges
+: (data.data && Array.isArray(data.data.edges)) ? data.data.edges
+: (data.comments && Array.isArray(data.comments.edges)) ? data.comments.edges : null;
+if (edges) list = edges.map(e => (e && e.node && typeof e.node === 'object') ? e.node : e);
+}
+const mapOne = c => {
+if (!c || typeof c !== 'object' || c.is_caption) return null;
+const cc = (c.node && typeof c.node === 'object') ? c.node : c;
+const user = cc.user || cc.owner || {};
+const text = typeof cc.text === 'string' ? cc.text : (cc.text && typeof cc.text.text === 'string' ? cc.text.text : '');
 return commentItem(
 commentAuthorOf(user),
-c.text || '',
-c.comment_like_count?? c.like_count?? c.likes,
-c.created_at_utc?? c.created_at,
-user.profile_pic_url || user.avatar || c.avatar
+text,
+cc.comment_like_count ?? cc.like_count ?? cc.likes,
+cc.created_at_utc ?? cc.created_at,
+user.profile_pic_url || user.avatar || cc.avatar
 );
-}));
+};
+let out = finalizeComments(list.map(mapOne));
+if (!out.length) {
+const deep = [];
+collectCommentLike(data, deep, 0);
+out = finalizeComments(deep.map(mapOne));
+}
+return out;
 }
 // YouTube web_v2 need_format：data.comments[]，content / like_count(字符串) / published_time / author.display_name
 function normalizeYoutubeComments(data) {
@@ -2363,6 +2410,26 @@ return { id: String(bvid), title: capStr(toPlain(dd.title || ''), 500), author: 
 throw new Error('该平台无详情补取');
 }
 
+// 微博 mid（base62 短码，如 Qab1Cd2Ef）→ 数字 status_id：4 字符一组分段换算（官方算法）。
+// 纯数字原样返回；换算失败原样返回（上游也可能认 mid，交给兜底链）。
+function weiboStatusIdOf(raw) {
+const t = String(raw || '').trim();
+if (!t || /^\d+$/.test(t)) return t;
+if (!/^[0-9A-Za-z]{5,12}$/.test(t)) return t;
+const ALPHABET = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
+let out = '';
+let rest = t;
+while (rest.length > 4) {
+const chunk = rest.slice(-4);
+rest = rest.slice(0, -4);
+let n = 0;
+for (const ch of chunk) { const v = ALPHABET.indexOf(ch); if (v < 0) return t; n = n * 62 + v; }
+out = String(n).padStart(7, '0') + out;
+}
+let n = 0;
+for (const ch of rest) { const v = ALPHABET.indexOf(ch); if (v < 0) return t; n = n * 62 + v; }
+return String(n) + out;
+}
 // 各平台帖子 ID 抽取；返回 { id, kind}，kind 区分微博视频对象等特殊形态
 function commentPostIdOf(platform, url) {
 const u = String(url || '');
@@ -2378,10 +2445,12 @@ m = u.match(/\/video\/av(\d+)/i) || u.match(/[?&]aid=(\d+)/);
 return m? { id: m[1], kind: 'av'}: null;
 }
 if (platform === 'weibo') {
-m = u.match(/\/tv\/show\/([0-9A-Za-z]+(?::[0-9A-Za-z]+)?)/);
-if (m) return { id: m[1].includes(':')? m[1]: '1034:' + m[1], kind: 'video_oid'};
-m = u.match(/\/(?:status|statuses|detail)\/([0-9A-Za-z]+)/) || u.match(/weibo\.(?:com|cn)\/\d+\/([0-9A-Za-z]+)/);
-if (m &&!/^(detail|status|statuses|video|tv|hot|search|discover|home)$/i.test(m[1])) return { id: m[1], kind: 'status'};
+let uu = u;
+try { uu = decodeURIComponent(u); } catch {}
+m = uu.match(/\/tv\/show\/([0-9A-Za-z]+(?::[0-9A-Za-z]+)?)/);
+if (m) return { id: m[1].includes(':') ? m[1] : '1034:' + m[1], kind: 'video_oid'};
+m = uu.match(/\/(?:status|statuses|detail)\/([0-9A-Za-z]+)/) || uu.match(/weibo\.(?:com|cn)\/\d+\/([0-9A-Za-z]+)/) || uu.match(/[?&](?:id|status_id|mid)=([0-9A-Za-z]+)/);
+if (m && !/^(detail|status|statuses|video|tv|hot|search|discover|home)$/i.test(m[1])) return { id: weiboStatusIdOf(m[1]), kind: 'status'};
 return null;
 }
 if (platform === 'kuaishou') {
@@ -2465,29 +2534,60 @@ const upper = data && (data.upper || (data.data && data.data.upper));
 if (upper && typeof upper === 'object') author = commentAuthorOf(upper);
 }
 } else if (platform === 'weibo') {
+// ytfix33：app 通道线上对普通帖直接失败（422 净化），与解析侧 app 不稳同源——
+// app 失败/空 → web_v2 fetch_post_comments 兜底；video_oid 失败/空 → app status 兜底。
+// 封顶拦截（capBlocked）不兜底、不多花。两条都失败才抛（抛第一条的错，日志可查）。
+let firstErr = null; let anyOk = false;
+const tryWeibo = async (fn) => {
+try { const r = await fn(); anyOk = true; if (r && r.length) return r; if (!firstErr) firstErr = new Error('微博评论上游返回空'); return null; }
+catch (e) { if (e && e.capBlocked) throw e; if (!firstErr) firstErr = e; return null; }
+};
 if (postRef.kind === 'video_oid') {
-const data = await tikhub('/api/v1/weibo/web_v2/fetch_video_comments?oid=' + encodeURIComponent(postRef.id) + '&count=20&max_id=');
-comments = normalizeWeiboComments(data);
+comments = await tryWeibo(async () => normalizeWeiboComments(await tikhub('/api/v1/weibo/web_v2/fetch_video_comments?oid=' + encodeURIComponent(postRef.id) + '&count=20&max_id='))) || [];
+if (!comments.length) {
+const suffix = String(postRef.id).split(':').pop();
+if (/^\d{10,}$/.test(suffix)) {
+comments = await tryWeibo(async () => normalizeWeiboComments(await tikhub('/api/v1/weibo/app/fetch_status_comments?status_id=' + encodeURIComponent(suffix) + '&sort_type=0'))) || [];
+}
+}
 } else {
-const data = await tikhub('/api/v1/weibo/app/fetch_status_comments?status_id=' + encodeURIComponent(postRef.id) + '&sort_type=0');
-comments = normalizeWeiboComments(data);
-const pageData = data && (data.pageData || (data.data && data.data.pageData));
+let appData = null;
+comments = await tryWeibo(async () => { appData = await tikhub('/api/v1/weibo/app/fetch_status_comments?status_id=' + encodeURIComponent(postRef.id) + '&sort_type=0'); return normalizeWeiboComments(appData); }) || [];
+if (appData) {
+const pageData = appData.pageData || (appData.data && appData.data.pageData);
 if (pageData && typeof pageData === 'object') {
 if (!title) title = capStr(htmlToText(pageData.text || pageData.title || ''), 500);
 if (!author && pageData.user) author = commentAuthorOf(pageData.user);
 }
 }
+if (!comments.length) {
+comments = await tryWeibo(async () => normalizeWeiboComments(await tikhub('/api/v1/weibo/web_v2/fetch_post_comments?id=' + encodeURIComponent(postRef.id) + '&count=20&max_id='))) || [];
+}
+}
+if (!comments.length && !anyOk && firstErr) throw firstErr;
 } else if (platform === 'kuaishou') {
 const data = await tikhub('/api/v1/kuaishou/app/fetch_video_comment?photo_id=' + encodeURIComponent(postRef.id));
 comments = normalizeKuaishouComments(data);
 } else if (platform === 'instagram') {
-const data = await tikhub('/api/v1/instagram/v2/fetch_post_comments?code_or_url=' + encodeURIComponent(postRef.id) + '&sort_by=popular');
-comments = normalizeInstagramComments(data);
+// ytfix33：Reel 样本 popular 返回 0 条——popular 空/失败 → recent → v3 popular 兜底链，
+// 只在空/失败时多花（v2 $0.002、v3 $0.008）；封顶拦截不兜底。三条都空 = 真没评论（或评论关闭）。
+let firstErr = null; let anyOk = false;
+const igCaptionOf = (data) => {
 const caption = deepFind(data, 'caption');
 if (caption && typeof caption === 'object') {
 if (!title && typeof caption.text === 'string') title = capStr(toPlain(caption.text), 500);
 if (!author && caption.user) author = commentAuthorOf(caption.user);
 }
+};
+const tryIg = async (path) => {
+try { const data = await tikhub(path); anyOk = true; igCaptionOf(data); const r = normalizeInstagramComments(data); if (r.length) return r; return null; }
+catch (e) { if (e && e.capBlocked) throw e; if (!firstErr) firstErr = e; return null; }
+};
+comments = await tryIg('/api/v1/instagram/v2/fetch_post_comments?code_or_url=' + encodeURIComponent(postRef.id) + '&sort_by=popular') || [];
+if (!comments.length) comments = await tryIg('/api/v1/instagram/v2/fetch_post_comments?code_or_url=' + encodeURIComponent(postRef.id) + '&sort_by=recent') || [];
+if (!comments.length && postRef.kind === 'code') comments = await tryIg('/api/v1/instagram/v3/get_post_comments?code=' + encodeURIComponent(postRef.id) + '&sort_order=popular') || [];
+// 三条全失败才抛错；任一条成功返回空 = 评论关闭/无评论，正常回空列表
+if (!comments.length && !anyOk && firstErr) throw firstErr;
 } else if (platform === 'youtube') {
 const data = await tikhub('/api/v1/youtube/web_v2/get_video_comments?video_id=' + encodeURIComponent(postRef.id) + '&sort_by=top&need_format=true');
 comments = normalizeYoutubeComments(data);
@@ -6032,7 +6132,7 @@ const WX_JS = 'function wxCopy(){var t="Yelan516_";function open(){document.getE
 const PLAT_CAPS = [
   { g: { zh: '国内平台', en: 'Chinese Platforms' }, items: [
     { k: 'douyin', name: { zh: '抖音', en: 'Douyin' }, caps: { zh: ['*4K', '视频', '图文', '实况', '封面', '文案', '音频'], en: ['*4K', 'Video', 'Photos & Posts', 'Live Photo', 'Cover', 'Text', 'Audio'] }, hint: { zh: '画质随源帖：源帖有 4K 才有 4K', en: 'Quality follows the source post — 4K only when the original is 4K' } },
-    { k: 'kuaishou', name: { zh: '快手', en: 'Kuaishou' }, caps: { zh: ['图文（整集）', '视频 720p', '文案'], en: ['Photo Posts (full set)', 'Video 720p', 'Text'] }, hint: { zh: '实况帖只能存静态图', en: 'Live Photo posts save as still images only' } },
+    { k: 'kuaishou', name: { zh: '快手', en: 'Kuaishou' }, caps: { zh: ['图文（整集）', '视频 1080p', '文案'], en: ['Photo Posts (full set)', 'Video 1080p', 'Text'] }, hint: { zh: '实况帖只能存静态图', en: 'Live Photo posts save as still images only' } },
     { k: 'sinaweibo', name: { zh: '微博', en: 'Weibo' }, caps: { zh: ['视频 720p', '图文', '封面', '文案'], en: ['Video 720p', 'Photos & Posts', 'Cover', 'Text'] } },
     { k: 'xigua', name: { zh: '西瓜视频', en: 'Xigua Video' }, caps: { zh: ['*4K', '视频', '封面', '文案'], en: ['*4K', 'Video', 'Cover', 'Text'] }, hint: { zh: '4K 走西瓜 App 分享（抖音通道），画质随源帖；西瓜自有网页通道分辨率未实测', en: '4K comes via sharing from the Xigua app (Douyin pipeline) and follows the source; the native Xigua web channel\'s resolution is unmeasured' } },
     { k: 'zhihu', name: { zh: '知乎', en: 'Zhihu' }, caps: { zh: ['图文', '文案'], en: ['Photos & Posts', 'Text'] }, hint: { zh: '图片带知乎平台的作者署名（原图如此）；知乎视频（zvideo）不支持', en: 'Images carry Zhihu\'s own author credit (as in the originals); Zhihu videos (zvideo) aren\'t supported' } },
@@ -6139,7 +6239,7 @@ const MKT = {
     modes: [['📸', '保存图片', '图文、图集、原图，一篇帖子里的图一次存全'], ['🎬', '保存视频', '点开就能选画质，多档视频任选一档保存'], ['🖼', '保存封面', '视频封面图单独保存，做素材、做壁纸都方便'], ['🎧', '提取音频', '把视频里的声音单独存成音频文件'], ['📋', '复制文案', '标题、正文、话题标签，一键复制走'], ['📥', '备份到备忘录', '文案连同图片视频，一起存进备忘录长期留底'], ['◎', '实况照片', '动态 Live 图保存，配 LU Moment App 还原实况效果'], ['💬', '反馈给卖家', '用着有问题，在指令里直接反馈，卖家看得到']],
     platsE: '支持平台', platsT: '23 个平台，一个指令全搞定', platsS: '国内、海外全覆盖 —— 你常刷的平台，都在这里。', platsHint: '点一点图标，看每个平台能存什么',
     groups: [
-      { t: '国内平台', n: '9 个 · 国内版 / 通用版可用', tiles: [["douyin", "抖音", "rgba(32,34,42,.35)", ["4K", "b4k"], [["图片"], ["视频"], ["封面"], ["音频"], ["文案"], ["备忘录"], ["实况", 1]], "图文原图最高 2160×3840 · 视频最高 4K"], ["bilibili", "B站", "rgba(251,114,153,.42)", ["高清", "bhd"], [["图片"], ["视频"], ["封面"], ["音频"], ["文案"], ["备忘录"]], "视频最高 1080p 直存"], ["weibo", "微博", "rgba(230,22,45,.34)", ["高清", "bhd"], [["图片"], ["视频"], ["封面"], ["音频"], ["文案"], ["备忘录"]], "图片原图 · 视频 · 动图"], ["wechat", "微信公众号", "rgba(7,193,96,.36)", ["标清", "bsd"], [["图片"], ["视频"], ["封面"], ["音频"], ["文案"], ["备忘录"]], "正文原图（含动图）· 语音音频也能存"], ["xigua", "西瓜视频", "rgba(255,23,68,.36)", ["4K", "b4k"], [["视频"], ["封面"], ["音频"], ["文案"], ["备忘录"]], "App 分享最高 4K 直存"], ["kuaishou", "快手", "rgba(255,73,6,.38)", ["标清", "bsd"], [["图片"], ["视频"], ["文案"], ["备忘录"]], "图集原图全集保存"], ["zhihu", "知乎", "rgba(0,102,255,.36)", null, [["图片"], ["文案"], ["备忘录"]], "回答 / 文章原图与全文"], ["pipixia", "皮皮虾", "rgba(255,84,112,.40)", ["标清", "bsd"], [["视频"], ["封面"], ["音频"], ["备忘录"]], "视频 + 封面原图"], ["toutiao", "今日头条", "rgba(255,46,46,.34)", null, [["图片"], ["文案"]], "文章原图与全文"]] },
+      { t: '国内平台', n: '9 个 · 国内版 / 通用版可用', tiles: [["douyin", "抖音", "rgba(32,34,42,.35)", ["4K", "b4k"], [["图片"], ["视频"], ["封面"], ["音频"], ["文案"], ["备忘录"], ["实况", 1]], "图文原图最高 2160×3840 · 视频最高 4K"], ["bilibili", "B站", "rgba(251,114,153,.42)", ["高清", "bhd"], [["图片"], ["视频"], ["封面"], ["音频"], ["文案"], ["备忘录"]], "视频最高 1080p 直存"], ["weibo", "微博", "rgba(230,22,45,.34)", ["高清", "bhd"], [["图片"], ["视频"], ["封面"], ["音频"], ["文案"], ["备忘录"]], "图片原图 · 视频 · 动图"], ["wechat", "微信公众号", "rgba(7,193,96,.36)", ["标清", "bsd"], [["图片"], ["视频"], ["封面"], ["音频"], ["文案"], ["备忘录"]], "正文原图（含动图）· 语音音频也能存"], ["xigua", "西瓜视频", "rgba(255,23,68,.36)", ["4K", "b4k"], [["视频"], ["封面"], ["音频"], ["文案"], ["备忘录"]], "App 分享最高 4K 直存"], ["kuaishou", "快手", "rgba(255,73,6,.38)", ["高清", "bhd"], [["图片"], ["视频"], ["文案"], ["备忘录"]], "图集原图全集保存 · 视频最高 1080p"], ["zhihu", "知乎", "rgba(0,102,255,.36)", null, [["图片"], ["文案"], ["备忘录"]], "回答 / 文章原图与全文"], ["pipixia", "皮皮虾", "rgba(255,84,112,.40)", ["标清", "bsd"], [["视频"], ["封面"], ["音频"], ["备忘录"]], "视频 + 封面原图"], ["toutiao", "今日头条", "rgba(255,46,46,.34)", null, [["图片"], ["文案"]], "文章原图与全文"]] },
       { t: '海外平台', n: '14 个 · 海外版 / 通用版可用', tiles: [["youtube", "YouTube", "rgba(255,0,51,.34)", ["高清", "bhd"], [["图片"], ["视频"], ["封面"], ["音频"], ["文案"], ["备忘录"]], "可选画质 · 社区帖图片也能存"], ["tiktok", "TikTok", "rgba(32,34,42,.38)", ["高清", "bhd"], [["图片"], ["视频"], ["音频"], ["文案"], ["备忘录"]], "最高 1080×1920 原画 · 图文帖可存"], ["x", "X（推特）", "rgba(32,34,42,.38)", ["4K", "b4k"], [["视频"], ["音频"], ["文案"], ["备忘录"]], "视频最高 3840×2160"], ["reddit", "Reddit", "rgba(255,69,0,.38)", ["高清", "bhd"], [["图片"], ["视频"], ["封面"], ["音频"], ["文案"], ["备忘录"]], "图集原图 · 视频带原声"], ["instagram", "Instagram", "rgba(238,42,123,.40)", ["标清", "bsd"], [["图片"], ["视频"], ["音频"], ["文案"], ["备忘录"]], "帖子 · Reels · Stories · 图文"], ["telegram", "Telegram", "rgba(34,158,217,.40)", null, [["图片"], ["视频"], ["封面"], ["文案"], ["备忘录"]], "公开频道帖子整帖保存"], ["facebook", "Facebook", "rgba(8,102,255,.36)", ["标清", "bsd"], [["视频"], ["音频"]], "视频 · Reels"], ["pinterest", "Pinterest", "rgba(189,8,28,.38)", ["标清", "bsd"], [["图片"], ["视频"], ["音频"]], "图片原图 · 视频"], ["snapchat", "Snapchat", "rgba(230,200,0,.42)", ["标清", "bsd"], [["视频"], ["音频"], ["文案"], ["备忘录"]], "Spotlight 视频"], ["threads", "Threads", "rgba(32,34,42,.38)", null, [["图片"], ["文案"], ["备忘录"]], "图片帖整帖保存"], ["lemon8", "Lemon8", "rgba(230,210,0,.40)", null, [["图片"], ["文案"], ["备忘录"]], "图文帖保存"], ["likee", "Likee", "rgba(255,46,99,.36)", null, [["视频"], ["音频"]], "短视频"], ["vimeo", "Vimeo", "rgba(26,183,234,.40)", ["高清", "bhd"], [["视频"], ["封面"]], "视频最高 1920×1080"], ["twitch", "Twitch", "rgba(145,70,255,.42)", ["高清", "bhd"], [["视频"], ["封面"]], "剪辑最高 1920×1080"]] }
     ],
     stripG: '✅ <b>保存的是平台原始文件</b>，LU 不额外添加任何水印。',
@@ -6173,7 +6273,7 @@ const MKT = {
     modes: [['📸', 'Save Photos', 'Galleries and original images — every picture in a post, saved at once'], ['🎬', 'Save Videos', 'Pick the quality you want when a post offers several'], ['🖼', 'Save Covers', 'Grab the video cover on its own — handy for materials and wallpapers'], ['🎧', 'Extract Audio', 'Save just the sound from a video as an audio file'], ['📋', 'Copy Text', 'Titles, captions and hashtags, copied in one tap'], ['📥', 'Back Up to Notes', 'Text together with photos and videos, filed into Notes for keeps'], ['◎', 'Live Photos', 'Save motion Live images; with the LU Moment app they play as Live Photos'], ['💬', 'Feedback', 'Something off? Send feedback right inside the Shortcut — it reaches the seller']],
     platsE: 'PLATFORMS', platsT: '23 platforms, one Shortcut', platsS: 'China and overseas, covered — the apps you scroll every day are all here.', platsHint: 'Tap an icon to see what each platform can save',
     groups: [
-      { t: 'Chinese Platforms', n: '9 platforms · Domestic / Universal plans', tiles: [["douyin", "Douyin", "rgba(32,34,42,.35)", ["4K", "b4k"], [["Photos"], ["Videos"], ["Cover"], ["Audio"], ["Text"], ["Notes"], ["Live", 1]], "Photos up to 2160×3840 · Video up to 4K"], ["bilibili", "Bilibili", "rgba(251,114,153,.42)", ["HD", "bhd"], [["Photos"], ["Videos"], ["Cover"], ["Audio"], ["Text"], ["Notes"]], "Video up to 1080p"], ["weibo", "Weibo", "rgba(230,22,45,.34)", ["HD", "bhd"], [["Photos"], ["Videos"], ["Cover"], ["Audio"], ["Text"], ["Notes"]], "Original photos · Video · GIFs"], ["wechat", "WeChat Articles", "rgba(7,193,96,.36)", ["SD", "bsd"], [["Photos"], ["Videos"], ["Cover"], ["Audio"], ["Text"], ["Notes"]], "Original article images (incl. GIFs) · Voice audio too"], ["xigua", "Xigua", "rgba(255,23,68,.36)", ["4K", "b4k"], [["Videos"], ["Cover"], ["Audio"], ["Text"], ["Notes"]], "Up to 4K via app share"], ["kuaishou", "Kuaishou", "rgba(255,73,6,.38)", ["SD", "bsd"], [["Photos"], ["Videos"], ["Text"], ["Notes"]], "Full photo sets, originals"], ["zhihu", "Zhihu", "rgba(0,102,255,.36)", null, [["Photos"], ["Text"], ["Notes"]], "Original images & full text from answers & articles"], ["pipixia", "Pipixia", "rgba(255,84,112,.40)", ["SD", "bsd"], [["Videos"], ["Cover"], ["Audio"], ["Notes"]], "Video + cover original"], ["toutiao", "Toutiao", "rgba(255,46,46,.34)", null, [["Photos"], ["Text"]], "Article images & full text"]] },
+      { t: 'Chinese Platforms', n: '9 platforms · Domestic / Universal plans', tiles: [["douyin", "Douyin", "rgba(32,34,42,.35)", ["4K", "b4k"], [["Photos"], ["Videos"], ["Cover"], ["Audio"], ["Text"], ["Notes"], ["Live", 1]], "Photos up to 2160×3840 · Video up to 4K"], ["bilibili", "Bilibili", "rgba(251,114,153,.42)", ["HD", "bhd"], [["Photos"], ["Videos"], ["Cover"], ["Audio"], ["Text"], ["Notes"]], "Video up to 1080p"], ["weibo", "Weibo", "rgba(230,22,45,.34)", ["HD", "bhd"], [["Photos"], ["Videos"], ["Cover"], ["Audio"], ["Text"], ["Notes"]], "Original photos · Video · GIFs"], ["wechat", "WeChat Articles", "rgba(7,193,96,.36)", ["SD", "bsd"], [["Photos"], ["Videos"], ["Cover"], ["Audio"], ["Text"], ["Notes"]], "Original article images (incl. GIFs) · Voice audio too"], ["xigua", "Xigua", "rgba(255,23,68,.36)", ["4K", "b4k"], [["Videos"], ["Cover"], ["Audio"], ["Text"], ["Notes"]], "Up to 4K via app share"], ["kuaishou", "Kuaishou", "rgba(255,73,6,.38)", ["HD", "bhd"], [["Photos"], ["Videos"], ["Text"], ["Notes"]], "Full photo sets, originals · Video up to 1080p"], ["zhihu", "Zhihu", "rgba(0,102,255,.36)", null, [["Photos"], ["Text"], ["Notes"]], "Original images & full text from answers & articles"], ["pipixia", "Pipixia", "rgba(255,84,112,.40)", ["SD", "bsd"], [["Videos"], ["Cover"], ["Audio"], ["Notes"]], "Video + cover original"], ["toutiao", "Toutiao", "rgba(255,46,46,.34)", null, [["Photos"], ["Text"]], "Article images & full text"]] },
       { t: 'Overseas Platforms', n: '14 platforms · Overseas / Universal plans', tiles: [["youtube", "YouTube", "rgba(255,0,51,.34)", ["HD", "bhd"], [["Photos"], ["Videos"], ["Cover"], ["Audio"], ["Text"], ["Notes"]], "Pick your quality · Community post photos too"], ["tiktok", "TikTok", "rgba(32,34,42,.38)", ["HD", "bhd"], [["Photos"], ["Videos"], ["Audio"], ["Text"], ["Notes"]], "Up to 1080×1920 original · Photo posts too"], ["x", "X", "rgba(32,34,42,.38)", ["4K", "b4k"], [["Videos"], ["Audio"], ["Text"], ["Notes"]], "Video up to 3840×2160"], ["reddit", "Reddit", "rgba(255,69,0,.38)", ["HD", "bhd"], [["Photos"], ["Videos"], ["Cover"], ["Audio"], ["Text"], ["Notes"]], "Original gallery images · Video with sound"], ["instagram", "Instagram", "rgba(238,42,123,.40)", ["SD", "bsd"], [["Photos"], ["Videos"], ["Audio"], ["Text"], ["Notes"]], "Posts · Reels · Stories · Photos"], ["telegram", "Telegram", "rgba(34,158,217,.40)", null, [["Photos"], ["Videos"], ["Cover"], ["Text"], ["Notes"]], "Whole public-channel posts"], ["facebook", "Facebook", "rgba(8,102,255,.36)", ["SD", "bsd"], [["Videos"], ["Audio"]], "Video · Reels"], ["pinterest", "Pinterest", "rgba(189,8,28,.38)", ["SD", "bsd"], [["Photos"], ["Videos"], ["Audio"]], "Original images · Video"], ["snapchat", "Snapchat", "rgba(230,200,0,.42)", ["SD", "bsd"], [["Videos"], ["Audio"], ["Text"], ["Notes"]], "Spotlight videos"], ["threads", "Threads", "rgba(32,34,42,.38)", null, [["Photos"], ["Text"], ["Notes"]], "Photo posts, whole"], ["lemon8", "Lemon8", "rgba(230,210,0,.40)", null, [["Photos"], ["Text"], ["Notes"]], "Photo posts"], ["likee", "Likee", "rgba(255,46,99,.36)", null, [["Videos"], ["Audio"]], "Short videos"], ["vimeo", "Vimeo", "rgba(26,183,234,.40)", ["HD", "bhd"], [["Videos"], ["Cover"]], "Video up to 1920×1080"], ["twitch", "Twitch", "rgba(145,70,255,.42)", ["HD", "bhd"], [["Videos"], ["Cover"]], "Clips up to 1920×1080"]] }
     ],
     stripG: '✅ <b>You get the platform\'s original file</b> — LU never adds a watermark of its own.',
