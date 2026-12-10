@@ -1888,7 +1888,7 @@ function variantLabel(width, height, name) {
   if (w > 0 && h > 0) s = Math.min(w, h); else s = h || w;
   if (!s && name) { const mm = String(name).match(/(\d{3,4})\s*p/i); if (mm) s = parseInt(mm[1], 10); }
   if (!s) return '默认';
-  const tier = s >= 2000 ? '4K' : s >= 1300 ? '2K' : s >= 950 ? '超清' : s >= 650 ? '高清' : s >= 400 ? '标清' : '流畅';
+  const tier = s >= 2000 ? '4K' : s >= 1300 ? '2K' : s >= 950 ? '高清' : s >= 650 ? '标清' : '流畅';
   return tier + ' ' + s + 'P';
 }
 
@@ -2056,13 +2056,69 @@ function atlasHost(atlas) {
   return '';
 }
 
+// 快手 streamManifest 单档取址：representation 的地址字段各版本不一
+// （url / main_mv_url / main_mv_urls / urls / url_list…），全部防御式取，取不到返回 null
+function kuaishouRepUrl(rep) {
+  if (!rep || typeof rep !== 'object') return null;
+  for (const k of ['url', 'main_mv_url', 'play_url']) {
+    if (typeof rep[k] === 'string' && /^https?:\/\//i.test(rep[k])) return rep[k];
+  }
+  for (const k of ['main_mv_urls', 'urls', 'url_list', 'backup_urls', 'backupUrls']) {
+    const u = firstUrlListEntry(rep[k]);
+    if (u) return u;
+  }
+  return null;
+}
+
+// 快手清晰度阶梯（app 载荷 photos[].streamManifest.adaptationSet[].representation[]）：
+// streamManifest 可能是对象、也可能是 JSON 字符串；只取第一个带阶梯的 photo（视频帖只有一个主视频）。
+// 返回 rends（{url,width,height,score,name}），阶梯缺失/畸形时返回空数组，调用方回落旧逻辑。
+function kuaishouLadderRends(data) {
+  const rends = [];
+  const photos = data && Array.isArray(data.photos) ? data.photos : [];
+  for (const ph of photos) {
+    let sm = ph && ph.streamManifest;
+    if (typeof sm === 'string') { try { sm = JSON.parse(sm); } catch { sm = null; } }
+    if (!sm || typeof sm !== 'object') continue;
+    const sets = Array.isArray(sm.adaptationSet) ? sm.adaptationSet : (sm.adaptationSet ? [sm.adaptationSet] : []);
+    for (const set of sets) {
+      const reps = set ? (Array.isArray(set.representation) ? set.representation : (set.representation ? [set.representation] : [])) : [];
+      for (const rep of reps) {
+        if (!rep || typeof rep !== 'object') continue;
+        const u = kuaishouRepUrl(rep);
+        if (!u) continue;
+        const w = Number(rep.width) || 0, h = Number(rep.height) || 0;
+        const name = rep.quality_label || rep.label || rep.name || '';
+        let score = (w * h) || Number(rep.bitrate) || 0;
+        if (!score && name) { const mm = String(name).match(/(\d{3,4})\s*p/i); if (mm) score = parseInt(mm[1], 10) * parseInt(mm[1], 10); }
+        rends.push({ url: u, width: w, height: h, score, name });
+      }
+    }
+    if (rends.length) break;
+  }
+  return rends;
+}
+
 function extractKuaishou(data) {
   const out = [];
-  const mv = deepFind(data, 'mainMvUrls');
-  if (Array.isArray(mv)) {
-    for (const m of mv) { const u = m && (typeof m === 'string' ? m : m.url); if (typeof u === 'string') { out.push({ url: u, type: 'video' }); break; } }
+  // 多档位（2026-12-09 实测升级）：photos[].streamManifest 自带完整清晰度阶梯，最高档
+  // （实测 1440×1080 / 1080×1920 HEVC）比 mainMvUrls 的默认档（960×720 / 720×1280）高。
+  // 阶梯可用时以它为准（最高档作主视频、其余挂 variants，与抖音同机制）；
+  // 阶梯缺失/畸形时完全走下面的 mainMvUrls 旧逻辑，结果与旧版一致。
+  const ladder = kuaishouLadderRends(data);
+  const ladderSorted = sortedRenditions(ladder);
+  if (ladderSorted.length) {
+    const item = { url: ladderSorted[0].url, type: 'video' };
+    const vs = variantsFromRends(ladder);
+    if (vs) item.variants = vs;
+    out.push(item);
+  } else {
+    const mv = deepFind(data, 'mainMvUrls');
+    if (Array.isArray(mv)) {
+      for (const m of mv) { const u = m && (typeof m === 'string' ? m : m.url); if (typeof u === 'string') { out.push({ url: u, type: 'video' }); break; } }
+    }
   }
-  // 视频封面：详情里明确带了封面字段才附带并标 role=cover；没有就不加（媒体结果与旧版一致）。快手是单档平台，不造 variants
+  // 视频封面：详情里明确带了封面字段才附带并标 role=cover；没有就不加（媒体结果与旧版一致）
   if (out.length) {
     let cov = null;
     for (const k of ['coverUrl', 'cover_url', 'coverURL', 'poster_url', 'thumbnail']) {
@@ -2257,6 +2313,37 @@ async function parseBilibili(url) {
   return { media: out, text: makeText({ title: typeof dd.title === 'string' ? dd.title : '', body: typeof dd.desc === 'string' ? dd.desc : '', author: biliAuthor }, url) };
 }
 
+// 微博 web_v2 的 playback_list（media_info.playback_list）：实测 [0] 是最高档（1080p），
+// 列表本身按档位降序。条目结构各版本不一（地址在 play_info.url 或条目直属字段，
+// 分辨率在 play_info/条目的 width/height 或 meta.quality_label 里），全部防御式取；
+// 打分优先真实分辨率，其次标签里的 \d+p，都没有就同分——sortedRenditions 是稳定排序，
+// 同分保持列表原序，即仍以 [0] 为最高档。取不到任何地址返回空数组，调用方回落旧逻辑。
+function weiboPlaybackRends(mediaInfo) {
+  const list = mediaInfo && Array.isArray(mediaInfo.playback_list) ? mediaInfo.playback_list : [];
+  const rends = [];
+  for (const e of list) {
+    if (!e || typeof e !== 'object') continue;
+    const pi = (e.play_info && typeof e.play_info === 'object') ? e.play_info : null;
+    let u = null;
+    for (const src of [pi, e]) {
+      if (!src) continue;
+      for (const k of ['url', 'play_url', 'stream_url', 'mp4_url', 'video_url']) {
+        if (typeof src[k] === 'string' && /^https?:\/\//i.test(src[k])) { u = src[k]; break; }
+      }
+      if (!u) u = firstUrlListEntry(src.url_list || src.urls);
+      if (u) break;
+    }
+    if (!u) continue;
+    const w = Number((pi && pi.width) || e.width) || 0, h = Number((pi && pi.height) || e.height) || 0;
+    const meta = (e.meta && typeof e.meta === 'object') ? e.meta : {};
+    const name = meta.quality_label || e.quality_label || meta.label || e.label || meta.quality_name || e.name || '';
+    let score = w * h;
+    if (!score && name) { const mm = String(name).match(/(\d{3,4})\s*p/i); if (mm) score = parseInt(mm[1], 10) * parseInt(mm[1], 10); }
+    rends.push({ url: u, width: w, height: h, score, name });
+  }
+  return rends;
+}
+
 function extractWeibo(data, out) {
   const picInfos = deepFind(data, 'pic_infos');
   const picIds = deepFind(data, 'pic_ids');
@@ -2270,22 +2357,31 @@ function extractWeibo(data, out) {
   }
   const mediaInfo = deepFind(data, 'media_info');
   if (mediaInfo) {
-    const v = mediaInfo.stream_url_hd || mediaInfo.mp4_720p_mp4 || mediaInfo.stream_url || mediaInfo.mp4_hd_url;
+    // web_v2 多档位（2026-12-09 实测升级）：playback_list[0] 是 1080p 档，比 stream_url
+    // 系列选到的更高。阶梯可用时以它为准（最高档作主视频、其余挂 variants，与抖音同机制）；
+    // 没有/畸形时走下面 stream_url 旧逻辑，一字不变（app 形状没有 playback_list，即如此）。
+    const pbRends = weiboPlaybackRends(mediaInfo);
+    const pbSorted = sortedRenditions(pbRends);
+    const v = pbSorted.length ? pbSorted[0].url : (mediaInfo.stream_url_hd || mediaInfo.mp4_720p_mp4 || mediaInfo.stream_url || mediaInfo.mp4_hd_url);
     if (v) {
       const item = { url: v, type: 'video' };
-      // 多档位：高清/720P/标清地址都在时挂 variants；item.url 保持原来的首选档并排第一
-      const cands = [
-        { u: mediaInfo.stream_url_hd, label: '高清' },
-        { u: mediaInfo.mp4_720p_mp4, label: '720P' },
-        { u: mediaInfo.mp4_hd_url, label: '高清' },
-        { u: mediaInfo.stream_url, label: '标清' },
-      ].filter(c => typeof c.u === 'string' && /^https?:\/\//i.test(c.u));
-      const seenV = new Set(); const vs = [];
-      for (const c of cands) { if (seenV.has(c.u)) continue; seenV.add(c.u); vs.push({ label: c.label, url: c.u, width: 0, height: 0 }); }
-      if (vs.length >= 2) {
-        const rank = l => (l === '高清' ? 3 : l === '720P' ? 2 : 1);
-        vs.sort((a, b) => ((a.url === v ? 0 : 1) - (b.url === v ? 0 : 1)) || (rank(b.label) - rank(a.label)));
-        item.variants = vs;
+      const pbVs = pbSorted.length ? variantsFromRends(pbRends) : null;
+      if (pbVs) item.variants = pbVs;
+      else if (!pbSorted.length) {
+        // 多档位：标清/720P/流畅地址都在时挂 variants；item.url 保持原来的首选档并排第一
+        const cands = [
+          { u: mediaInfo.stream_url_hd, label: '标清' },
+          { u: mediaInfo.mp4_720p_mp4, label: '720P' },
+          { u: mediaInfo.mp4_hd_url, label: '标清' },
+          { u: mediaInfo.stream_url, label: '流畅' },
+        ].filter(c => typeof c.u === 'string' && /^https?:\/\//i.test(c.u));
+        const seenV = new Set(); const vs = [];
+        for (const c of cands) { if (seenV.has(c.u)) continue; seenV.add(c.u); vs.push({ label: c.label, url: c.u, width: 0, height: 0 }); }
+        if (vs.length >= 2) {
+          const rank = l => (l === '标清' ? 3 : l === '720P' ? 2 : 1);
+          vs.sort((a, b) => ((a.url === v ? 0 : 1) - (b.url === v ? 0 : 1)) || (rank(b.label) - rank(a.label)));
+          item.variants = vs;
+        }
       }
       out.unshift(item);
       // 视频封面（page_pic）：有视频时附带并标 role=cover
@@ -2495,6 +2591,56 @@ function extractToutiaoImages(data, out) {
   }
 }
 
+// ===== 今日头条图文 SSR（ytfix28 免费路线）：文章页对爬虫 UA 直接下发完整 SSR——
+// 标题/作者在 meta 区，正文在 .article-content 块里，正文图带 tplv 变体参数，
+// 改写为 tplv-tt-origin-web 即原图（2026-12-10 真链核查：一张 1267×713 JPEG 实测为原图）。
+// 只服务图文帖；头条视频的播放数据只存在于 app 签名载荷里（已核查的死胡同），不在此列。
+const TOUTIAO_BASE = process.env.TOUTIAO_BASE || 'https://www.toutiao.com';
+async function toutiaoArticleSsr(id, url) {
+  const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 12000);
+  let html = '';
+  try {
+    const r = await fetch(TOUTIAO_BASE + '/article/' + id + '/', { redirect: 'follow', headers: { 'User-Agent': 'Mozilla/5.0 (compatible; Baiduspider/2.0; +http://www.baidu.com/search/spider.html)' }, signal: ctl.signal });
+    if (!r.ok) return null;
+    html = await r.text();
+  } finally { clearTimeout(to); }
+  // 正文块：定位带 article-content 的 div，按 div 嵌套深度截出它的内部 HTML
+  const dm = html.match(/<div[^>]*class="[^"]*article-content[^"]*"[^>]*>/i);
+  if (!dm) return null;
+  const start = dm.index + dm[0].length;
+  let depth = 1, inner = '';
+  const tagRe = /<\/?div\b[^>]*>/gi; tagRe.lastIndex = start;
+  let tm;
+  while ((tm = tagRe.exec(html))) {
+    if (tm[0].startsWith('</')) { depth--; if (!depth) { inner = html.slice(start, tm.index); break; } }
+    else if (!/\/>$/.test(tm[0])) depth++;
+  }
+  if (!inner) return null;
+  const imgs = [];
+  for (const tag of inner.matchAll(/<img\b[^>]*>/gi)) {
+    const t = tag[0];
+    if (/avatar/i.test(t)) continue;
+    let u = null;
+    for (const a of ['data-src', 'src']) { const mm = t.match(new RegExp(a + '=["\']([^"\']+)["\']', 'i')); if (mm) { u = mm[1]; break; } }
+    if (!u) continue;
+    u = u.replace(/&amp;/g, '&').trim();
+    if (!/^https?:\/\//i.test(u)) continue;
+    if (/avatar|icon|emoji|logo|sprite/i.test(u)) continue;
+    // 变体改写为原图档：~tplv-tt-cs0:… / ~tplv-tt-origin:… 等一律换成 ~tplv-tt-origin-web
+    u = u.replace(/~tplv-[^:?&#]+/i, '~tplv-tt-origin-web');
+    if (!imgs.find(x => x.url === u)) imgs.push({ url: u, type: 'image' });
+  }
+  if (!imgs.length) return null;
+  // 有 tplv 原图时只留原图（混排的占位/图标图多半没有 tplv 段）
+  const withOrigin = imgs.filter(x => x.url.includes('tplv-tt-origin-web'));
+  const media = withOrigin.length ? withOrigin : imgs;
+  const titleM = html.match(/property="og:title"[^>]*content="([^"]+)"/i) || html.match(/<title>([^<]+)<\/title>/i);
+  const title = titleM ? titleM[1].replace(/\s*-\s*今日头条\s*$/, '').trim() : '';
+  const authorM = html.match(/<meta[^>]*name="author"[^>]*content="([^"]+)"/i) || html.match(/"author_name"\s*:\s*"([^"]+)"/) || html.match(/"media_name"\s*:\s*"([^"]+)"/) || html.match(/"source"\s*:\s*"([^"]+)"/);
+  const author = authorM ? authorM[1] : '';
+  return { media, text: makeText({ title, body: inner, bodyIsHtml: true, author }, url) };
+}
+
 async function parseToutiao(url) {
   let target = url;
   let m = target.match(/toutiao\.com\/(?:video|article)\/(\d{10,})/) || target.match(/toutiao\.com\/a(\d{10,})/);
@@ -2505,6 +2651,15 @@ async function parseToutiao(url) {
   }
   if (!m) throw new Error('头条链接里没找到作品ID');
   const id = m[1];
+  // 图文帖先走免费 SSR（ytfix28）：命中就不再花下面最多 4 次 TikHub 调用；
+  // 拿不到（页面结构变了/纯文字文章）再落回既有付费链，一字不变。
+  // 视频帖（/video/）不走 SSR，行为与旧版完全一致。
+  if (/\/article\//.test(target) || /\/a\d{10,}/.test(target)) {
+    try {
+      const ssr = await toutiaoArticleSsr(id, url);
+      if (ssr && ssr.media.length) { console.log('[parse] via=toutiao-ssr ok n=' + ssr.media.length); return ssr; }
+    } catch (e) { console.log('[parse] via=toutiao-ssr FAIL', e.message || ''); }
+  }
   const out = [];
   let firstErr = null;
   const textCands = [];
@@ -2576,17 +2731,22 @@ async function parsePipixia(url) {
     // 2026-12-07 真链抓包定位：video_download / video_fallback 的 url_list 是空数组、也没有 video_play 键，
     // 旧版只看这两处所以永远只剩封面。真播放地址在 video_high / video_mid / video_low 的 url_list
     // （元素是 {url} 对象，与抖音的字符串数组不同）和 item.origin_video_download 里。
-    // 候选全收后按分辨率（宽×高）取最高档，同分按候选顺序（video_high 优先），与抖音选档口径一致。
+    // 候选全收后按分辨率（宽×高）取最高档，同分按候选顺序（video_high 优先），与抖音选档口径一致；
+    // 例外：origin_video_download（原画）在场时优先于同分辨率的 video_high，见下方选档处。
     const cands = [];
-    const addCand = (o) => {
+    const addCand = (o, isOrigin) => {
       if (!o || typeof o !== 'object') return;
       const u = firstUrlListEntry(o.url_list) || (typeof o.url === 'string' && /^https?:\/\//i.test(o.url) ? o.url : null);
-      if (u && !cands.find(c => c.url === u)) cands.push({ url: u, score: (Number(o.width) || 0) * (Number(o.height) || 0) });
+      if (!u) return;
+      const ex = cands.find(c => c.url === u);
+      if (ex) { if (isOrigin) ex.origin = true; return; }
+      const w = Number(o.width) || 0, h = Number(o.height) || 0;
+      cands.push({ url: u, width: w, height: h, score: w * h, origin: !!isOrigin });
     };
     addCand(video.video_high);
     addCand(video.video_mid);
     addCand(video.video_low);
-    addCand(item.origin_video_download);
+    addCand(item.origin_video_download, true);
     addCand(video.video_download);
     addCand(video.video_fallback);
     addCand(video.video_play);
@@ -2601,7 +2761,25 @@ async function parsePipixia(url) {
     }
     if (cands.length) {
       cands.sort((a, b) => b.score - a.score);
-      out.push({ url: cands[0].url, type: 'video' });
+      const originCand = cands.find(c => c.origin);
+      if (originCand) {
+        // 原画优先（2026-12-09 实测升级）：origin_video_download 是转码前的原文件（实测同为
+        // 1280×720 时码率 1.64Mbps 对 video_high 转码版 0.92Mbps）——两者同分辨率同分时，
+        // 旧版按候选顺序永远选 video_high，选不到原画。有原画时以它作主视频，其余档
+        // （含 video_high）挂 variants 保底可达；没有原画时走旧逻辑，一字不变。
+        const item = { url: originCand.url, type: 'video' };
+        const vs = [];
+        const seenL = new Set();
+        const pushV = (c, label) => { if (seenL.has(label)) return; seenL.add(label); vs.push({ label, url: c.url, width: c.width || 0, height: c.height || 0 }); };
+        const ow = originCand.width || 0, oh = originCand.height || 0;
+        const oShort = ow > 0 && oh > 0 ? Math.min(ow, oh) : (oh || ow);
+        pushV(originCand, oShort ? '原画 ' + oShort + 'P' : '原画');
+        for (const c of cands) { if (c !== originCand) pushV(c, variantLabel(c.width, c.height, '')); }
+        if (vs.length >= 2) item.variants = vs;
+        out.push(item);
+      } else {
+        out.push({ url: cands[0].url, type: 'video' });
+      }
     }
     const cov = video.cover_image || video.cover || item.cover;
     const cu = cov ? (typeof cov === 'string' ? cov : (cov.url || firstUrlListEntry(cov.url_list))) : null;
@@ -4389,6 +4567,81 @@ async function verifyMedia(media) {
   return kept;
 }
 
+// ===== Vimeo 免费直链（ytfix28）：播放器页内嵌的 window.playerConfig 自带 progressive
+// 直链数组（2026-12-10 真链核查：1080p h264+AAC 真文件）。注意裸 /video/<id>/config
+// 端点从数据中心 IP 返回错误页，只能用播放器页里内嵌的这一份。没有 progressive 的
+// 视频（纯 DASH/HLS）返回 null，调用方落回既有链（付费通道 → OG），行为与旧版一致。
+const VIMEO_PLAYER_BASE = process.env.VIMEO_PLAYER_BASE || 'https://player.vimeo.com';
+function extractPlayerConfig(html) {
+  const i = html.indexOf('window.playerConfig');
+  if (i < 0) return null;
+  const s = html.indexOf('{', i);
+  if (s < 0) return null;
+  let depth = 0, inStr = false, esc = false;
+  for (let j = s; j < html.length; j++) {
+    const c = html[j];
+    if (inStr) { if (esc) esc = false; else if (c === '\\') esc = true; else if (c === '"') inStr = false; continue; }
+    if (c === '"') inStr = true;
+    else if (c === '{') depth++;
+    else if (c === '}') { depth--; if (!depth) { try { return JSON.parse(html.slice(s, j + 1)); } catch { return null; } } }
+  }
+  return null;
+}
+async function parseVimeoPlayer(url) {
+  const m = String(url).match(/vimeo\.com\/(?:video\/)?(\d+)/i);
+  if (!m) return null;
+  const id = m[1];
+  const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 12000);
+  let html = '';
+  try {
+    const r = await fetch(VIMEO_PLAYER_BASE + '/video/' + id, { headers: { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36', 'Referer': 'https://vimeo.com/' + id }, signal: ctl.signal });
+    if (!r.ok) return null;
+    html = await r.text();
+  } finally { clearTimeout(to); }
+  const cfg = extractPlayerConfig(html);
+  const files = cfg && cfg.request && cfg.request.files;
+  const prog = files && Array.isArray(files.progressive) ? files.progressive.filter(p => p && typeof p.url === 'string' && /^https?:\/\//i.test(p.url)) : [];
+  if (!prog.length) return null;
+  prog.sort((a, b) => ((Number(b.width) || 0) * (Number(b.height) || 0)) - ((Number(a.width) || 0) * (Number(a.height) || 0)));
+  const out = [{ url: prog[0].url, type: 'video' }];
+  const vid = (cfg && cfg.video) || {};
+  let cover = typeof vid.thumbnail_url === 'string' ? vid.thumbnail_url : '';
+  if (!cover && vid.thumbs && typeof vid.thumbs === 'object') { const ks = Object.keys(vid.thumbs).sort((a, b) => Number(b) - Number(a)); if (ks.length) cover = vid.thumbs[ks[0]]; }
+  if (cover && /^https?:\/\//i.test(cover) && cover !== prog[0].url) out.push({ url: cover, type: 'image', role: 'cover' });
+  return { media: out, text: makeText({ title: typeof vid.title === 'string' ? vid.title : '', author: (vid.owner && typeof vid.owner === 'object' && typeof vid.owner.name === 'string') ? vid.owner.name : '' }, url) };
+}
+
+// ===== Twitch 剪辑免费直链（ytfix28）：公开 GQL（网页端公开 Client-Id）拿剪辑的
+// videoQualities + playbackAccessToken，最高档 sourceURL 拼上 ?sig=&token= 才是可下
+// 地址（不带签名实测被拒；2026-12-10 真链核查：1080p h264+AAC 真文件）。
+// 只处理剪辑链接（clips.twitch.tv/<slug>、twitch.tv/<频道>/clip/<slug>）；
+// VOD 链接只有 HLS，不在此列，返回 null 落回既有链。
+const TWITCH_GQL_URL = process.env.TWITCH_GQL_URL || 'https://gql.twitch.tv/gql';
+async function parseTwitchClip(url) {
+  const m = String(url).match(/clips\.twitch\.tv\/([A-Za-z0-9_-]+)/i) || String(url).match(/twitch\.tv\/[^/?#]+\/clip\/([A-Za-z0-9_-]+)/i);
+  if (!m) return null;
+  const slug = m[1];
+  const query = 'query { clip(slug: "' + slug + '") { title durationSeconds thumbnailURL videoQualities { quality sourceURL frameRate } playbackAccessToken(params: {platform: "web", playerBackend: "mediaplayer", playerType: "site"}) { signature value } } }';
+  const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 12000);
+  let d = null;
+  try {
+    const r = await fetch(TWITCH_GQL_URL, { method: 'POST', headers: { 'Client-Id': 'kimne78kx3ncx6brgo4mv6wki5h1ko', 'Content-Type': 'application/json' }, body: JSON.stringify({ query }), signal: ctl.signal });
+    if (!r.ok) return null;
+    d = await r.json().catch(() => null);
+  } finally { clearTimeout(to); }
+  const clip = d && d.data && d.data.clip;
+  if (!clip || !Array.isArray(clip.videoQualities) || !clip.videoQualities.length) return null;
+  const qs = [...clip.videoQualities].sort((a, b) => (parseInt(b.quality, 10) || 0) - (parseInt(a.quality, 10) || 0));
+  const top = qs[0];
+  if (!top || typeof top.sourceURL !== 'string' || !/^https?:\/\//i.test(top.sourceURL)) return null;
+  let vu = top.sourceURL;
+  const tok = clip.playbackAccessToken;
+  if (tok && tok.signature && tok.value) vu += (vu.includes('?') ? '&' : '?') + 'sig=' + encodeURIComponent(tok.signature) + '&token=' + encodeURIComponent(tok.value);
+  const out = [{ url: vu, type: 'video' }];
+  if (typeof clip.thumbnailURL === 'string' && /^https?:\/\//i.test(clip.thumbnailURL)) out.push({ url: clip.thumbnailURL, type: 'image', role: 'cover' });
+  return { media: out, text: makeText({ title: typeof clip.title === 'string' ? clip.title : '' }, url) };
+}
+
 async function parseMediaCore(url, farmat) {
   // 买家常常整段粘贴分享文案（链接不在开头）：先提取第一个 http(s) 链接，并去掉尾随的中英文标点
   const m = String(url || '').match(/https?:\/\/[^\s]+/);
@@ -4441,6 +4694,20 @@ async function parseMediaCore(url, farmat) {
         if (r) { console.log('[parse] via=innertube ok n=' + r.media.length, r.media.map(x => x.type).join(',')); return r; }
       } catch (e) { console.log('[parse] via=innertube FAIL', e.message || ''); }
     }
+  }
+  // Vimeo / Twitch 剪辑免费直链（ytfix28）：优先于付费通道尝试；拿不到（Vimeo 纯
+  // DASH/HLS 视频、Twitch 非剪辑链接）或任何失败都落回下面的既有链，行为与旧版一致。
+  if (/vimeo\.com/i.test(url)) {
+    try {
+      const r = await parseVimeoPlayer(url);
+      if (r) { const mm = await verifyMedia(r.media); if (mm.length) { console.log('[parse] via=vimeo-player ok n=' + mm.length, mm.map(x => x.type).join(',')); return { media: mm, text: r.text }; } }
+    } catch (e) { console.log('[parse] via=vimeo-player FAIL', e.message || ''); }
+  }
+  if (/twitch\.tv/i.test(url)) {
+    try {
+      const r = await parseTwitchClip(url);
+      if (r) { const mm = await verifyMedia(r.media); if (mm.length) { console.log('[parse] via=twitch-clip ok n=' + mm.length, mm.map(x => x.type).join(',')); return { media: mm, text: r.text }; } }
+    } catch (e) { console.log('[parse] via=twitch-clip FAIL', e.message || ''); }
   }
   const attempts = [];
   if (igPrimary) {
@@ -4831,7 +5098,7 @@ zh: {
   FAQ: [
     ['📌 下单前必看', '选对版本：国内版只存国内平台、海外版只存海外平台、通用版全都可以。海外平台保存时手机需能直连海外网络。一卡一设备；卡密激活起 365 天，未激活不过期。'],
     ['买完怎么激活？', '把订单页的卡密粘贴到快捷指令顶部输入框，运行一次即激活，之后不用再填。'],
-    ['国内网络能存 YouTube / Instagram 吗？', '解析在云端完成，但保存时手机要直连海外平台，国内网络通常连不上或很慢，请在能正常访问这些平台的网络下使用；国内平台不受影响。'],
+    ['国内网络能存 YouTube / Instagram 吗？', '保存时手机要直连海外平台，国内网络通常连不上或很慢，请在能正常访问这些平台的网络下使用；国内平台不受影响。'],
     ['能存多长的视频？', '没有写死的时长上限。iOS 快捷指令对超大文件有限制，约 35MB 以上的视频可能保存失败（与时长无关，主要看文件大小）。'],
     ['指令更新了要重新激活吗？', '不用。按提示换上新版即可，卡密和到期时间不受影响。'],
     ['一张卡能几台设备用？到期怎么办？', '一卡一设备，换设备联系卖家解绑后重新激活。到期后回本页重新下单续费，或联系卖家。']
@@ -4918,7 +5185,7 @@ en: {
   FAQ: [
     ['📌 Read this first', 'Pick the right plan: Domestic covers Chinese platforms only, Overseas covers international platforms only, Universal covers everything. Saving from international platforms needs a direct overseas connection. One card works on one device; a card runs 365 days from activation and never expires before it.'],
     ['How do I activate after buying?', 'Paste the card code from your order page into the box at the top of the Shortcut and run it once — that\'s the activation. You won\'t need to enter it again.'],
-    ['Can I save from YouTube / Instagram on a mainland-China network?', 'Parsing happens in the cloud, but your phone downloads directly from the platform — mainland networks are usually blocked or very slow. Please use it on a network that can reach those platforms normally. Chinese platforms are unaffected.'],
+    ['Can I save from YouTube / Instagram on a mainland-China network?', 'Your phone downloads directly from the platform — mainland networks are usually blocked or very slow. Please use it on a network that can reach those platforms normally. Chinese platforms are unaffected.'],
     ['How long a video can I save?', 'There\'s no fixed time limit. iOS Shortcuts struggles with very large files, though — videos over about 35 MB may fail. It\'s about file size, not duration.'],
     ['Do I need to re-activate when the Shortcut updates?', 'No. Just install the new version when prompted — your card and its expiry date carry over.'],
     ['How many devices can one card cover? What happens at expiry?', 'One card, one device. To switch devices, contact the seller to unbind it, then activate on the new one. When it expires, order again on this page to renew, or contact the seller.']
@@ -5066,79 +5333,193 @@ function videoSectionHtml(lang) {
   if (!items.length) return '';
   return '<div class="card"><div class="sect">' + S.VD1 + '</div>' + items.join('') + '</div>';
 }
+// ===== 展示页统一组件样式（ytfix28）：/buy、/claim、/update 共用同一套语言——暖色渐变底、
+// 毛玻璃白卡、粉彩平台砖、黑色胶囊按钮、 eyebrow+大标题的分区体系（与购买页定稿一致）。
+// BUY_STYLE 保持原样不动：订单页 / 未找到页 / 后台仍用它，行为零变化。
+const PAGE_STYLE = '*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;color:#20222a;background:linear-gradient(160deg,#FFF6EC,#FDEFF6 45%,#EEF6FF);min-height:100vh}.wrap{max-width:1060px;margin:0 auto;padding:0 20px 70px}.wrap.nw{max-width:580px;padding-top:30px}nav{display:flex;align-items:center;padding:20px 4px 0}.logo{width:40px;height:40px;border-radius:12px;background:linear-gradient(135deg,#FFAB5F,#FF6FAE);color:#fff;font-weight:800;display:flex;align-items:center;justify-content:center;font-size:15px;flex:0 0 auto}.brand{font-weight:800;font-size:18px;margin-left:11px}nav [data-mk]{margin-left:auto;display:flex;gap:24px}nav a.nl{color:#5b6472;text-decoration:none;font-weight:600;font-size:14.5px}.langrow{display:flex;align-items:center;margin-left:16px}.langsw{display:inline-flex;background:rgba(255,255,255,.88);border:1.5px solid #e4eaf2;border-radius:999px;padding:3px}.langsw button{border:0;background:transparent;padding:5px 15px;border-radius:999px;font-size:13px;font-weight:700;color:#5f666e;cursor:pointer;font-family:inherit}.langsw button.on{background:#17181c;color:#fff}.hero{text-align:center;padding:54px 10px 8px}.eyebrow{display:inline-block;background:#fff;border:1px solid #F3D9E8;color:#B03A78;font-weight:700;font-size:13px;padding:6px 14px;border-radius:999px}.hero h1{font-size:46px;line-height:1.22;margin:20px 0 14px;letter-spacing:-.01em;font-weight:800}.grad{background:linear-gradient(92deg,#E53917,#F0562F 55%,#E88BB8);-webkit-background-clip:text;background-clip:text;color:transparent}.hero .sub{font-size:17px;line-height:1.75;color:#5b6472;max-width:640px;margin:0 auto}.cta{display:flex;gap:14px;justify-content:center;margin-top:26px;flex-wrap:wrap}.btn{display:inline-block;background:#20222a;color:#fff;border:0;font-size:16px;font-weight:700;padding:13px 30px;border-radius:999px;cursor:pointer;text-decoration:none;font-family:inherit;text-align:center}.btn-main{box-shadow:0 10px 24px rgba(32,34,42,.22)}.btn-ghost{background:rgba(255,255,255,.85);color:#20222a;border:1.5px solid #EAD9E4}.btn.blk{display:block;width:100%;margin:18px 0 10px;padding:15px;font-size:17px}.btn:disabled{background:#cfd4dc;box-shadow:none}.hero-note{margin-top:16px;font-size:13.5px;color:#8a919c}.stage{margin:44px auto 0;max-width:340px;text-align:left}.phone{background:#17181c;border-radius:44px;padding:12px;box-shadow:0 30px 60px rgba(90,50,80,.28)}.screen{background:linear-gradient(170deg,#FFF6EC,#FDEFF6 55%,#EEF6FF);border-radius:34px;overflow:hidden}.notch{width:110px;height:22px;background:#17181c;border-radius:0 0 14px 14px;margin:0 auto}.vid{margin:16px 16px 0;height:170px;border-radius:18px;background:linear-gradient(140deg,#FFD3E6,#CDEFFA 60%,#D8F5E3);display:flex;align-items:center;justify-content:center}.play{width:52px;height:52px;border-radius:50%;background:rgba(23,24,28,.85);color:#fff;display:flex;align-items:center;justify-content:center;font-size:20px;padding-left:3px}.cap{margin:12px 18px 0;font-size:13px;color:#5b6472;line-height:1.6}.sheet{margin:16px 12px 12px;background:#fff;border-radius:20px;padding:10px 6px;box-shadow:0 10px 26px rgba(120,80,110,.14)}.srow{display:flex;align-items:center;gap:12px;padding:11px 14px;font-size:15px;font-weight:600}.srow.lu{background:#FFF3E4;border-radius:14px}.srow.dim{color:#9aa1ab;font-weight:500}.ic{width:30px;height:30px;border-radius:9px;background:linear-gradient(135deg,#FFAB5F,#FF6FAE);color:#fff;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:800;flex:0 0 auto}.toast{margin:0 12px 14px;background:#17181c;color:#fff;border-radius:14px;padding:12px;font-size:14px;font-weight:700;text-align:center}section{margin-top:64px}.sec-eyebrow{text-align:center;color:#B03A78;font-weight:800;font-size:13px;letter-spacing:.14em}section h2{font-size:29px;text-align:center;margin:10px 0 8px;letter-spacing:-.01em;font-weight:800}.sec-sub{text-align:center;color:#5b6472;font-size:15px;margin:0 auto 30px;max-width:560px;line-height:1.7}.modes{display:grid;grid-template-columns:repeat(4,1fr);gap:14px}.mode{background:rgba(255,255,255,.85);border:1px solid rgba(255,255,255,.7);border-radius:20px;padding:20px 18px;box-shadow:0 8px 22px rgba(190,120,160,.10)}.mode .e{font-size:26px}.mode .mn{font-weight:800;font-size:16.5px;margin:10px 0 5px}.mode .md{font-size:13.5px;color:#5b6472;line-height:1.65}.group-h{display:flex;align-items:baseline;gap:12px;margin:34px 0 16px}.group-h .gt{font-size:20px;font-weight:800}.group-h .gn{font-size:13px;color:#8a919c;font-weight:600}.plat-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}.plat{border-radius:20px;padding:16px 18px 14px;border:1px solid rgba(255,255,255,.75)}.t-pink{background:#FFE9F3}.t-yellow{background:#FFF6D8}.t-sky{background:#E4F4FD}.t-mint{background:#E4F8EC}.t-lav{background:#EFEAFB}.t-peach{background:#FFEEDD}.plat .n{display:flex;align-items:center;gap:9px;font-weight:800;font-size:16.5px}.dot{width:11px;height:11px;border-radius:50%;flex:0 0 auto}.q{margin-left:auto;font-size:11px;font-weight:800;padding:3px 9px;border-radius:999px;background:rgba(255,255,255,.75);color:#5b6472}.q.b4k{background:linear-gradient(92deg,#F6C445,#E9A319);color:#4a3200}.q.bhd{background:#DFF3E4;color:#0A6635}.chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:11px}.chip{background:rgba(255,255,255,.82);border-radius:999px;padding:4px 10px;font-size:12px;font-weight:600;color:#3c4350}.chip.live{background:#20222a;color:#fff}.pd{font-size:12.5px;color:#7c8494;margin-top:9px;line-height:1.6}.strip{border-radius:18px;padding:15px 20px;font-size:14.5px;line-height:1.7;margin-top:16px}.strip.green{background:#EAF7EF;color:#175c2e}.strip.amber{background:#FFF6E8;color:#7a5b12}.steps{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}.stepc{background:rgba(255,255,255,.85);border-radius:20px;padding:22px;box-shadow:0 8px 22px rgba(190,120,160,.10)}.num{width:34px;height:34px;border-radius:50%;background:#20222a;color:#fff;font-weight:800;display:flex;align-items:center;justify-content:center;font-size:16px}.stepc h3{margin:14px 0 6px;font-size:17px}.stepc p{margin:0;color:#5b6472;font-size:14px;line-height:1.7}.card{background:rgba(255,255,255,.88);border-radius:24px;padding:28px;box-shadow:0 14px 34px rgba(190,120,160,.12);margin-top:26px}.sect{font-size:17px;font-weight:800;margin:0 0 14px}.sect::before{content:"";display:inline-block;width:9px;height:9px;border-radius:3.5px;margin-right:9px;vertical-align:1px;background:linear-gradient(135deg,#FF99C9,#FF6FAE)}.tiers{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin-top:8px}.tier{background:#fff;border:2px solid #F0E4EC;border-radius:22px;padding:24px;position:relative;cursor:pointer}.tier.hot{border-color:#F0562F;background:linear-gradient(170deg,#FFF,#FFF7EF)}.tier.on{border-color:#17181c;box-shadow:0 12px 28px rgba(32,34,42,.14)}.tier .tag{position:absolute;top:-13px;right:18px;background:linear-gradient(92deg,#E53917,#F0562F);color:#fff;font-size:12px;font-weight:800;padding:4px 12px;border-radius:999px}.tier .tn{font-weight:800;font-size:17px}.tier .tp{font-size:32px;font-weight:800;color:#E53917;margin:8px 0 2px}.tier .tp small{font-size:13px;color:#8a919c;font-weight:600}.tier ul{list-style:none;padding:0;margin:14px 0 20px}.tier li{font-size:14px;color:#4b5563;padding:5px 0 5px 24px;position:relative;line-height:1.55}.tier li::before{content:"✓";position:absolute;left:2px;color:#0A6635;font-weight:800}.tbtn{display:block;text-align:center;background:#F4EEF2;color:#20222a;font-weight:700;padding:11px;border-radius:999px;font-size:15px}.tier.hot .tbtn{background:#20222a;color:#fff}.steps4{display:flex;flex-wrap:wrap;align-items:center;gap:7px;margin:2px 0 14px}.stp{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;font-weight:600;color:#3c4350;background:#f4f7fb;border-radius:999px;padding:5px 12px 5px 6px}.stp i{font-style:normal;background:#17181c;color:#fff;width:19px;height:19px;border-radius:50%;text-align:center;line-height:19px;font-size:11.5px}.sarr{color:#5f666e;font-weight:700;font-size:13px}.oversea{background:#fff6e8;border:1px solid #ffe1ae;border-radius:16px;padding:12px 15px;font-size:13px;line-height:1.75;color:#7a5b12;margin:14px 0}.oversea a{color:#b97e0a;font-weight:700}input,select{width:100%;font-size:16px;padding:13px 15px;border:1.5px solid #dde4ee;border-radius:14px;background:#fbfcfe;outline:none;font-family:inherit}input:focus,select:focus{border-color:#87D7F5;background:#fff;box-shadow:0 0 0 3px rgba(7,114,229,.15)}select{margin-bottom:10px}.tip{color:#5f666e;font-size:13px;line-height:1.75}.tip a{color:#0772E5;font-weight:600}.hint{background:#F2F8FF;border:1px solid #CDEFFA;border-radius:14px;padding:11px 14px;font-size:13px;line-height:1.7;color:#33506e;margin:12px 0}.hint a{color:#0772E5;font-weight:600}.keybox{font-size:21px;font-weight:800;letter-spacing:1px;background:linear-gradient(135deg,#FFE3F0,#E4DFFF);border:2px dashed #FF99C9;border-radius:16px;padding:18px;text-align:center;word-break:break-all;margin:14px 0;color:#20222a}.mascot{float:right;width:96px;height:96px;object-fit:cover;border-radius:20px;box-shadow:0 10px 24px rgba(244,114,182,.25);margin:2px 0 10px 14px}.badge{display:inline-flex;align-items:center;gap:7px;background:#EEF6FF;color:#33506e;font-size:12.5px;font-weight:700;border-radius:999px;padding:6px 13px;margin-bottom:12px}.badge i{width:7px;height:7px;border-radius:50%;background:#0A6635;flex:0 0 auto}.heroT{font-size:27px;font-weight:800;margin:0 0 6px;line-height:1.3}.brandsub{font-size:13.5px;color:#5b6472;line-height:1.7}.flow{display:flex;flex-wrap:wrap;align-items:center;gap:7px;margin:13px 0 2px}.flow span{background:#f4f7fb;border-radius:999px;padding:6px 13px;font-size:13px;font-weight:700;color:#3c4350}.flow b{color:#5f666e;font-weight:700;font-size:13px}.note{font-size:15px;line-height:1.75;margin-top:12px}.vtitle{font-size:14.5px;font-weight:800;margin:16px 0 8px;display:flex;align-items:center;gap:8px}.vtitle:first-of-type{margin-top:2px}.vtag{font-size:11px;font-weight:800;color:#fff;background:linear-gradient(92deg,#E53917,#F0562F);border-radius:6px;padding:2px 8px;flex:0 0 auto}.vwrap{position:relative;aspect-ratio:16/9;width:100%;border-radius:14px;overflow:hidden;background:#000}.vwrap iframe{position:absolute;inset:0;width:100%;height:100%;border:0}.news{background:rgba(255,255,255,.85);border-radius:20px;padding:8px 24px;box-shadow:0 8px 22px rgba(190,120,160,.10)}.news .item{display:flex;gap:16px;padding:16px 0;border-bottom:1px solid #F3E6EF;align-items:baseline}.news .item:last-child{border-bottom:0}.news .v{flex:0 0 auto;background:#20222a;color:#fff;font-size:12px;font-weight:800;padding:4px 10px;border-radius:8px}.news .nt{font-weight:700;font-size:15px}.news .nd{color:#5b6472;font-size:13.5px;margin-top:2px;line-height:1.6}.faq{max-width:760px;margin:0 auto}.faq .q{background:rgba(255,255,255,.85);border-radius:16px;padding:18px 22px;margin-bottom:12px;box-shadow:0 6px 18px rgba(190,120,160,.08)}.faq .q h3{margin:0 0 6px;font-size:16px}.faq .q p{margin:0;color:#5b6472;font-size:14px;line-height:1.75}.foot{text-align:center;color:#8a919c;font-size:13px;line-height:2.1;margin-top:56px}.foot a{color:#0772E5;font-weight:600;text-decoration:none}.wa{display:inline-block;background:linear-gradient(92deg,#25d366,#1eb85c);color:#fff;font-weight:700;font-size:14px;padding:9px 20px;border-radius:999px;text-decoration:none;box-shadow:0 6px 16px rgba(37,211,102,.3)}.foot a.wa{color:#fff}.wxmask{position:fixed;inset:0;background:rgba(27,30,36,.5);z-index:60;display:none;align-items:center;justify-content:center;padding:22px}.wxmask.open{display:flex}.wxbox{background:#fff;border-radius:22px;padding:26px 22px 20px;max-width:360px;width:100%;text-align:center;box-shadow:0 18px 44px rgba(60,80,140,.28)}.wxtitle{font-size:18px;font-weight:800}.wxid{font-size:21px;font-weight:800;letter-spacing:.5px;border:2px dashed #FF99C9;background:linear-gradient(135deg,#FFF0F7,#EEF6FF);border-radius:14px;padding:13px 10px;margin:14px 0 12px;word-break:break-all;cursor:pointer}.wxsteps{text-align:left;font-size:14px;line-height:1.95;color:#4b5563;background:#f5f8fc;border-radius:12px;padding:10px 14px}.wxbox .btn{display:block;width:100%}@media(max-width:900px){.modes{grid-template-columns:repeat(2,1fr)}.plat-grid{grid-template-columns:repeat(2,1fr)}}@media(max-width:640px){.hero h1{font-size:33px}.modes,.plat-grid,.steps,.tiers{grid-template-columns:1fr}nav a.nl{display:none}section{margin-top:48px}.card{padding:22px 18px}.news .item{flex-direction:column;gap:6px}}';
+// 购买页防护（仅 /buy）：正文不可选中（输入框除外）+ 禁右键菜单；营销文案本身走编码载荷渲染（见 mkFragments）
+const BUY_PROTECT_CSS = 'body{user-select:none;-webkit-user-select:none}input,textarea,select{user-select:text;-webkit-user-select:text}';
+// 价位卡清单与按钮文案（价格数字仍来自 buyConfig，实时生效）
+const BUY2_STR = {
+  zh: { TAG: '主推 · 最划算', PER: '/ 年', TB_CN: '购买国内版', TB_GL: '购买海外版', TB_AL: '购买通用版', TCN: ['国内 9 个平台', '图片 / 视频 / 封面 / 音频', '文案复制 · 备忘录备份'], TGL: ['海外 14 个平台', '图片 / 视频 / 封面 / 音频', '文案复制 · 备忘录备份'], TAL: ['国内 + 海外全部 23 个平台', '图片 / 视频 / 封面 / 音频', '文案复制 · 备忘录备份', '实况照片（配 LU Moment）'] },
+  en: { TAG: 'Best value', PER: '/ year', TB_CN: 'Buy Domestic', TB_GL: 'Buy Overseas', TB_AL: 'Buy Universal', TCN: ['All 9 Chinese platforms', 'Photos / Videos / Covers / Audio', 'Copy text · Notes backup'], TGL: ['All 14 overseas platforms', 'Photos / Videos / Covers / Audio', 'Copy text · Notes backup'], TAL: ['All 23 platforms — China + overseas', 'Photos / Videos / Covers / Audio', 'Copy text · Notes backup', 'Live Photos (with LU Moment)'] }
+};
+// ===== 购买页营销文案（定稿文案，中英双语）：整段经 base64 编码后下发、由页面脚本解码渲染，
+// 源码里不出现可读营销句。功能区（价位卡、订单、教程、查询、页脚、语言切换）仍是真实 DOM。
+const MKT = {
+  zh: {
+    nav: [['#modes', '功能'], ['#plats', '支持平台'], ['#price', '价格'], ['#faq', '常见问题']],
+    eyebrow: 'iPhone 快捷指令 · 年卡版',
+    h1: '全网视频图片<br><span class="grad">一键存回你的相册</span>',
+    sub: '刷到喜欢的帖子，点分享、点 LU，图片视频就存好了。<br>23 个平台，一个指令全搞定。',
+    cta1: '立即购买年卡', cta2: '看看怎么用',
+    note: '年卡自首次激活起 365 天 · 系统自动发卡 · 一人一卡',
+    cap: '超可爱的猫猫视频🐱<br>#萌宠 #治愈', dim1: '复制链接', dim2: '举报', lurow: 'LU 保存助手 · 保存视频', toast: '✅ 视频已保存到相册',
+    modesE: '功能', modesT: '一个指令，8 个功能', modesS: '保存时从菜单里选，每个平台支持哪些功能，在下面的平台墙上。',
+    modes: [['📸', '保存图片', '图文、图集、原图，一篇帖子里的图一次存全'], ['🎬', '保存视频', '点开就能选画质，多档视频任选一档保存'], ['🖼', '保存封面', '视频封面图单独保存，做素材、做壁纸都方便'], ['🎧', '提取音频', '把视频里的声音单独存成音频文件'], ['📋', '复制文案', '标题、正文、话题标签，一键复制走'], ['📥', '备份到备忘录', '文案连同图片视频，一起存进备忘录长期留底'], ['◎', '实况照片', '动态 Live 图保存，配 LU Moment App 还原实况效果'], ['💬', '反馈给卖家', '用着有问题，在指令里直接反馈，卖家看得到']],
+    platsE: '支持平台', platsT: '23 个平台，一个指令全搞定', platsS: '国内、海外全覆盖 —— 你常刷的平台，都在这里。',
+    groups: [
+      { t: '国内平台', n: '9 个 · 国内版 / 通用版可用', tiles: [
+        ['抖音', '#20222a', 't-pink', ['4K', 'b4k'], [['图片'], ['视频'], ['封面'], ['音频'], ['文案'], ['备忘录'], ['实况', 1]], '图文、视频、实况帖都能存'],
+        ['快手', '#FF4906', 't-peach', ['标清', 'bsd'], [['图片'], ['视频'], ['文案']], '视频、图集都能存'],
+        ['B站', '#FB7299', 't-pink', ['高清', 'bhd'], [['图片'], ['视频'], ['封面'], ['文案']], '视频、动态、专栏都能存'],
+        ['微博', '#E6162D', 't-yellow', ['标清', 'bsd'], [['图片'], ['视频'], ['封面'], ['文案']], '视频、图文都能存'],
+        ['西瓜视频', '#FF5A00', 't-peach', ['4K', 'b4k'], [['视频'], ['封面'], ['文案']], '横屏长视频'],
+        ['今日头条', '#F04142', 't-pink', null, [['图片'], ['文案']], '图文文章'],
+        ['皮皮虾', '#FF7A1A', 't-peach', ['标清', 'bsd'], [['视频'], ['封面']], '搞笑视频社区'],
+        ['知乎', '#0066FF', 't-sky', ['标清', 'bsd'], [['图片'], ['文案']], '回答、文章的图片与文字'],
+        ['微信公众号', '#07C160', 't-mint', ['标清', 'bsd'], [['图片'], ['视频'], ['音频'], ['文案']], '公众号文章整篇保存']
+      ] },
+      { t: '海外平台', n: '14 个 · 海外版 / 通用版可用', tiles: [
+        ['YouTube', '#FF0000', 't-pink', ['高清', 'bhd'], [['视频'], ['封面'], ['音频'], ['文案']], '最高 1080p'],
+        ['Instagram', '#E1306C', 't-lav', ['标清', 'bsd'], [['图片'], ['视频'], ['封面'], ['实况', 1]], '帖子、Reels 都能存'],
+        ['TikTok', '#20222a', 't-sky', ['高清', 'bhd'], [['图片'], ['视频'], ['音频'], ['文案'], ['实况', 1]], '视频、图集都能存'],
+        ['X', '#20222a', 't-lav', ['4K', 'b4k'], [['图片'], ['视频'], ['文案']], '推文图片、视频都能存'],
+        ['Reddit', '#FF4500', 't-peach', ['高清', 'bhd'], [['图片'], ['视频'], ['文案']], '图集原图、视频都能存'],
+        ['Facebook', '#1877F2', 't-sky', ['标清', 'bsd'], [['图片'], ['视频']], '帖子、Reels 都能存'],
+        ['Pinterest', '#E60023', 't-pink', ['标清', 'bsd'], [['图片'], ['视频']], '图片、视频 Pin 都能存'],
+        ['Snapchat', '#C9A227', 't-yellow', ['标清', 'bsd'], [['视频']], '公开视频内容'],
+        ['Telegram', '#229ED9', 't-sky', null, [['图片'], ['视频'], ['文案']], '公开频道帖子'],
+        ['Threads', '#20222a', 't-mint', null, [['图片'], ['视频'], ['文案']], '帖子图片、视频'],
+        ['Vimeo', '#17B3E8', 't-sky', ['高清', 'bhd'], [['视频'], ['封面']], '视频内容'],
+        ['Twitch', '#9146FF', 't-lav', ['高清', 'bhd'], [['视频'], ['封面']], '精彩剪辑'],
+        ['Likee', '#FF2E63', 't-peach', null, [['视频']], '短视频'],
+        ['Lemon8', '#8A6D00', 't-yellow', null, [['图片'], ['视频'], ['文案']], '图文、视频帖子']
+      ] }
+    ],
+    stripG: '✅ <b>保存的是平台原始文件</b>，LU 不额外添加任何水印。',
+    stripA: '知乎图片带平台作者署名；个别创作者自行压入视频的台标为原文件自带。',
+    howE: '使用方法', howT: '三步保存，不用复制链接',
+    how: [['在 App 里点分享', '刷到想存的帖子，点它自己的分享按钮，不用复制链接、不用跳来跳去。'], ['选 LU 保存助手', '在分享菜单里点 LU 保存助手，再选要保存图片、视频还是文案。'], ['存好了', '内容直接进相册；文案自动复制，想长期留底还能备份到备忘录。']],
+    priceE: '价格', priceT: '一张年卡，用满一年', priceS: '按你常刷的平台选版本，付款后系统自动发卡。',
+    newsE: '更新动态', newsT: '最近更新',
+    news: [['画质升级', '快手、微博、皮皮虾画质提升', '能取到的最高画质再上一档，保存时可选的档位更多了。'], ['新增', 'Telegram 支持视频', '公开频道的图片、视频、文案都能存了。'], ['提速', '重复解析秒出', '同一条帖子再次保存时，几乎不用等。']],
+    faqE: '常见问题', faqT: '购买前你可能想问',
+    faq: [['买完多久能用上？', '付款后系统自动发卡，在订单页就能看到卡密；把快捷指令添加到 iPhone，打开粘贴卡密激活，马上就能用。'], ['年卡从什么时候开始算？', '从你第一次激活那天起算 365 天，没激活之前不计时；一张卡一个人用，你自己的 iPhone、iPad 都能用。'], ['保存的画质怎么样？', '每个平台砖块上标的就是能存到的最高画质：标 4K 的平台最高 4K，标高清的最高 1080p；帖子本身画质低时，按原帖最高的存。'], ['需要装 App 吗？', '不用。快捷指令就能完成保存；想要实况照片效果，再配免费的 LU Moment App 即可。'], ['平台改版了不能用了怎么办？', '平台调整后我们会跟进更新，更新都是免费的；新版本出来后按提示换上新版继续用，年卡有效期不受影响。']]
+  },
+  en: {
+    nav: [['#modes', 'Features'], ['#plats', 'Platforms'], ['#price', 'Pricing'], ['#faq', 'FAQ']],
+    eyebrow: 'iPhone Shortcut · Annual Pass',
+    h1: 'Every video &amp; photo you love,<br><span class="grad">saved in one tap</span>',
+    sub: 'See a post you like? Tap Share, tap LU — saved.<br>23 platforms, one Shortcut.',
+    cta1: 'Get the Annual Pass', cta2: 'See how it works',
+    note: '365 days from first activation · Instant automatic delivery · One pass per person',
+    cap: 'The cutest cat video 🐱<br>#pets #feelgood', dim1: 'Copy Link', dim2: 'Report', lurow: 'LU Saver · Save Video', toast: '✅ Video saved to Photos',
+    modesE: 'FEATURES', modesT: 'One Shortcut, 8 Features', modesS: 'Pick a mode from the menu when you save — the platform wall below shows what each platform supports.',
+    modes: [['📸', 'Save Photos', 'Galleries and original images — every picture in a post, saved at once'], ['🎬', 'Save Videos', 'Pick the quality you want when a post offers several'], ['🖼', 'Save Covers', 'Grab the video cover on its own — handy for materials and wallpapers'], ['🎧', 'Extract Audio', 'Save just the sound from a video as an audio file'], ['📋', 'Copy Text', 'Titles, captions and hashtags, copied in one tap'], ['📥', 'Back Up to Notes', 'Text together with photos and videos, filed into Notes for keeps'], ['◎', 'Live Photos', 'Save motion Live images; with the LU Moment app they play as Live Photos'], ['💬', 'Feedback', 'Something off? Send feedback right inside the Shortcut — it reaches the seller']],
+    platsE: 'PLATFORMS', platsT: '23 platforms, one Shortcut', platsS: 'China and overseas, covered — the apps you scroll every day are all here.',
+    groups: [
+      { t: 'Chinese Platforms', n: '9 platforms · Domestic / Universal plans', tiles: [
+        ['Douyin', '#20222a', 't-pink', ['4K', 'b4k'], [['Photos'], ['Videos'], ['Cover'], ['Audio'], ['Text'], ['Notes'], ['Live', 1]], 'Posts, videos and Live posts'],
+        ['Kuaishou', '#FF4906', 't-peach', ['SD', 'bsd'], [['Photos'], ['Videos'], ['Text']], 'Videos and photo sets'],
+        ['Bilibili', '#FB7299', 't-pink', ['HD', 'bhd'], [['Photos'], ['Videos'], ['Cover'], ['Text']], 'Videos, posts and articles'],
+        ['Weibo', '#E6162D', 't-yellow', ['SD', 'bsd'], [['Photos'], ['Videos'], ['Cover'], ['Text']], 'Videos and posts'],
+        ['Xigua', '#FF5A00', 't-peach', ['4K', 'b4k'], [['Videos'], ['Cover'], ['Text']], 'Long-form landscape video'],
+        ['Toutiao', '#F04142', 't-pink', null, [['Photos'], ['Text']], 'Articles & images'],
+        ['Pipixia', '#FF7A1A', 't-peach', ['SD', 'bsd'], [['Videos'], ['Cover']], 'Funny-video community'],
+        ['Zhihu', '#0066FF', 't-sky', ['SD', 'bsd'], [['Photos'], ['Text']], 'Images and text from answers & articles'],
+        ['WeChat Articles', '#07C160', 't-mint', ['SD', 'bsd'], [['Photos'], ['Videos'], ['Audio'], ['Text']], 'Whole official-account articles']
+      ] },
+      { t: 'Overseas Platforms', n: '14 platforms · Overseas / Universal plans', tiles: [
+        ['YouTube', '#FF0000', 't-pink', ['HD', 'bhd'], [['Videos'], ['Cover'], ['Audio'], ['Text']], 'Up to 1080p'],
+        ['Instagram', '#E1306C', 't-lav', ['SD', 'bsd'], [['Photos'], ['Videos'], ['Cover'], ['Live', 1]], 'Posts and Reels'],
+        ['TikTok', '#20222a', 't-sky', ['HD', 'bhd'], [['Photos'], ['Videos'], ['Audio'], ['Text'], ['Live', 1]], 'Videos and photo sets'],
+        ['X', '#20222a', 't-lav', ['4K', 'b4k'], [['Photos'], ['Videos'], ['Text']], 'Post photos and videos'],
+        ['Reddit', '#FF4500', 't-peach', ['HD', 'bhd'], [['Photos'], ['Videos'], ['Text']], 'Original gallery images and videos'],
+        ['Facebook', '#1877F2', 't-sky', ['SD', 'bsd'], [['Photos'], ['Videos']], 'Posts and Reels'],
+        ['Pinterest', '#E60023', 't-pink', ['SD', 'bsd'], [['Photos'], ['Videos']], 'Photo and video Pins'],
+        ['Snapchat', '#C9A227', 't-yellow', ['SD', 'bsd'], [['Videos']], 'Public video content'],
+        ['Telegram', '#229ED9', 't-sky', null, [['Photos'], ['Videos'], ['Text']], 'Public channel posts'],
+        ['Threads', '#20222a', 't-mint', null, [['Photos'], ['Videos'], ['Text']], 'Post photos and videos'],
+        ['Vimeo', '#17B3E8', 't-sky', ['HD', 'bhd'], [['Videos'], ['Cover']], 'Video content'],
+        ['Twitch', '#9146FF', 't-lav', ['HD', 'bhd'], [['Videos'], ['Cover']], 'Clips'],
+        ['Likee', '#FF2E63', 't-peach', null, [['Videos']], 'Short videos'],
+        ['Lemon8', '#8A6D00', 't-yellow', null, [['Photos'], ['Videos'], ['Text']], 'Photo and video posts']
+      ] }
+    ],
+    stripG: '✅ <b>You get the platform\'s original file</b> — LU never adds a watermark of its own.',
+    stripA: 'Zhihu images carry the platform\'s author credit; a logo baked into a video by its creator is part of the original file.',
+    howE: 'HOW IT WORKS', howT: 'Three steps — no link copying',
+    how: [['Tap Share in the app', 'On the post you want, tap its own Share button. No copying links, no jumping between apps.'], ['Choose LU Saver', 'Pick LU Saver in the share sheet, then choose photos, video or text.'], ['Saved', 'Everything lands in your Photos; text is copied for you, and you can file it into Notes for keeps.']],
+    priceE: 'PRICING', priceT: 'One pass, a full year', priceS: 'Pick the plan for the platforms you use. Your card is issued automatically after payment.',
+    newsE: 'WHAT\'S NEW', newsT: 'Latest updates',
+    news: [['Quality', 'Kuaishou, Weibo & Pipixia quality boost', 'The highest available quality goes a tier higher, with more tiers to pick when you save.'], ['New', 'Telegram video support', 'Photos, videos and text from public channels can now be saved.'], ['Faster', 'Repeat saves are instant', 'Saving the same post again takes almost no waiting.']],
+    faqE: 'FAQ', faqT: 'Before you buy',
+    faq: [['How soon can I use it after paying?', 'Your card is issued automatically after payment and shows right on your order page. Add the Shortcut to your iPhone, paste the card to activate, and you\'re ready to go.'], ['When does the year start?', '365 days from the day you first activate — the clock doesn\'t run before that. One pass is for one person; your own iPhone and iPad both work.'], ['What quality do saves come in?', 'The badge on each platform tile is the best quality it saves at: 4K where it says 4K, up to 1080p where it says HD. If a post itself is lower quality, you get the best the post offers.'], ['Do I need an app?', 'No — the Shortcut does the saving. For the Live Photo effect, add the free LU Moment app.'], ['What if a platform changes and saving stops working?', 'We keep LU updated when platforms change, and updates are free. When a new version is out, swap it in as prompted and keep going — your pass validity isn\'t affected.']]
+  }
+};
+function mkFragments(lang) {
+  const M = MKT[lang];
+  const nav = M.nav.map(a => '<a class="nl" href="' + a[0] + '">' + a[1] + '</a>').join('');
+  const hero = '<div class="eyebrow">' + M.eyebrow + '</div><h1>' + M.h1 + '</h1><p class="sub">' + M.sub + '</p><div class="cta"><button class="btn btn-main" data-go="#price">' + M.cta1 + '</button><button class="btn btn-ghost" data-go="#how">' + M.cta2 + '</button></div><div class="hero-note">' + M.note + '</div>'
+    + '<div class="stage"><div class="phone"><div class="screen"><div class="notch"></div><div class="vid"><div class="play">▶</div></div><div class="cap">' + M.cap + '</div><div class="sheet"><div class="srow dim">' + M.dim1 + '</div><div class="srow dim">' + M.dim2 + '</div><div class="srow lu"><span class="ic">LU</span>' + M.lurow + '</div></div><div class="toast">' + M.toast + '</div></div></div></div>';
+  const modes = '<div class="sec-eyebrow">' + M.modesE + '</div><h2>' + M.modesT + '</h2><p class="sec-sub">' + M.modesS + '</p><div class="modes">' + M.modes.map(m => '<div class="mode"><div class="e">' + m[0] + '</div><div class="mn">' + m[1] + '</div><div class="md">' + m[2] + '</div></div>').join('') + '</div>';
+  const tile = t => '<div class="plat ' + t[2] + '"><div class="n"><span class="dot" style="background:' + t[1] + '"></span>' + t[0] + (t[3] ? '<span class="q ' + t[3][1] + '">' + t[3][0] + '</span>' : '') + '</div>' + (t[4].length ? '<div class="chips">' + t[4].map(c => '<span class="chip' + (c[1] ? ' live' : '') + '">' + c[0] + '</span>').join('') + '</div>' : '') + '<div class="pd">' + t[5] + '</div></div>';
+  const plats = '<div class="sec-eyebrow">' + M.platsE + '</div><h2>' + M.platsT + '</h2><p class="sec-sub">' + M.platsS + '</p>' + M.groups.map(g => '<div class="group-h"><span class="gt">' + g.t + '</span><span class="gn">' + g.n + '</span></div><div class="plat-grid">' + g.tiles.map(tile).join('') + '</div>').join('') + '<div class="strip green">' + M.stripG + '</div><div class="strip amber">' + M.stripA + '</div>';
+  const how = '<div class="sec-eyebrow">' + M.howE + '</div><h2>' + M.howT + '</h2><div class="steps">' + M.how.map((s, i) => '<div class="stepc"><div class="num">' + (i + 1) + '</div><h3>' + s[0] + '</h3><p>' + s[1] + '</p></div>').join('') + '</div>';
+  const phead = '<div class="sec-eyebrow">' + M.priceE + '</div><h2>' + M.priceT + '</h2><p class="sec-sub">' + M.priceS + '</p>';
+  const news = '<div class="sec-eyebrow">' + M.newsE + '</div><h2>' + M.newsT + '</h2><div class="news">' + M.news.map(n => '<div class="item"><span class="v">' + n[0] + '</span><div><div class="nt">' + n[1] + '</div><div class="nd">' + n[2] + '</div></div></div>').join('') + '</div>';
+  const faq = '<div class="sec-eyebrow">' + M.faqE + '</div><h2>' + M.faqT + '</h2><div class="faq">' + M.faq.map(f => '<div class="q"><h3>' + f[0] + '</h3><p>' + f[1] + '</p></div>').join('') + '</div>';
+  return { nav, hero, modes, plats, how, phead, news, faq };
+}
+// 页面脚本第一段：解码营销载荷并注入占位区，随后绑定 hero 按钮的平滑滚动，并开启 /buy 的右键菜单拦截
+const BUY_DECODE_JS = '(function(){var p=document.getElementById("mkp");if(p){try{var b=atob(p.textContent.replace(/\\s+/g,""));var u=new Uint8Array(b.length);for(var i=0;i<b.length;i++)u[i]=b.charCodeAt(i);var j=JSON.parse(new TextDecoder("utf-8").decode(u));for(var k in j){var e=document.querySelector("[data-mk=\\""+k+"\\"]");if(e)e.innerHTML=j[k]}var gs=document.querySelectorAll("[data-go]");for(var g=0;g<gs.length;g++)gs[g].addEventListener("click",function(){var t=document.querySelector(this.getAttribute("data-go"));if(t)t.scrollIntoView({behavior:"smooth"})});document.addEventListener("contextmenu",function(e){e.preventDefault()})}catch(e){}}})();';
 function buyPageHtml(lang) {
   normalizeData();
   const S = BUY_STR[lang];
+  const B2 = BUY2_STR[lang];
   const cfg = data.buyConfig;
   const wxLink = '<a href="javascript:void(0)" onclick="wxCopy()">' + S.CONTACT_LINK + '</a>';
-  const tierCard = (t, name, desc, price) => '<div class="tier' + (t === 'all' ? ' on' : '') + '" data-t="' + t + '" onclick="selTier(this)"><div><div class="tn">' + name + (t === 'all' ? ' <span class="rec">' + S.V7 + '</span>' : '') + '</div><div class="td">' + desc + '</div></div><div class="tp">¥' + price + '</div></div>';
-  const tiersHtml = '<div class="tiers">' + tierCard('cn', S.V1, S.V2A + '<br>' + S.V2B, cfg.priceCn) + tierCard('global', S.V3, S.V4A + '<br>' + S.V4B, cfg.priceGlobal) + tierCard('all', S.V5, S.V6A + '<br>' + S.V6B, cfg.priceAll) + '</div>';
+  const li = a => a.map(x => '<li>' + x + '</li>').join('');
+  const tierCard = (t, name, price, items, btn, hot) => '<div class="tier' + (hot ? ' hot' : '') + (t === 'all' ? ' on' : '') + '" data-t="' + t + '" onclick="selTier(this)">' + (hot ? '<span class="tag">' + B2.TAG + '</span>' : '') + '<div class="tn">' + name + '</div><div class="tp">¥' + price + '<small> ' + B2.PER + '</small></div><ul>' + li(items) + '</ul><span class="tbtn" onclick="event.stopPropagation();buyTier(this)">' + btn + '</span></div>';
+  const tiersHtml = '<div class="tiers">' + tierCard('cn', S.V1, cfg.priceCn, B2.TCN, B2.TB_CN, false) + tierCard('global', S.V3, cfg.priceGlobal, B2.TGL, B2.TB_GL, false) + tierCard('all', S.V5, cfg.priceAll, B2.TAL, B2.TB_AL, true) + '</div>';
   const offNote = !cfg.enabled
     ? '<div class="tip" style="color:#c60">' + S.O12 + '</div>'
     : (!cfg.qrImg && !cfg.aliQrImg && !cfg.paypal ? '<div class="tip" style="color:#c60">' + S.O13 + '</div>' : '');
-  const faqHtml = S.FAQ.map(function (f) { return '<details class="faq"><summary>' + f[0] + '</summary><div class="fa">' + f[1] + '</div></details>'; }).join('');
-  const blobs = '<div class="blob b1"></div><div class="blob b2"></div><div class="blob b3"></div><div class="blob b4"></div>';
-  return '<!doctype html><html lang="' + lang + '"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>' + S.T1 + '</title>' + THEME_JS + '<style>' + BUY_STYLE + '</style></head><body>' + blobs + '<div class="wrap">'
-    + langToggleHtml(lang)
-    + '<div class="card">'
-    + '<img class="mascot" src="/assets/lu-sleep.jpg" alt="" onerror="this.remove()">'
-    + '<div class="badge"><i></i>' + S.H1 + '</div>'
-    + '<h1 class="heroT">' + S.H2 + '</h1>'
-    + '<div class="brandsub">' + S.H3 + '</div>'
-    + '<div class="flow"><span>' + S.H4 + '</span><b>→</b><span>' + S.H5 + '</span><b>→</b><span>' + S.H6 + '</span></div>'
-    + '<div class="tagline">' + S.H7 + '</div>'
-    + '<div class="chips"><span class="chip">' + S.H8 + '</span><span class="chip">' + S.H9 + '</span><span class="chip">' + S.H10 + '</span><span class="chip">' + S.H11 + '</span></div>'
-    + '</div>'
-    + '<div class="card"><div class="sect">' + S.P1 + '</div>'
-    + platGridHtml(lang)
-    + '<div class="tip" style="margin-top:10px">' + S.P4 + '</div></div>'
-    + '<div class="card"><div class="sect">' + S.WHY + '</div>'
-    + advHtml(lang)
-    + '</div>'
-    + '<div class="card">'
-    + '<div class="strip st-ok"><span class="slab">' + S.S1 + '</span>' + S.S2 + '</div>'
-    + '<div class="strip st-warn"><span class="slab">' + S.S3 + '</span>' + S.S4 + '</div>'
-    + '<div class="strip st-no"><span class="slab">' + S.S5 + '</span>' + S.S6 + '</div>'
-    + '<div class="strip st-ok">' + S.WMG + '</div>'
-    + '<div class="strip st-warn">' + S.WMA + '</div>'
-    + '</div>'
-    + '<div class="card"><div class="sect">' + S.O1 + '</div>'
+  const payload = Buffer.from(JSON.stringify(mkFragments(lang)), 'utf8').toString('base64');
+  const Lsub = {}; for (const k of ['O9', 'O10', 'E3', 'L6', 'L8', 'L9', 'L10', 'L11', 'STAT']) Lsub[k] = S[k];
+  return '<!doctype html><html lang="' + lang + '"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>' + S.T1 + '</title><style>' + PAGE_STYLE + BUY_PROTECT_CSS + '</style></head><body><div class="wrap">'
+    + '<nav><div class="logo">LU</div><div class="brand">' + (lang === 'en' ? 'LU Saver' : 'LU 保存助手') + '</div><span data-mk="nav"></span>' + langToggleHtml(lang) + '</nav>'
+    + '<div class="hero" data-mk="hero"></div>'
+    + '<section id="modes" data-mk="modes"></section>'
+    + '<section id="plats" data-mk="plats"></section>'
+    + '<section id="how" data-mk="how"></section>'
+    + '<section id="price"><div data-mk="phead"></div>'
+    + tiersHtml
+    + '<div class="card" id="ordCard"><div class="sect">' + S.O1 + '</div>'
     + '<div class="steps4"><span class="stp"><i>1</i>' + S.O2 + '</span><span class="sarr">›</span><span class="stp"><i>2</i>' + S.O3 + '</span><span class="sarr">›</span><span class="stp"><i>3</i>' + S.O4 + '</span><span class="sarr">›</span><span class="stp"><i>4</i>' + S.O5 + '</span></div>'
     + '<div class="oversea">' + S.O6.replace('{contact}', wxLink) + '</div>'
     + offNote
-    + tiersHtml
     + '<div class="tip" style="margin:4px 0 12px">' + S.O7 + '</div>'
     + '<input id="contact" placeholder="' + S.O8 + '" maxlength="100">'
-    + '<button class="btn" id="go" onclick="createOrder()">' + S.O9 + '</button>'
+    + '<button class="btn blk" id="go" onclick="createOrder()">' + S.O9 + '</button>'
     + '<div class="tip">' + S.O11 + '</div>'
-    + '</div>'
+    + '</div></section>'
     + videoSectionHtml(lang)
     + '<div class="card"><div class="sect">' + S.L1 + '</div>'
     + '<input id="lkNo" placeholder="' + S.L2 + '" maxlength="30" style="margin-bottom:10px">'
     + '<input id="lkContact" placeholder="' + S.L3 + '" maxlength="100">'
-    + '<button class="btn" onclick="lookupOrder()">' + S.L4 + '</button>'
+    + '<button class="btn blk" onclick="lookupOrder()">' + S.L4 + '</button>'
     + '<div id="lkRes"></div>'
     + '<div class="tip">' + S.L5 + '</div></div>'
-    + '<div class="card"><div class="sect">' + S.F0 + '</div>'
-    + faqHtml
-    + '</div>'
+    + '<section data-mk="news"></section>'
+    + '<section id="faq" data-mk="faq"></section>'
     + '<div class="foot"><a class="wa waGate" style="display:none" href="https://wa.me/qr/EFJ3YOGDCS3YI1" target="_blank" rel="noopener">' + S.C1 + '</a><br><a href="javascript:void(0)" onclick="wxCopy()">' + S.C2 + '</a> · <a href="https://xhslink.com/m/4ZWouTOYhVU" target="_blank">' + S.C3 + '</a><br>' + S.C4 + '</div>'
-    + '</div>' + wxModalHtml(lang) + '<script>'
-    + 'var L=' + JSON.stringify(S).replace(/</g, '\\u003c') + ';'
+    + '</div>' + wxModalHtml(lang)
+    + '<div id="mkp" style="display:none">' + payload + '</div>'
+    + '<script>' + BUY_DECODE_JS
+    + 'var L=' + JSON.stringify(Lsub).replace(/</g, '\\u003c') + ';'
     + 'function F(t,m){return String(t).replace(/\\{(\\w+)\\}/g,function(_,k){return m&&m[k]!=null?m[k]:""})}'
     + 'var selT="all";function selTier(el){selT=el.getAttribute("data-t")||"all";var ts=document.querySelectorAll(".tier");for(var i=0;i<ts.length;i++)ts[i].classList.toggle("on",ts[i]===el)}'
+    + 'function buyTier(el){var c=el.closest(".tier");if(c)selTier(c);var o=document.getElementById("ordCard");if(o)o.scrollIntoView({behavior:"smooth"})}'
     + 'async function createOrder(){var btn=document.getElementById("go");btn.disabled=true;btn.textContent=L.O10;try{var r=await fetch("/api/buy/create",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({contact:document.getElementById("contact").value,tier:selT})});var d=await r.json();if(d.ok&&d.orderNo){location.href="/buy/"+d.orderNo}else{alert(d.error||L.E3);btn.disabled=false;btn.textContent=L.O9}}catch(e){alert(L.L11);btn.disabled=false;btn.textContent=L.O9}}'
-    + 'async function lookupOrder(){var res=document.getElementById("lkRes");res.innerHTML="<div class=\\"tip\\">"+L.L6+"</div>";try{var r=await fetch("/api/buy/lookup",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({orderNo:document.getElementById("lkNo").value,contact:document.getElementById("lkContact").value})});var d=await r.json();if(d.ok){var st=L.STAT[d.status]||d.status;var h="<div class=\\"tip\\" style=\\"color:#2c7a3f;font-weight:600\\">"+F(L.L8,{status:st})+"</div>";if(d.status!=="cancelled")h+="<a class=\\"btn\\" href=\\""+d.url+"\\">"+L.L9+"</a>";res.innerHTML=h}else{res.innerHTML="<div class=\\"tip\\" style=\\"color:#c60\\">"+(d.error||L.L10)+"</div>"}}catch(e){res.innerHTML="<div class=\\"tip\\" style=\\"color:#c60\\">"+L.L11+"</div>"}}'
+    + 'async function lookupOrder(){var res=document.getElementById("lkRes");res.innerHTML="<div class=\\"tip\\">"+L.L6+"</div>";try{var r=await fetch("/api/buy/lookup",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({orderNo:document.getElementById("lkNo").value,contact:document.getElementById("lkContact").value})});var d=await r.json();if(d.ok){var st=L.STAT[d.status]||d.status;var h="<div class=\\"tip\\" style=\\"color:#2c7a3f;font-weight:600\\">"+F(L.L8,{status:st})+"</div>";if(d.status!=="cancelled")h+="<a class=\\"btn blk\\" href=\\""+d.url+"\\">"+L.L9+"</a>";res.innerHTML=h}else{res.innerHTML="<div class=\\"tip\\" style=\\"color:#c60\\">"+(d.error||L.L10)+"</div>"}}catch(e){res.innerHTML="<div class=\\"tip\\" style=\\"color:#c60\\">"+L.L11+"</div>"}}'
     + waGateJs(lang) + 'waGate();' + LANG_JS + WX_JS
     + '</' + 'script></body></html>';
 }
-// ===== 小红书订单取卡页：买家凭小红书订单号提交申请，卖家在后台核对后发卡，买家再回本页取卡。
-// 订单号无法自动核验，所以这里绝不即时发卡、也没有预生成卡池：卡密只在卖家点「发卡」时才生成。
 function claimPageHtml() {
-  const blobs = '<div class="blob b1"></div><div class="blob b2"></div><div class="blob b3"></div><div class="blob b4"></div>';
-  const selStyle = 'select{width:100%;font-size:16px;padding:13px 15px;border:1.5px solid #dde4ee;border-radius:14px;background:#fbfcfe;outline:none;font-family:inherit;margin-bottom:10px}select:focus{border-color:#87D7F5;background:#fff}';
-  return '<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>小红书订单取卡 · LU 保存助手</title><style>' + BUY_STYLE + selStyle + '</style></head><body>' + blobs + '<div class="wrap">'
-    + '<div class="card">'
+  return '<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>小红书订单取卡 · LU 保存助手</title><style>' + PAGE_STYLE + '</style></head><body><div class="wrap nw">'
+    + '<div class="card" style="margin-top:0">'
     + '<img class="mascot" src="/assets/lu-sleep.jpg" alt="" onerror="this.remove()">'
     + '<div class="badge"><i></i>小红书店铺专属取卡</div>'
     + '<h1 class="heroT">凭订单号取卡</h1>'
@@ -5149,20 +5530,20 @@ function claimPageHtml() {
     + '<input id="sNo" placeholder="小红书订单号（在小红书的订单详情里复制）" maxlength="32" style="margin-bottom:10px">'
     + '<select id="sTier"><option value="all">通用版（国内+海外都能用）</option><option value="cn">国内版</option><option value="global">海外版</option></select>'
     + '<input id="sContact" placeholder="联系方式（微信/手机号，回来取卡时要填一样的）" maxlength="100">'
-    + '<button class="btn" id="sGo" onclick="submitClaim()">提交申请</button>'
+    + '<button class="btn blk" id="sGo" onclick="submitClaim()">提交申请</button>'
     + '<div id="sRes"></div>'
     + '<div class="tip">请填你在小红书下单的那笔订单号，一笔订单只能领一张卡，重复提交也不会多发；联系方式请记牢，回来取卡时需要填一样的。提交后系统自动核对，一般 ' + CLAIM_WAIT_MINUTES + ' 分钟内发卡，之后到下方「查看卡密」处查看。</div>'
     + '</div>'
     + '<div class="card"><div class="sect">查看卡密</div>'
     + '<input id="qNo" placeholder="小红书订单号" maxlength="32" style="margin-bottom:10px">'
     + '<input id="qContact" placeholder="申请时填的联系方式" maxlength="100">'
-    + '<button class="btn" onclick="queryClaim()">查看我的卡密</button>'
+    + '<button class="btn blk" onclick="queryClaim()">查看我的卡密</button>'
     + '<div id="qRes"></div>'
     + '<div class="tip">系统一般 ' + CLAIM_WAIT_MINUTES + ' 分钟内完成核对发卡；之后在上方填订单号和申请时的联系方式，卡密就会显示在这里。如果等待较久，可能是系统繁忙或高峰期处理较慢，请稍后再查看；长时间还没看到卡密，请<a href="/contact">联系卖家</a>核实，不要重复提交。卡密只会显示给订单号和联系方式都对得上的人，请不要把订单号发给他人。</div></div>'
     + '<div class="foot"><a href="/contact">联系卖家</a> · <a href="/shop">小红书店铺</a></div>'
     + '</div><script>'
     + 'async function submitClaim(){var btn=document.getElementById("sGo");var res=document.getElementById("sRes");btn.disabled=true;btn.textContent="提交中…";try{var r=await fetch("/api/claim/submit",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({orderNo:document.getElementById("sNo").value,tier:document.getElementById("sTier").value,contact:document.getElementById("sContact").value})});var d=await r.json();if(d.ok){res.innerHTML="<div class=\\"hint\\">✅ 已提交，系统正在核对订单，一般 ' + CLAIM_WAIT_MINUTES + ' 分钟内发卡；之后凭订单号回到本页查看卡密。如遇系统繁忙或高峰期可能稍有延迟，长时间还没看到卡密，请<a href=\\"/contact\\">联系卖家</a>核实，不要重复提交。</div>"}else{res.innerHTML="<div class=\\"tip\\" style=\\"color:#c60\\">"+(d.error||"提交失败，请稍后再试")+"</div>";btn.disabled=false;btn.textContent="提交申请"}}catch(e){res.innerHTML="<div class=\\"tip\\" style=\\"color:#c60\\">网络不太顺，请稍后再试</div>";btn.disabled=false;btn.textContent="提交申请"}}'
-    + 'async function queryClaim(){var res=document.getElementById("qRes");res.innerHTML="<div class=\\"tip\\">查询中…</div>";try{var r=await fetch("/api/claim/status",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({orderNo:document.getElementById("qNo").value,contact:document.getElementById("qContact").value})});var d=await r.json();if(!d.ok){res.innerHTML="<div class=\\"tip\\" style=\\"color:#c60\\">"+(d.error||"订单号或联系方式不对，或申请不存在")+"</div>"}else if(d.status==="issued"){res.innerHTML="<div class=\\"tip\\">✅ 你的卡密（点一下即可复制）：</div><div class=\\"keybox\\" id=\\"ckey\\" title=\\"点击复制\\">"+d.card+"</div><div class=\\"tip\\">打开 LU 保存助手，按提示粘贴卡密即可激活；年卡自首次激活之日起 365 天有效。</div>"+(d.shortcutUrl?"<a class=\\"btn\\" href=\\""+d.shortcutUrl+"\\" target=\\"_blank\\" rel=\\"noopener\\">📥 安装 LU 保存助手</a><div class=\\"tip\\">还没装快捷指令？先点这里安装，再打开粘贴卡密激活。</div>":"");var kb=document.getElementById("ckey");kb.style.cursor="pointer";kb.onclick=function(){if(navigator.clipboard)navigator.clipboard.writeText(d.card)}}else if(d.status==="rejected"){res.innerHTML="<div class=\\"hint\\">这笔订单系统暂时没能核对通过。如果订单号填错了，确认后可以重新提交；有疑问请<a href=\\"/contact\\">联系卖家</a>核实。</div>"}else{res.innerHTML="<div class=\\"hint\\">⏳ 订单核对中，系统核对通过后自动发卡，一般 ' + CLAIM_WAIT_MINUTES + ' 分钟内完成；如遇系统繁忙或高峰期可能稍有延迟，请稍后再查看。长时间还没看到卡密，请<a href=\\"/contact\\">联系卖家</a>核实，不要重复提交。</div>"}}catch(e){res.innerHTML="<div class=\\"tip\\" style=\\"color:#c60\\">网络不太顺，请稍后再试</div>"}}'
+    + 'async function queryClaim(){var res=document.getElementById("qRes");res.innerHTML="<div class=\\"tip\\">查询中…</div>";try{var r=await fetch("/api/claim/status",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({orderNo:document.getElementById("qNo").value,contact:document.getElementById("qContact").value})});var d=await r.json();if(!d.ok){res.innerHTML="<div class=\\"tip\\" style=\\"color:#c60\\">"+(d.error||"订单号或联系方式不对，或申请不存在")+"</div>"}else if(d.status==="issued"){res.innerHTML="<div class=\\"tip\\">✅ 你的卡密（点一下即可复制）：</div><div class=\\"keybox\\" id=\\"ckey\\" title=\\"点击复制\\">"+d.card+"</div><div class=\\"tip\\">打开 LU 保存助手，按提示粘贴卡密即可激活；年卡自首次激活之日起 365 天有效。</div>"+(d.shortcutUrl?"<a class=\\"btn blk\\" href=\\""+d.shortcutUrl+"\\" target=\\"_blank\\" rel=\\"noopener\\">📥 安装 LU 保存助手</a><div class=\\"tip\\">还没装快捷指令？先点这里安装，再打开粘贴卡密激活。</div>":"");var kb=document.getElementById("ckey");kb.style.cursor="pointer";kb.onclick=function(){if(navigator.clipboard)navigator.clipboard.writeText(d.card)}}else if(d.status==="rejected"){res.innerHTML="<div class=\\"hint\\">这笔订单系统暂时没能核对通过。如果订单号填错了，确认后可以重新提交；有疑问请<a href=\\"/contact\\">联系卖家</a>核实。</div>"}else{res.innerHTML="<div class=\\"hint\\">⏳ 订单核对中，系统核对通过后自动发卡，一般 ' + CLAIM_WAIT_MINUTES + ' 分钟内完成；如遇系统繁忙或高峰期可能稍有延迟，请稍后再查看。长时间还没看到卡密，请<a href=\\"/contact\\">联系卖家</a>核实，不要重复提交。</div>"}}catch(e){res.innerHTML="<div class=\\"tip\\" style=\\"color:#c60\\">网络不太顺，请稍后再试</div>"}}'
     + '</' + 'script></body></html>';
 }
 function orderPageHtml(o, lang) {
@@ -5734,8 +6115,8 @@ const server = http.createServer(async (req, res) => {
       const cfg = data.appConfig || { latestVer: 0, updateNote: '', updateUrl: '' };
       const esc = s => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
       const noteHtml = esc(cfg.updateNote).replace(/\n/g, '<br>');
-      const btn = cfg.updateUrl ? '<a class="btn" href="' + esc(cfg.updateUrl) + '">⬇️ 获取新版本</a>' : '';
-      const html = '<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>保存助手 · 版本更新</title>' + THEME_JS + '<style>body{font-family:-apple-system,sans-serif;margin:0;background:var(--wash,#f7f7f8);color:#20222a}.wrap{max-width:560px;margin:0 auto;padding:36px 20px}.card{background:rgba(255,255,255,.85);border-radius:16px;padding:24px;box-shadow:0 10px 30px rgba(244,114,182,.10)}h1{font-size:21px;margin:0 0 6px}.ver{color:#5f666e;font-size:13px;margin-bottom:16px}.note{font-size:15px;line-height:1.7;white-space:normal}.btn{display:block;text-align:center;background:#111;color:#fff;text-decoration:none;font-size:17px;padding:14px;border-radius:12px;margin:22px 0 14px}.tip{color:#5f666e;font-size:13px;line-height:1.7}' + THEME_CSS + '</style></head><body><div class="wrap"><div class="card"><img src="/assets/lu-sleep.jpg" alt="" style="float:right;width:76px;height:76px;object-fit:cover;border-radius:16px;box-shadow:0 8px 20px rgba(0,0,0,.12);margin:0 0 8px 14px" onerror="this.remove()"><h1>📲 保存助手有新版本啦</h1><div class="ver">最新版本 v' + (cfg.latestVer || 0) + '</div><div class="note">' + (noteHtml || '本次更新优化了使用体验。') + '</div>' + btn + '<div class="tip">更新方法：点按钮添加新版，添加后把旧版删掉即可。<br>放心：你的卡密和激活都在云端，更新后<b>不用重新激活、不用重新填卡</b>，直接用。</div></div></div></body></html>';
+      const btn = cfg.updateUrl ? '<a class="btn blk" href="' + esc(cfg.updateUrl) + '">⬇️ 获取新版本</a>' : '';
+      const html = '<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>保存助手 · 版本更新</title><style>' + PAGE_STYLE + '</style></head><body><div class="wrap nw"><div class="card" style="margin-top:0"><img class="mascot" src="/assets/lu-sleep.jpg" alt="" onerror="this.remove()"><div class="badge"><i></i>版本更新</div><h1 class="heroT">📲 保存助手有新版本啦</h1><div class="brandsub">最新版本 v' + (cfg.latestVer || 0) + '</div><div class="note">' + (noteHtml || '本次更新优化了使用体验。') + '</div>' + btn + '<div class="tip">更新方法：点按钮添加新版，添加后把旧版删掉即可。<br>放心：更新后<b>不用重新激活、不用重新填卡</b>，直接用。</div></div></div></body></html>';
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(html);
     }
 
