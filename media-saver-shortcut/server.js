@@ -183,16 +183,106 @@ function parseCacheSet(key, payload, ttlSec) {
   parseCacheMem.set(key, { payload, exp: Date.now() + (ttlSec ? ttlSec * 1000 : PARSE_CACHE_PERM_REFRESH_MS) });
 }
 
+// ===== 图片防盗链代理（ytfix34）：微博图床 wx*.sinaimg.cn 无 Referer 直接 403 回 HTML，
+// 快捷指令裸下载存不到图却报成功（2026-12-11 Jn 实测）。服务器侧把这类图片地址改写成
+// 本站签名代理 /api/img-proxy，代理带正确 Referer 取图再吐给手机——所有指令版本/模式
+// 一并修复，指令零改动。签名 = HMAC-SHA256(proxySecret, 'img-proxy:'+原地址)，不设过期：
+// 解析缓存里存的仍是原始地址，改写只发生在下发时（命中/未命中/关缓存三条路一致），
+// 缓存 TTL 与签名寿命互不影响；旧缓存里的裸 sinaimg 地址命中时也会被改写修复。
+// 白名单只收实测「无 Referer 403、带 Referer 200」的图床（2026-12-11 逐个实测：
+// 抖音 douyinpic / 快手 yximgs / B站 hdslb / 皮皮虾 byteimg / 公众号 qpic 裸下均 200，不入列）。
+const IMG_PROXY_RULES = [
+  { host: /(^|\.)sinaimg\.cn$/i, referer: 'https://weibo.com/' },
+];
+function imgProxyRuleFor(rawUrl) {
+  try {
+    const h = new URL(String(rawUrl || '')).hostname;
+    return IMG_PROXY_RULES.find(r => r.host.test(h)) || null;
+  } catch { return null; }
+}
+function imgProxySign(rawUrl) {
+  return crypto.createHmac('sha256', proxySecret()).update('img-proxy:' + rawUrl).digest('hex');
+}
+function imgProxyUrl(rawUrl) {
+  return SITE_BASE + '/api/img-proxy?u=' + Buffer.from(String(rawUrl), 'utf8').toString('base64url') + '&s=' + imgProxySign(String(rawUrl));
+}
+// 下发前改写：media[].url、variants[].url、urls[] 里命中白名单图床的地址换成代理地址。
+// 返回浅拷贝，不动缓存里存的原始结果对象。
+function rewriteImgProxyMedia(result) {
+  if (!result || !Array.isArray(result.media)) return result;
+  let changed = false;
+  const rw = (u) => {
+    if (typeof u === 'string' && imgProxyRuleFor(u)) { changed = true; return imgProxyUrl(u); }
+    return u;
+  };
+  const media = result.media.map(m => {
+    if (!m || typeof m !== 'object') return m;
+    const out = { ...m, url: rw(m.url) };
+    if (Array.isArray(m.variants)) out.variants = m.variants.map(v => (v && typeof v === 'object') ? { ...v, url: rw(v.url) } : v);
+    if (Array.isArray(m.urls)) out.urls = m.urls.map(rw);
+    return out;
+  });
+  return changed ? { ...result, media } : result;
+}
+async function handleImgProxy(req, res, uParam, sParam) {
+  const notFound = () => { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('not found'); };
+  let target = '';
+  try { target = Buffer.from(String(uParam || ''), 'base64url').toString('utf8'); } catch { return notFound(); }
+  if (!/^https?:\/\//i.test(target)) return notFound();
+  const rule = imgProxyRuleFor(target);
+  if (!rule) return notFound();
+  const expect = imgProxySign(target);
+  const got = Buffer.from(String(sParam || ''), 'utf8');
+  const want = Buffer.from(expect, 'utf8');
+  if (got.length !== want.length || !crypto.timingSafeEqual(got, want)) return notFound();
+  try {
+    const ctl = new AbortController();
+    const to = setTimeout(() => ctl.abort(), 30000);
+    let up;
+    try {
+      up = await fetch(target, {
+        redirect: 'follow',
+        signal: ctl.signal,
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+          'Referer': rule.referer,
+          'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+        },
+      });
+    } finally { clearTimeout(to); }
+    if (!up.ok || !up.body) { console.log('[img-proxy] upstream HTTP ' + up.status); return notFound(); }
+    const ct = up.headers.get('content-type') || 'application/octet-stream';
+    if (!/^image\//i.test(ct)) { console.log('[img-proxy] upstream non-image ct=' + ct); try { await up.body.cancel(); } catch {} return notFound(); }
+    const headers = { 'Content-Type': ct, 'Cache-Control': 'public, max-age=86400' };
+    const len = up.headers.get('content-length');
+    if (len) headers['Content-Length'] = len;
+    res.writeHead(200, headers);
+    const reader = up.body.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.length && !res.write(Buffer.from(value))) {
+        await new Promise(r => res.once('drain', r));
+      }
+    }
+    return res.end();
+  } catch (e) {
+    console.log('[img-proxy] FAIL', String((e && e.message) || e).slice(0, 120));
+    if (!res.headersSent) return notFound();
+    try { res.destroy(); } catch {}
+  }
+}
+
 // 只缓存 parseMedia 的成功返回值 {media, text}；抛错/空结果天然不进缓存
 // （异常从 parseMedia 直接冒泡，走到处理器既有 catch，失败记录逻辑不变）。
 async function parseMediaCached(rawUrl, farmat, platId) {
-  if (PARSE_CACHE_OFF) return parseMedia(rawUrl, farmat);
+  if (PARSE_CACHE_OFF) return rewriteImgProxyMedia(await parseMedia(rawUrl, farmat));
   const key = parseCacheKey(rawUrl, farmat, platId);
   const hit = await parseCacheGet(key).catch(() => null);
   if (hit && Array.isArray(hit.media) && hit.media.length) {
     console.log('[parse-cache] hit plat=' + platId, String(rawUrl).slice(0, 80));
     ledgerMarkCacheHit();
-    return hit;
+    return rewriteImgProxyMedia(hit);
   }
   const r = await parseMedia(rawUrl, farmat);
   if (r && Array.isArray(r.media) && r.media.length) {
@@ -212,7 +302,7 @@ async function parseMediaCached(rawUrl, farmat, platId) {
     } catch {}
   }
   console.log('[parse-cache] miss plat=' + platId, String(rawUrl).slice(0, 80));
-  return r;
+  return rewriteImgProxyMedia(r);
 }
 
 // ---------- 解析成本账本（为后台经营看板备数据；只记账，绝不影响解析响应） ----------
@@ -5412,13 +5502,14 @@ async function parseViaTikHub(url) {
 function probeReferer(u) {
   if (/(bilivideo\.com|hdslb\.com)/i.test(u)) return 'https://www.bilibili.com/';
   if (/googlevideo\.com/i.test(u)) return 'https://www.youtube.com/';
+  if (/(^|\.)sinaimg\.cn/i.test(u)) return 'https://weibo.com/';
   return '';
 }
 
 async function verifyMedia(media) {
   const check = async (m) => {
     // 本站合流代理链接不能探测：一探就会白白启动一次 ffmpeg 合流，直接放行
-    if (m && typeof m.url === 'string' && (m.url.includes('/api/bili-proxy?') || m.url.includes('/api/ig-proxy?') || m.url.includes('/api/ig-file?'))) return true;
+    if (m && typeof m.url === 'string' && (m.url.includes('/api/bili-proxy?') || m.url.includes('/api/ig-proxy?') || m.url.includes('/api/ig-file?') || m.url.includes('/api/img-proxy?'))) return true;
     try {
       const ctl = new AbortController();
       const to = setTimeout(() => ctl.abort(), 8000);
@@ -7043,6 +7134,8 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && u.pathname === '/api/ig-proxy') { const t = u.searchParams.get('t'); const p = igProxyVerify(t); if (!p) { console.log('[ig-proxy] verify failed len=' + String(t || '').length); res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('forbidden'); } return handleIgProxy(req, res, p); }
     // IG 短链合流（ytfix19）：mint 时载荷已存，手机只带 16 位 id 来取，避开长 URL 发送被改坏
     if (req.method === 'GET' && u.pathname === '/api/ig-file') { const p = await igFileResolve(u.searchParams.get('id')); if (!p) { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('gone'); } return handleIgProxy(req, res, p); }
+    // 图片防盗链代理（ytfix34）：签名即凭证，无需卡密；签名/白名单不过一律 404
+    if (req.method === 'GET' && u.pathname === '/api/img-proxy') return handleImgProxy(req, res, u.searchParams.get('u'), u.searchParams.get('s'));
     const buyM = u.pathname.match(/^\/buy\/([A-Za-z0-9-]+)$/);
     if (req.method === 'GET' && buyM) {
       normalizeData();
