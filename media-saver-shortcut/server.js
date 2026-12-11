@@ -86,7 +86,8 @@ const PARSE_CACHE_MIN_SEC = 60;                               // 自适应 TTL �
 const PARSE_CACHE_MAX_SEC = 6 * 3600;                         // 签名档 TTL 上限 6 小时
 const PARSE_CACHE_PROXY_TTL_SEC = 7200;                       // 本站代理令牌寿命（yt/bili/ig-proxy、ig-file 均为 2h）
 const PARSE_CACHE_PERM_REFRESH_MS = 30 * 24 * 3600 * 1000;    // 永久档刷新周期 30 天
-const PARSE_CACHE_FALLBACK_TTL = { _default: 3600, sinaweibo: 1800, vimeo: 1800, twitch: 1800, snapchat: 1800, likee: 1800 };
+const PARSE_CACHE_FALLBACK_TTL = { _default: 3600, sinaweibo: 1800, vimeo: 1800, twitch: 1800, snapchat: 1800, likee: 1800, youtube: 1800 };
+const PARSE_CACHE_TUNNEL_TTL_SEC = 1800; // ytfix47: 通道隧道直链（ytdload 等）寿命短且无过期参数，缓存上限 30 分钟
 const parseCacheMem = new Map(); // Redis 未就绪时的兜底：key -> { payload, exp }
 
 // ytfix41: key 升 v3——微博 app 通道 720p 无阶梯结果曾被缓存钉住，整批作废重解析。
@@ -136,6 +137,11 @@ function parseUrlExpiry(rawUrl, nowSec) {
     }
   }
   // 签名痕迹（抽不到具体过期时间时，用来判定「签名但寿命未知」→ 走平台回落 TTL）
+  // ytfix47: 隧道型下载主机（ytdload/tunnel/cobalt 等）链接过期回 410 且不带过期参数，
+  // 旧版不认 → 误判永久档缓存 30 天，下发死链还报成功（2026-12-11 实测）
+  if (!exp && (/(ytdload|yt[-_]?dl|tunnel|cobalt)/i.test(u.hostname) || /\/tunnel\//i.test(u.pathname))) {
+    return { exp: nowSec + PARSE_CACHE_TUNNEL_TTL_SEC + PARSE_CACHE_MARGIN_SEC, signed: true }; // +余量后实际缓存 TTL=30 分钟
+  }
   const signedHost = /(fbcdn\.net|cdninstagram\.com|googlevideo\.com|douyinvod\.com|zjcdn\.com|weibocdn\.com|bytecdn|bytedance|akamaized\.net|video\.weibo\.com|telegram|kwaicdn)/i.test(u.hostname);
   const signedParam = ['ssig', 'sig', 'signature', 'x-signature', 'policy', 'auth_key', 'hdnea', 'token', 'hmac'].some((k) => q.has(k));
   return { exp, signed: !!exp || signedHost || signedParam };
@@ -158,8 +164,12 @@ function parseCachePlanFor(media, platId) {
     if (r.signed) anySigned = true;
     if (r.exp && r.exp < earliest) earliest = r.exp;
   }
-  // 一条签名地址都没有 → 永久档
-  if (!anySigned && earliest === Infinity) return { tier: 'permanent', ttlSec: null };
+  // 一条签名地址都没有 → 永久档；但 YouTube 例外（ytfix47）：视频/音频直链必过期，
+  // 认不出的主机形态一律按签名档 30 分钟封顶，绝不进永久档
+  if (!anySigned && earliest === Infinity) {
+    if (platId === 'youtube') return { tier: 'signed', ttlSec: PARSE_CACHE_TUNNEL_TTL_SEC };
+    return { tier: 'permanent', ttlSec: null };
+  }
   // 有明确过期时间 → 自适应：最早过期 − 20 分钟余量，上限 6h、无下限硬顶（ytfix35）；
   // 扣掉余量后不足 PARSE_CACHE_MIN_SEC → ttlSec=0 表示不缓存（调用方跳过存入），
   // 绝不让缓存活得比直链久、下发死链。
@@ -322,18 +332,55 @@ async function handleImgProxy(req, res, uParam, sParam) {
   }
 }
 
+
+// ytfix47: YouTube 缓存命中探活——旧永久档里可能躺着已过期隧道链（410），
+// 命中时对主视频/音频链做 Range 探活，明确已死（403/404/410/451）才判未命中重解析；
+// 超时/网络错误等含糊结果一律放行，避免探活故障引发重解析风暴。
+async function ytCachedMediaAlive(media) {
+  const m = (media || []).find(x => x && (x.type === 'video' || x.type === 'audio') && typeof x.url === 'string' && /^https?:\/\//i.test(x.url));
+  if (!m) return true;
+  if (m.url.includes('/api/yt-proxy?')) return true; // 本站代理令牌由 TTL 管，不探（探会触发合流）
+  try {
+    const ctl = new AbortController();
+    const to = setTimeout(() => ctl.abort(), 3000);
+    let r;
+    try {
+      r = await fetch(m.url, { redirect: 'follow', signal: ctl.signal, headers: { 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15', 'Range': 'bytes=0-0', 'Referer': 'https://www.youtube.com/' } });
+    } finally { clearTimeout(to); }
+    try { if (r.body) await r.body.cancel(); } catch {}
+    if ([403, 404, 410, 451].includes(r.status)) { console.log('[parse-cache] youtube hit DEAD status=' + r.status + ' host=' + (() => { try { return new URL(m.url).hostname; } catch { return '?'; } })()); return false; }
+    return true;
+  } catch { return true; }
+}
+
+// ytfix47: YouTube 首跑失败重试一次（实测首跑 422、重试即成功）；封顶拦截与
+// 总时限繁忙不重试（前者重试多花钱，后者重试只会让买家等更久）。
+async function parseMediaYtRetry(rawUrl, farmat, platId) {
+  try { return await parseMedia(rawUrl, farmat); }
+  catch (e) {
+    if (platId !== 'youtube' || (e && e.capBlocked) || (e && e.buyer)) throw e;
+    console.log('[parse] youtube first-run FAIL, retry once:', String((e && e.message) || e).slice(0, 120));
+    return await parseMedia(rawUrl, farmat);
+  }
+}
+
 // 只缓存 parseMedia 的成功返回值 {media, text}；抛错/空结果天然不进缓存
 // （异常从 parseMedia 直接冒泡，走到处理器既有 catch，失败记录逻辑不变）。
 async function parseMediaCached(rawUrl, farmat, platId) {
-  if (PARSE_CACHE_OFF) return rewriteImgProxyMedia(await parseMedia(rawUrl, farmat));
+  if (PARSE_CACHE_OFF) return rewriteImgProxyMedia(await parseMediaYtRetry(rawUrl, farmat, platId));
   const key = parseCacheKey(rawUrl, farmat, platId);
   const hit = await parseCacheGet(key).catch(() => null);
   if (hit && Array.isArray(hit.media) && hit.media.length) {
-    console.log('[parse-cache] hit plat=' + platId, String(rawUrl).slice(0, 80));
-    ledgerMarkCacheHit();
-    return rewriteImgProxyMedia(hit);
+    // ytfix47: YouTube 命中先探活，死链（410 等）当未命中重解析并覆盖旧缓存
+    if (platId !== 'youtube' || await ytCachedMediaAlive(hit.media)) {
+      console.log('[parse-cache] hit plat=' + platId, String(rawUrl).slice(0, 80));
+      ledgerMarkCacheHit();
+      return rewriteImgProxyMedia(hit);
+    }
+    console.log('[parse-cache] youtube hit expired, reparse', String(rawUrl).slice(0, 80));
+    parseCacheMem.delete(key);
   }
-  const r = await parseMedia(rawUrl, farmat);
+  const r = await parseMediaYtRetry(rawUrl, farmat, platId);
   // ytfix40: 完整性校验不过的结果（r.noCache，如公众号残缺）只下发不缓存，下次重解析
   if (r && r.noCache) console.log('[parse-cache] skip incomplete plat=' + platId);
   else if (r && Array.isArray(r.media) && r.media.length) {
@@ -854,6 +901,8 @@ function normalizeData() {
   if (typeof data.linkCfg.videoInstallYt !== 'string') data.linkCfg.videoInstallYt = '';
   if (typeof data.linkCfg.videoUsageBili !== 'string') data.linkCfg.videoUsageBili = '';
   if (typeof data.linkCfg.videoUsageYt !== 'string') data.linkCfg.videoUsageYt = '';
+  // LU Moment App 链接（快速上手页用；空 = 按钮落到联系页，App 上架后在后台填 App Store 链接）
+  if (typeof data.linkCfg.appUrl !== 'string') data.linkCfg.appUrl = '';
   // B站合流代理的令牌签名密钥：首次启动随机生成，随数据一起持久化（Upstash/本地文件）；
   // 密钥更换只会让已发出的 2 小时令牌提前失效，无其他影响
   if (typeof data.proxySecret !== 'string' || !data.proxySecret) data.proxySecret = crypto.randomBytes(32).toString('hex');
@@ -6459,7 +6508,7 @@ ${THEME_CSS}</style></head>
 <pre id="newKeys" style="white-space:pre-wrap"></pre></div>
 <div class="card"><b>卡密列表</b><div id="list"></div></div>
 <div class="card" id="sec-platforms"><b>平台状态</b> <span class="sec-note">每个平台贴一条分享链接点「测试」，服务器会真跑一次解析（会消耗少量解析额度）；结果和备注都存在云端，重启不丢。状态不对时先看详情，再去对应通道处理。</span><div id="plats" style="margin-top:10px"></div></div>
-<div class="card" id="sec-settings"><b>⚙️ 设置</b> <span class="sec-note">发布新版指令后：把版本号改大、填更新说明和新版 iCloud 链接保存。旧版买家每次运行时会收到更新提示，直到换上新版为止（新版指令里写死的版本号要和这里一致）。</span><br><br><b style="font-size:14.5px;color:var(--ink)">版本更新弹窗</b><br><br>最新版本号 <input id="cfgVer" type="number" style="width:80px"> 更新链接 <input id="cfgUrl" placeholder="新版指令的 iCloud 链接" style="width:320px"><br><br><textarea id="cfgNote" rows="4" style="width:100%;box-sizing:border-box" placeholder="更新说明，如：本次更新：1. 新增 XX；2. 修复 XX"></textarea><br>SaverAPI 包月到期日 <input id="cfgSaverExp" type="date"> <span class="sec-note">经营看板用它算包月剩余天数；留空显示未设置。和更新设置一起保存。</span><br><br><button onclick="saveCfg()">保存更新设置</button> <span id="cfgTip" class="sec-note"></span><br><br><b style="font-size:14.5px;color:var(--ink)">购买设置</b> <span class="sec-note">购买页 /buy 的售价、收款方式、教程链接等都在这里，改完点「保存购买设置」。</span><br><br>售价：国内版 ¥ <input id="buyPriceCn" type="number" style="width:70px"> 海外版 ¥ <input id="buyPriceGlobal" type="number" style="width:70px"> 通用版 ¥ <input id="buyPriceAll" type="number" style="width:70px"> <label><input type="checkbox" id="buyEnabled"> 启用购买</label> <label><input type="checkbox" id="muteChk"> 静音</label><br><br>微信收款码 <input type="file" id="buyQrFile" accept="image/*" onchange="qrPick(this)"> <button onclick="qrClear()">清除收款码</button><br><img id="buyQrPrev" style="display:none;width:140px;height:140px;object-fit:contain;border:1px solid #e7e7e2;border-radius:12px;margin-top:8px"><br>支付宝收款码 <input type="file" id="buyAliQrFile" accept="image/*" onchange="aliQrPick(this)"> <button onclick="aliQrClear()">清除收款码</button><br><img id="buyAliQrPrev" style="display:none;width:140px;height:140px;object-fit:contain;border:1px solid #e7e7e2;border-radius:12px;margin-top:8px"><br>PayPal 收款链接 <input id="buyPaypal" placeholder="如 https://www.paypal.com/paypalme/你的名" style="width:320px"><br><br>指令下载链接（iCloud） <input id="buyShortcut" placeholder="如 https://www.icloud.com/shortcuts/…" style="width:320px"> <span class="sec-note">买家付款、你发卡后，订单页会出现「添加快捷指令」按钮，买家点它就能装指令</span><br><br>订单推送 SendKey（Server酱） <input id="buyPushKey" type="password" placeholder="填 Server酱 SendKey，新订单/待发卡推送到你微信" style="width:320px"> <button onclick="pushTest()">发送测试推送</button> <span id="pushTip" class="sec-note"></span><br><span class="sec-note">先填好 SendKey 点「保存购买设置」，再点「发送测试推送」确认微信能收到；不填就不推送（本页响铃提醒照常）。</span><br><br>店铺跳转链接 <input id="buyShopUrl" placeholder="如 https://xhslink.com/m/…" style="width:320px"> <span class="sec-note">指令里「去购买」打开的是本站 /shop，会自动跳转到这个地址；换店铺链接只改这里，不用重发指令</span><br><br>联系卖家跳转链接 <input id="buyContactUrl" placeholder="如 https://vlink.cc/…" style="width:320px"> <span class="sec-note">指令里「联系卖家」打开的是本站 /contact，会自动跳转到这个地址；换联系页只改这里，不用重发指令</span><br><br>B站安装教程链接 <input id="buyVideoInstallBili" placeholder="如 https://www.bilibili.com/video/BV…" style="width:320px"> <span class="sec-note">购买页教程区·中文页用；留空则中文页不显示这条</span><br><br>YouTube 安装教程链接 <input id="buyVideoInstallYt" placeholder="如 https://www.youtube.com/watch?v=…" style="width:320px"> <span class="sec-note">购买页教程区·英文页用；留空则英文页不显示这条</span><br><br>B站使用教程链接 <input id="buyVideoUsageBili" placeholder="如 https://www.bilibili.com/video/BV…" style="width:320px"> <span class="sec-note">购买页教程区·中文页用；留空则中文页不显示这条</span><br><br>YouTube 使用教程链接 <input id="buyVideoUsageYt" placeholder="如 https://www.youtube.com/watch?v=…" style="width:320px"> <span class="sec-note">购买页教程区·英文页用；留空则英文页不显示这条</span><br><br><button onclick="saveBuyCfg()">保存购买设置</button> <span id="buyCfgTip" class="sec-note"></span><br><br></div>
+<div class="card" id="sec-settings"><b>⚙️ 设置</b> <span class="sec-note">发布新版指令后：把版本号改大、填更新说明和新版 iCloud 链接保存。旧版买家每次运行时会收到更新提示，直到换上新版为止（新版指令里写死的版本号要和这里一致）。</span><br><br><b style="font-size:14.5px;color:var(--ink)">版本更新弹窗</b><br><br>最新版本号 <input id="cfgVer" type="number" style="width:80px"> 更新链接 <input id="cfgUrl" placeholder="新版指令的 iCloud 链接" style="width:320px"><br><br><textarea id="cfgNote" rows="4" style="width:100%;box-sizing:border-box" placeholder="更新说明，如：本次更新：1. 新增 XX；2. 修复 XX"></textarea><br>SaverAPI 包月到期日 <input id="cfgSaverExp" type="date"> <span class="sec-note">经营看板用它算包月剩余天数；留空显示未设置。和更新设置一起保存。</span><br><br><button onclick="saveCfg()">保存更新设置</button> <span id="cfgTip" class="sec-note"></span><br><br><b style="font-size:14.5px;color:var(--ink)">购买设置</b> <span class="sec-note">购买页 /buy 的售价、收款方式、教程链接等都在这里，改完点「保存购买设置」。</span><br><br>售价：国内版 ¥ <input id="buyPriceCn" type="number" style="width:70px"> 海外版 ¥ <input id="buyPriceGlobal" type="number" style="width:70px"> 通用版 ¥ <input id="buyPriceAll" type="number" style="width:70px"> <label><input type="checkbox" id="buyEnabled"> 启用购买</label> <label><input type="checkbox" id="muteChk"> 静音</label><br><br>微信收款码 <input type="file" id="buyQrFile" accept="image/*" onchange="qrPick(this)"> <button onclick="qrClear()">清除收款码</button><br><img id="buyQrPrev" style="display:none;width:140px;height:140px;object-fit:contain;border:1px solid #e7e7e2;border-radius:12px;margin-top:8px"><br>支付宝收款码 <input type="file" id="buyAliQrFile" accept="image/*" onchange="aliQrPick(this)"> <button onclick="aliQrClear()">清除收款码</button><br><img id="buyAliQrPrev" style="display:none;width:140px;height:140px;object-fit:contain;border:1px solid #e7e7e2;border-radius:12px;margin-top:8px"><br>PayPal 收款链接 <input id="buyPaypal" placeholder="如 https://www.paypal.com/paypalme/你的名" style="width:320px"><br><br>指令下载链接（iCloud） <input id="buyShortcut" placeholder="如 https://www.icloud.com/shortcuts/…" style="width:320px"> <span class="sec-note">买家付款、你发卡后，订单页会出现「添加快捷指令」按钮，买家点它就能装指令</span><br><br>订单推送 SendKey（Server酱） <input id="buyPushKey" type="password" placeholder="填 Server酱 SendKey，新订单/待发卡推送到你微信" style="width:320px"> <button onclick="pushTest()">发送测试推送</button> <span id="pushTip" class="sec-note"></span><br><span class="sec-note">先填好 SendKey 点「保存购买设置」，再点「发送测试推送」确认微信能收到；不填就不推送（本页响铃提醒照常）。</span><br><br>店铺跳转链接 <input id="buyShopUrl" placeholder="如 https://xhslink.com/m/…" style="width:320px"> <span class="sec-note">指令里「去购买」打开的是本站 /shop，会自动跳转到这个地址；换店铺链接只改这里，不用重发指令</span><br><br>联系卖家跳转链接 <input id="buyContactUrl" placeholder="如 https://vlink.cc/…" style="width:320px"> <span class="sec-note">指令里「联系卖家」打开的是本站 /contact，会自动跳转到这个地址；换联系页只改这里，不用重发指令</span><br><br>B站安装教程链接 <input id="buyVideoInstallBili" placeholder="如 https://www.bilibili.com/video/BV…" style="width:320px"> <span class="sec-note">购买页教程区·中文页用；留空则中文页不显示这条</span><br><br>YouTube 安装教程链接 <input id="buyVideoInstallYt" placeholder="如 https://www.youtube.com/watch?v=…" style="width:320px"> <span class="sec-note">购买页教程区·英文页用；留空则英文页不显示这条</span><br><br>B站使用教程链接 <input id="buyVideoUsageBili" placeholder="如 https://www.bilibili.com/video/BV…" style="width:320px"> <span class="sec-note">购买页教程区·中文页用；留空则中文页不显示这条</span><br><br>YouTube 使用教程链接 <input id="buyVideoUsageYt" placeholder="如 https://www.youtube.com/watch?v=…" style="width:320px"> <span class="sec-note">购买页教程区·英文页用；留空则英文页不显示这条</span><br><br>LU Moment App 链接 <input id="buyAppUrl" placeholder="如 https://apps.apple.com/app/id…" style="width:320px"> <span class="sec-note">快速上手页 /guide 里 LU Moment 那一行的跳转；留空则跳到联系页，App 上架后填 App Store 链接</span><br><br><button onclick="saveBuyCfg()">保存购买设置</button> <span id="buyCfgTip" class="sec-note"></span><br><br></div>
 <div class="card" id="sec-orders"><b>🛒 购买订单</b> <span class="sec-note">买家在购买页 /buy 下单、用微信/支付宝扫码或 PayPal 付款并点「我已付款」后（订单上会标出付款方式，去对应渠道核对到账），这个页面开着就会响铃并闪标题提醒；点「发卡」服务器自动生成一张新卡发给买家，你不用复制、不用手打卡密。</span><br><br><input id="ordSearch" placeholder="🔍 搜订单号 / 买家备注 / 状态" style="width:280px" oninput="filterOrders()"><div id="ordersBox" style="margin-top:12px"></div></div>
 <div class="card" id="sec-claims"><b>🎫 小红书取卡申请</b> <span class="sec-note">买家在小红书下单后到本站 /claim 填订单号申请取卡。你先去小红书千帆核对这笔订单真实存在且已付款，再回来点「发卡」——卡密在你点发卡的那一刻才当场生成，服务器里没有预生成卡池；核对不通过的点「驳回」。买家凭订单号 + 申请时的联系方式回 /claim 查看卡密。</span><div id="claimsBox" style="margin-top:12px"></div></div>
 <div class="card"><b>买家问题反馈</b> <button onclick="fbClear()" style="float:right">清空</button><div id="fbs" style="margin-top:10px"></div></div>
@@ -6509,9 +6558,9 @@ function qrPick(inp){var f=inp.files[0];if(!f)return;var rd=new FileReader();rd.
 function qrClear(){buyQrData='';buyQrPrev.src='';buyQrPrev.style.display='none';buyQrFile.value=''}
 function aliQrPick(inp){var f=inp.files[0];if(!f)return;var rd=new FileReader();rd.onload=function(){var img=new Image();img.onload=function(){var sc=Math.min(1,600/Math.max(img.width,img.height));var cv=document.createElement('canvas');cv.width=Math.round(img.width*sc);cv.height=Math.round(img.height*sc);cv.getContext('2d').drawImage(img,0,0,cv.width,cv.height);buyAliQrData=cv.toDataURL('image/jpeg',0.85);buyAliQrPrev.src=buyAliQrData;buyAliQrPrev.style.display='block'};img.src=rd.result};rd.readAsDataURL(f)}
 function aliQrClear(){buyAliQrData='';buyAliQrPrev.src='';buyAliQrPrev.style.display='none';buyAliQrFile.value=''}
-async function saveBuyCfg(){const d=await api('/api/admin/buy-config',{method:'POST',body:JSON.stringify({priceCn:+buyPriceCn.value,priceGlobal:+buyPriceGlobal.value,priceAll:+buyPriceAll.value,qrImg:buyQrData,aliQrImg:buyAliQrData,paypal:buyPaypal.value.trim(),shortcutUrl:buyShortcut.value.trim(),pushKey:buyPushKey.value.trim(),shopUrl:buyShopUrl.value.trim(),contactUrl:buyContactUrl.value.trim(),videoInstallBili:buyVideoInstallBili.value.trim(),videoInstallYt:buyVideoInstallYt.value.trim(),videoUsageBili:buyVideoUsageBili.value.trim(),videoUsageYt:buyVideoUsageYt.value.trim(),enabled:buyEnabled.checked})});buyCfgTip.textContent=d.ok?'已保存 ✅':'保存失败：'+(d.error||'');if(d.ok)setTimeout(()=>buyCfgTip.textContent='',4000)}
+async function saveBuyCfg(){const d=await api('/api/admin/buy-config',{method:'POST',body:JSON.stringify({priceCn:+buyPriceCn.value,priceGlobal:+buyPriceGlobal.value,priceAll:+buyPriceAll.value,qrImg:buyQrData,aliQrImg:buyAliQrData,paypal:buyPaypal.value.trim(),shortcutUrl:buyShortcut.value.trim(),pushKey:buyPushKey.value.trim(),shopUrl:buyShopUrl.value.trim(),contactUrl:buyContactUrl.value.trim(),videoInstallBili:buyVideoInstallBili.value.trim(),videoInstallYt:buyVideoInstallYt.value.trim(),videoUsageBili:buyVideoUsageBili.value.trim(),videoUsageYt:buyVideoUsageYt.value.trim(),appUrl:buyAppUrl.value.trim(),enabled:buyEnabled.checked})});buyCfgTip.textContent=d.ok?'已保存 ✅':'保存失败：'+(d.error||'');if(d.ok)setTimeout(()=>buyCfgTip.textContent='',4000)}
 async function pushTest(){pushTip.textContent='发送中…';const d=await api('/api/admin/push-test',{method:'POST',body:'{}'});pushTip.textContent=d.ok?'测试推送已发送，去微信看看 ✅':'发送失败：'+(d.error||'');if(d.ok)setTimeout(()=>pushTip.textContent='',6000)}
-async function loadOrders(first){const d=await api('/api/admin/orders');if(!d.ok)return;if(first){buyPriceCn.value=d.buyConfig.priceCn;buyPriceGlobal.value=d.buyConfig.priceGlobal;buyPriceAll.value=d.buyConfig.priceAll;buyEnabled.checked=!!d.buyConfig.enabled;buyQrData=d.buyConfig.qrImg||'';if(buyQrData){buyQrPrev.src=buyQrData;buyQrPrev.style.display='block'}buyAliQrData=d.buyConfig.aliQrImg||'';if(buyAliQrData){buyAliQrPrev.src=buyAliQrData;buyAliQrPrev.style.display='block'}buyPaypal.value=d.buyConfig.paypal||'';buyShortcut.value=d.buyConfig.shortcutUrl||'';buyPushKey.value=d.buyConfig.pushKey||'';if(d.linkCfg){buyShopUrl.value=d.linkCfg.shop||'';buyContactUrl.value=d.linkCfg.contact||'';buyVideoInstallBili.value=d.linkCfg.videoInstallBili||'';buyVideoInstallYt.value=d.linkCfg.videoInstallYt||'';buyVideoUsageBili.value=d.linkCfg.videoUsageBili||'';buyVideoUsageYt.value=d.linkCfg.videoUsageYt||''}}
+async function loadOrders(first){const d=await api('/api/admin/orders');if(!d.ok)return;if(first){buyPriceCn.value=d.buyConfig.priceCn;buyPriceGlobal.value=d.buyConfig.priceGlobal;buyPriceAll.value=d.buyConfig.priceAll;buyEnabled.checked=!!d.buyConfig.enabled;buyQrData=d.buyConfig.qrImg||'';if(buyQrData){buyQrPrev.src=buyQrData;buyQrPrev.style.display='block'}buyAliQrData=d.buyConfig.aliQrImg||'';if(buyAliQrData){buyAliQrPrev.src=buyAliQrData;buyAliQrPrev.style.display='block'}buyPaypal.value=d.buyConfig.paypal||'';buyShortcut.value=d.buyConfig.shortcutUrl||'';buyPushKey.value=d.buyConfig.pushKey||'';if(d.linkCfg){buyShopUrl.value=d.linkCfg.shop||'';buyContactUrl.value=d.linkCfg.contact||'';buyVideoInstallBili.value=d.linkCfg.videoInstallBili||'';buyVideoInstallYt.value=d.linkCfg.videoInstallYt||'';buyVideoUsageBili.value=d.linkCfg.videoUsageBili||'';buyVideoUsageYt.value=d.linkCfg.videoUsageYt||'';buyAppUrl.value=d.linkCfg.appUrl||''}}
 const stMap={pending:'🟡 待付款',paid:'🔵 待发卡',issued:'🟢 已发卡',cancelled:'⚫ 已作废'};
 const cur={};d.orders.forEach(o=>{cur[o.orderNo]=o.status});
 if(ordPrev){let hasNew=false;d.orders.forEach(o=>{if(!(o.orderNo in ordPrev))hasNew=true;else if(ordPrev[o.orderNo]!=='paid'&&o.status==='paid')hasNew=true});if(hasNew){beep();startFlash()}}
@@ -6870,7 +6919,7 @@ const MKT = {
     platsE: '支持平台', platsT: '23 个平台，一个指令全搞定', platsS: '国内、海外全覆盖 —— 你常刷的平台，都在这里。', platsHint: '点一点图标，看每个平台能存什么',
     groups: [
       { t: '国内平台', n: '9 个 · 国内版 / 通用版可用', tiles: [["douyin", "抖音", "rgba(32,34,42,.35)", ["4K", "b4k"], [["图片"], ["视频"], ["封面"], ["音频"], ["文案"], ["备忘录"], ["实况", 1]], "图文原图最高 2160×3840 · 视频最高 4K"], ["bilibili", "B站", "rgba(251,114,153,.42)", ["高清", "bhd"], [["图片"], ["视频"], ["封面"], ["音频"], ["文案"], ["备忘录"]], "视频最高 1080p 直存"], ["weibo", "微博", "rgba(230,22,45,.34)", ["2K", "b2k"], [["图片"], ["视频"], ["封面"], ["音频"], ["文案"], ["备忘录"]], "图片原图 · 视频最高 2K · 动图"], ["wechat", "微信公众号", "rgba(7,193,96,.36)", ["标清", "bsd"], [["图片"], ["视频"], ["封面"], ["音频"], ["文案"], ["备忘录"]], "正文原图（含动图）· 语音音频也能存"], ["xigua", "西瓜视频", "rgba(255,23,68,.36)", ["4K", "b4k"], [["视频"], ["封面"], ["音频"], ["文案"], ["备忘录"]], "App 分享最高 4K 直存"], ["kuaishou", "快手", "rgba(255,73,6,.38)", ["高清", "bhd"], [["图片"], ["视频"], ["文案"], ["备忘录"]], "图集原图全集保存 · 视频最高 1080p"], ["zhihu", "知乎", "rgba(0,102,255,.36)", null, [["图片"], ["文案"], ["备忘录"]], "回答 / 文章原图与全文"], ["pipixia", "皮皮虾", "rgba(255,84,112,.40)", ["标清", "bsd"], [["视频"], ["封面"], ["音频"], ["备忘录"]], "视频 + 封面原图"], ["toutiao", "今日头条", "rgba(255,46,46,.34)", null, [["图片"], ["文案"]], "文章原图与全文"]] },
-      { t: '海外平台', n: '14 个 · 海外版 / 通用版可用', tiles: [["youtube", "YouTube", "rgba(255,0,51,.34)", ["高清", "bhd"], [["图片"], ["视频"], ["封面"], ["音频"], ["文案"], ["备忘录"]], "可选画质 · 社区帖图片也能存"], ["tiktok", "TikTok", "rgba(32,34,42,.38)", ["标清", "bsd"], [["图片"], ["视频"], ["音频"], ["文案"], ["备忘录"]], "视频最高 720×1280 · 图文帖可存"], ["x", "X（推特）", "rgba(32,34,42,.38)", ["4K", "b4k"], [["视频"], ["音频"], ["文案"], ["备忘录"]], "视频最高 3840×2160"], ["reddit", "Reddit", "rgba(255,69,0,.38)", ["高清", "bhd"], [["图片"], ["视频"], ["封面"], ["音频"], ["文案"], ["备忘录"]], "图集原图 · 视频带原声"], ["instagram", "Instagram", "rgba(238,42,123,.40)", ["标清", "bsd"], [["图片"], ["视频"], ["音频"], ["文案"], ["备忘录"]], "帖子 · Reels · Stories · 图文"], ["telegram", "Telegram", "rgba(34,158,217,.40)", null, [["图片"], ["视频"], ["封面"], ["文案"], ["备忘录"]], "公开频道帖子整帖保存"], ["facebook", "Facebook", "rgba(8,102,255,.36)", ["标清", "bsd"], [["视频"], ["音频"]], "视频 · Reels"], ["pinterest", "Pinterest", "rgba(189,8,28,.38)", ["标清", "bsd"], [["图片"], ["视频"], ["音频"]], "图片原图 · 视频"], ["snapchat", "Snapchat", "rgba(230,200,0,.42)", ["流畅", "bsd"], [["视频"], ["音频"], ["文案"], ["备忘录"]], "Spotlight 视频"], ["threads", "Threads", "rgba(32,34,42,.38)", null, [["图片"], ["视频"], ["文案"], ["备忘录"]], "视频 · 图片帖整帖保存"], ["lemon8", "Lemon8", "rgba(230,210,0,.40)", null, [["图片"], ["文案"], ["备忘录"]], "图文帖保存"], ["likee", "Likee", "rgba(255,46,99,.36)", null, [["视频"], ["音频"]], "短视频"], ["vimeo", "Vimeo", "rgba(26,183,234,.40)", ["高清", "bhd"], [["视频"], ["封面"]], "视频最高 1920×1080"], ["twitch", "Twitch", "rgba(145,70,255,.42)", ["高清", "bhd"], [["视频"], ["封面"]], "剪辑最高 1920×1080"]] }
+      { t: '海外平台', n: '14 个 · 海外版 / 通用版可用', tiles: [["youtube", "YouTube", "rgba(255,0,51,.34)", ["高清", "bhd"], [["图片"], ["视频"], ["封面"], ["音频"], ["文案"], ["备忘录"]], "可选画质 · 社区帖图片也能存"], ["tiktok", "TikTok", "rgba(32,34,42,.38)", ["高清", "bhd"], [["图片"], ["视频"], ["音频"], ["文案"], ["备忘录"]], "视频最高 1080P · 图文帖可存"], ["x", "X（推特）", "rgba(32,34,42,.38)", ["4K", "b4k"], [["视频"], ["音频"], ["文案"], ["备忘录"]], "视频最高 3840×2160"], ["reddit", "Reddit", "rgba(255,69,0,.38)", ["高清", "bhd"], [["图片"], ["视频"], ["封面"], ["音频"], ["文案"], ["备忘录"]], "图集原图 · 视频带原声"], ["instagram", "Instagram", "rgba(238,42,123,.40)", ["标清", "bsd"], [["图片"], ["视频"], ["音频"], ["文案"], ["备忘录"]], "帖子 · Reels · Stories · 图文"], ["telegram", "Telegram", "rgba(34,158,217,.40)", null, [["图片"], ["视频"], ["封面"], ["文案"], ["备忘录"]], "公开频道帖子整帖保存"], ["facebook", "Facebook", "rgba(8,102,255,.36)", ["标清", "bsd"], [["视频"], ["音频"]], "视频 · Reels"], ["pinterest", "Pinterest", "rgba(189,8,28,.38)", ["标清", "bsd"], [["图片"], ["视频"], ["音频"]], "图片原图 · 视频"], ["snapchat", "Snapchat", "rgba(230,200,0,.42)", ["流畅", "bsd"], [["视频"], ["音频"], ["文案"], ["备忘录"]], "Spotlight 视频"], ["threads", "Threads", "rgba(32,34,42,.38)", null, [["图片"], ["视频"], ["文案"], ["备忘录"]], "视频 · 图片帖整帖保存"], ["lemon8", "Lemon8", "rgba(230,210,0,.40)", null, [["图片"], ["文案"], ["备忘录"]], "图文帖保存"], ["likee", "Likee", "rgba(255,46,99,.36)", null, [["视频"], ["音频"]], "短视频"], ["vimeo", "Vimeo", "rgba(26,183,234,.40)", ["高清", "bhd"], [["视频"], ["封面"]], "视频最高 1920×1080"], ["twitch", "Twitch", "rgba(145,70,255,.42)", ["高清", "bhd"], [["视频"], ["封面"]], "剪辑最高 1920×1080"]] }
     ],
     stripG: '✅ <b>保存的是平台原始文件</b>，LU 不额外添加任何水印。原文件直存、不二次压缩，格式随源文件。',
     stripA: '知乎图片带平台作者署名；个别创作者自行压入视频的台标为原文件自带。',
@@ -6904,7 +6953,7 @@ const MKT = {
     platsE: 'PLATFORMS', platsT: '23 platforms, one Shortcut', platsS: 'China and overseas, covered — the apps you scroll every day are all here.', platsHint: 'Tap an icon to see what each platform can save',
     groups: [
       { t: 'Chinese Platforms', n: '9 platforms · Domestic / Universal plans', tiles: [["douyin", "Douyin", "rgba(32,34,42,.35)", ["4K", "b4k"], [["Photos"], ["Videos"], ["Cover"], ["Audio"], ["Text"], ["Notes"], ["Live", 1]], "Photos up to 2160×3840 · Video up to 4K"], ["bilibili", "Bilibili", "rgba(251,114,153,.42)", ["HD", "bhd"], [["Photos"], ["Videos"], ["Cover"], ["Audio"], ["Text"], ["Notes"]], "Video up to 1080p"], ["weibo", "Weibo", "rgba(230,22,45,.34)", ["2K", "b2k"], [["Photos"], ["Videos"], ["Cover"], ["Audio"], ["Text"], ["Notes"]], "Original photos · Video up to 2K · GIFs"], ["wechat", "WeChat Articles", "rgba(7,193,96,.36)", ["SD", "bsd"], [["Photos"], ["Videos"], ["Cover"], ["Audio"], ["Text"], ["Notes"]], "Original article images (incl. GIFs) · Voice audio too"], ["xigua", "Xigua", "rgba(255,23,68,.36)", ["4K", "b4k"], [["Videos"], ["Cover"], ["Audio"], ["Text"], ["Notes"]], "Up to 4K via app share"], ["kuaishou", "Kuaishou", "rgba(255,73,6,.38)", ["HD", "bhd"], [["Photos"], ["Videos"], ["Text"], ["Notes"]], "Full photo sets, originals · Video up to 1080p"], ["zhihu", "Zhihu", "rgba(0,102,255,.36)", null, [["Photos"], ["Text"], ["Notes"]], "Original images & full text from answers & articles"], ["pipixia", "Pipixia", "rgba(255,84,112,.40)", ["SD", "bsd"], [["Videos"], ["Cover"], ["Audio"], ["Notes"]], "Video + cover original"], ["toutiao", "Toutiao", "rgba(255,46,46,.34)", null, [["Photos"], ["Text"]], "Article images & full text"]] },
-      { t: 'Overseas Platforms', n: '14 platforms · Overseas / Universal plans', tiles: [["youtube", "YouTube", "rgba(255,0,51,.34)", ["HD", "bhd"], [["Photos"], ["Videos"], ["Cover"], ["Audio"], ["Text"], ["Notes"]], "Pick your quality · Community post photos too"], ["tiktok", "TikTok", "rgba(32,34,42,.38)", ["SD", "bsd"], [["Photos"], ["Videos"], ["Audio"], ["Text"], ["Notes"]], "Video up to 720×1280 · Photo posts too"], ["x", "X", "rgba(32,34,42,.38)", ["4K", "b4k"], [["Videos"], ["Audio"], ["Text"], ["Notes"]], "Video up to 3840×2160"], ["reddit", "Reddit", "rgba(255,69,0,.38)", ["HD", "bhd"], [["Photos"], ["Videos"], ["Cover"], ["Audio"], ["Text"], ["Notes"]], "Original gallery images · Video with sound"], ["instagram", "Instagram", "rgba(238,42,123,.40)", ["SD", "bsd"], [["Photos"], ["Videos"], ["Audio"], ["Text"], ["Notes"]], "Posts · Reels · Stories · Photos"], ["telegram", "Telegram", "rgba(34,158,217,.40)", null, [["Photos"], ["Videos"], ["Cover"], ["Text"], ["Notes"]], "Whole public-channel posts"], ["facebook", "Facebook", "rgba(8,102,255,.36)", ["SD", "bsd"], [["Videos"], ["Audio"]], "Video · Reels"], ["pinterest", "Pinterest", "rgba(189,8,28,.38)", ["SD", "bsd"], [["Photos"], ["Videos"], ["Audio"]], "Original images · Video"], ["snapchat", "Snapchat", "rgba(230,200,0,.42)", ["540p", "bsd"], [["Videos"], ["Audio"], ["Text"], ["Notes"]], "Spotlight videos"], ["threads", "Threads", "rgba(32,34,42,.38)", null, [["Photos"], ["Videos"], ["Text"], ["Notes"]], "Videos · Photo posts, whole"], ["lemon8", "Lemon8", "rgba(230,210,0,.40)", null, [["Photos"], ["Text"], ["Notes"]], "Photo posts"], ["likee", "Likee", "rgba(255,46,99,.36)", null, [["Videos"], ["Audio"]], "Short videos"], ["vimeo", "Vimeo", "rgba(26,183,234,.40)", ["HD", "bhd"], [["Videos"], ["Cover"]], "Video up to 1920×1080"], ["twitch", "Twitch", "rgba(145,70,255,.42)", ["HD", "bhd"], [["Videos"], ["Cover"]], "Clips up to 1920×1080"]] }
+      { t: 'Overseas Platforms', n: '14 platforms · Overseas / Universal plans', tiles: [["youtube", "YouTube", "rgba(255,0,51,.34)", ["HD", "bhd"], [["Photos"], ["Videos"], ["Cover"], ["Audio"], ["Text"], ["Notes"]], "Pick your quality · Community post photos too"], ["tiktok", "TikTok", "rgba(32,34,42,.38)", ["HD", "bhd"], [["Photos"], ["Videos"], ["Audio"], ["Text"], ["Notes"]], "Video up to 1080p · Photo posts too"], ["x", "X", "rgba(32,34,42,.38)", ["4K", "b4k"], [["Videos"], ["Audio"], ["Text"], ["Notes"]], "Video up to 3840×2160"], ["reddit", "Reddit", "rgba(255,69,0,.38)", ["HD", "bhd"], [["Photos"], ["Videos"], ["Cover"], ["Audio"], ["Text"], ["Notes"]], "Original gallery images · Video with sound"], ["instagram", "Instagram", "rgba(238,42,123,.40)", ["SD", "bsd"], [["Photos"], ["Videos"], ["Audio"], ["Text"], ["Notes"]], "Posts · Reels · Stories · Photos"], ["telegram", "Telegram", "rgba(34,158,217,.40)", null, [["Photos"], ["Videos"], ["Cover"], ["Text"], ["Notes"]], "Whole public-channel posts"], ["facebook", "Facebook", "rgba(8,102,255,.36)", ["SD", "bsd"], [["Videos"], ["Audio"]], "Video · Reels"], ["pinterest", "Pinterest", "rgba(189,8,28,.38)", ["SD", "bsd"], [["Photos"], ["Videos"], ["Audio"]], "Original images · Video"], ["snapchat", "Snapchat", "rgba(230,200,0,.42)", ["540p", "bsd"], [["Videos"], ["Audio"], ["Text"], ["Notes"]], "Spotlight videos"], ["threads", "Threads", "rgba(32,34,42,.38)", null, [["Photos"], ["Videos"], ["Text"], ["Notes"]], "Videos · Photo posts, whole"], ["lemon8", "Lemon8", "rgba(230,210,0,.40)", null, [["Photos"], ["Text"], ["Notes"]], "Photo posts"], ["likee", "Likee", "rgba(255,46,99,.36)", null, [["Videos"], ["Audio"]], "Short videos"], ["vimeo", "Vimeo", "rgba(26,183,234,.40)", ["HD", "bhd"], [["Videos"], ["Cover"]], "Video up to 1920×1080"], ["twitch", "Twitch", "rgba(145,70,255,.42)", ["HD", "bhd"], [["Videos"], ["Cover"]], "Clips up to 1920×1080"]] }
     ],
     stripG: '✅ <b>You get the platform\'s original file</b> — LU never adds a watermark of its own. Original files, saved as-is — no recompression, and the format follows the source file.',
     stripA: 'Zhihu images carry the platform\'s author credit; a logo baked into a video by its creator is part of the original file.',
@@ -7001,6 +7050,71 @@ var tapHintDone=false;var selTiles=document.querySelectorAll('.app-tile.selected
 var lastCols=colCount(),resizeTimer=null;window.addEventListener('resize',function(){window.clearTimeout(resizeTimer);resizeTimer=window.setTimeout(function(){var cols=colCount();if(cols===lastCols)return;lastCols=cols;[0,1].forEach(function(gi){var detail=document.getElementById('detail-'+gi);detailToken[gi]++;clearDetailAnim(gi,detail);insertAfter(detail,rowEndTile(gi,detailState[gi].idx))})},120)});
 selectPlatform(0,0,false);selectPlatform(1,0,false);}
 }catch(e){}}})();`;
+// ===== 多页站点导航（ytfix49）：首页/购买/快速上手/支持平台/取卡/联系，点标题进独立页面，不再锚点跳转 =====
+const SITE_NAV_STYLE = '.site-nav{display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px}'
+  + '.site-nav .brand{color:#20222a;text-decoration:none;margin-right:4px}'
+  + '.site-nav .nl{display:inline-block!important;padding:6px 13px;border-radius:999px;white-space:nowrap}'
+  + '.site-nav .nl:hover{background:rgba(255,211,230,.55)}'
+  + '.site-nav .nl.on{background:#20222a;color:#fff}'
+  + '.site-nav .langrow{margin-left:auto}';
+const SITE_NAV_STR = {
+  zh: [['home', '/', '首页'], ['buy', '/buy', '购买'], ['guide', '/guide', '快速上手'], ['platforms', '/platforms', '支持平台'], ['claim', '/claim', '取卡'], ['contact', '/contact', '联系']],
+  en: [['home', '/', 'Home'], ['buy', '/buy', 'Buy'], ['guide', '/guide', 'Quick Start'], ['platforms', '/platforms', 'Platforms'], ['claim', '/claim', 'Get Card'], ['contact', '/contact', 'Contact']]
+};
+function siteNavHtml(lang, active) {
+  const L = lang === 'en' ? 'en' : 'zh';
+  const links = SITE_NAV_STR[L].map(n => '<a class="nl' + (n[0] === active ? ' on' : '') + '"' + (n[0] === active ? ' aria-current="page"' : '') + ' href="' + n[1] + '">' + n[2] + '</a>').join('');
+  return '<nav class="buy-nav site-nav"><a class="logo" href="/" aria-label="LU"><img src="' + APP_ICON_IMG + '" alt="" draggable="false"></a>'
+    + '<a class="brand" href="/">' + (L === 'en' ? 'LU Saver' : 'LU 保存助手') + '</a>' + links + langToggleHtml(L) + '</nav>';
+}
+const SITE_PAGE_STR = {
+  zh: { homeTitle: 'LU 保存助手 · 年卡版', platTitle: '支持平台 · LU 保存助手',
+    ctaT: '一张年卡，用满一年', ctaS: '国内版 ¥19 · 海外版 ¥25 · 通用版 ¥39，付款后系统自动发卡。',
+    ctaBuy: '立即购买年卡', ctaGuide: '快速上手', ctaPlat: '看看支持的平台',
+    platCtaT: '你常刷的平台，都在这里', platCtaS: '选好版本，付款后系统自动发卡，5 分钟内就能用上。' },
+  en: { homeTitle: 'LU Saver · Annual Pass', platTitle: 'Supported Platforms · LU Saver',
+    ctaT: 'One pass, a full year', ctaS: 'Domestic ¥19 · Overseas ¥25 · Universal ¥39 — your card is issued automatically after payment.',
+    ctaBuy: 'Get the Annual Pass', ctaGuide: 'Quick Start', ctaPlat: 'See supported platforms',
+    platCtaT: 'The apps you scroll every day are all here', platCtaS: 'Pick your plan — your card is issued automatically after payment, ready within 5 minutes.' }
+};
+function siteCtaHtml(lang, title, sub) {
+  const P = SITE_PAGE_STR[lang === 'en' ? 'en' : 'zh'];
+  return '<div class="card" style="text-align:center"><div class="sect" style="justify-content:center">' + title + LU_MARK_SM + '</div>'
+    + '<div class="tip">' + sub + '</div><div class="cta">'
+    + '<a class="btn" href="/buy">' + P.ctaBuy + '</a>'
+    + '<a class="btn btn-ghost" href="/guide">' + P.ctaGuide + '</a>'
+    + '</div></div>';
+}
+function homePageHtml(lang) {
+  normalizeData();
+  const L = lang === 'en' ? 'en' : 'zh';
+  const P = SITE_PAGE_STR[L];
+  const all = mkFragments(L);
+  const payload = Buffer.from(JSON.stringify({ hero: all.hero, modes: all.modes, how: all.how }), 'utf8').toString('base64');
+  return '<!doctype html><html lang="' + L + '"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>' + P.homeTitle + '</title><style>' + PAGE_STYLE + SITE_NAV_STYLE + BUY_PROTECT_CSS + '</style></head><body class="buy"><div class="wrap">'
+    + siteNavHtml(L, 'home')
+    + '<div class="hero" data-mk="hero"></div>'
+    + '<section id="modes" data-mk="modes"></section>'
+    + '<section id="how" data-mk="how"></section>'
+    + '<section id="price">' + siteCtaHtml(L, P.ctaT, P.ctaS) + '</section>'
+    + '<div class="foot"><a href="/platforms">' + P.ctaPlat + '</a> · <a href="/guide">' + P.ctaGuide + '</a> · <a href="/contact">' + SITE_NAV_STR[L][5][2] + '</a></div>'
+    + '</div><div id="mkp" style="display:none">' + payload + '</div>'
+    + '<script>' + BUY_DECODE_JS + LANG_JS + '</' + 'script></body></html>';
+}
+function platformsPageHtml(lang) {
+  normalizeData();
+  const L = lang === 'en' ? 'en' : 'zh';
+  const P = SITE_PAGE_STR[L];
+  const frag = mkFragments(L);
+  const payload = Buffer.from(JSON.stringify({ plats: frag.plats, platdata: frag.platdata }), 'utf8').toString('base64');
+  return '<!doctype html><html lang="' + L + '"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>' + P.platTitle + '</title><style>' + PAGE_STYLE + SITE_NAV_STYLE + BUY_PROTECT_CSS + '</style></head><body class="buy"><div class="wrap">'
+    + siteNavHtml(L, 'platforms')
+    + '<section id="plats" data-mk="plats"></section>'
+    + siteCtaHtml(L, P.platCtaT, P.platCtaS)
+    + '<div class="foot"><a href="/buy">' + P.ctaBuy + '</a> · <a href="/guide">' + P.ctaGuide + '</a> · <a href="/contact">' + SITE_NAV_STR[L][5][2] + '</a></div>'
+    + '</div><div id="mkp" style="display:none">' + payload + '</div>'
+    + '<script>' + BUY_DECODE_JS + LANG_JS + '</' + 'script></body></html>';
+}
 function buyPageHtml(lang) {
   normalizeData();
   const S = BUY_STR[lang];
@@ -7015,8 +7129,8 @@ function buyPageHtml(lang) {
     : (!cfg.qrImg && !cfg.aliQrImg && !cfg.paypal ? '<div class="tip" style="color:#c60">' + S.O13 + '</div>' : '');
   const payload = Buffer.from(JSON.stringify(mkFragments(lang)), 'utf8').toString('base64');
   const Lsub = {}; for (const k of ['O9', 'O10', 'E3', 'L6', 'L8', 'L9', 'L10', 'L11', 'STAT']) Lsub[k] = S[k];
-  return '<!doctype html><html lang="' + lang + '"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>' + S.T1 + '</title><style>' + PAGE_STYLE + BUY_PROTECT_CSS + '</style></head><body class="buy"><div class="wrap">'
-    + '<nav class=\"buy-nav\"><div class="logo"><img src="' + APP_ICON_IMG + '" alt="" draggable="false"></div><div class="brand">' + (lang === 'en' ? 'LU Saver' : 'LU 保存助手') + '</div><span data-mk="nav"></span>' + langToggleHtml(lang) + '</nav>'
+  return '<!doctype html><html lang="' + lang + '"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>' + S.T1 + '</title><style>' + PAGE_STYLE + SITE_NAV_STYLE + BUY_PROTECT_CSS + '</style></head><body class="buy"><div class="wrap">'
+    + siteNavHtml(lang, 'buy')
     + '<div class="hero" data-mk="hero"></div>'
     + '<section id="modes" data-mk="modes"></section>'
     + '<section id="plats" data-mk="plats"></section>'
@@ -7056,9 +7170,116 @@ function buyPageHtml(lang) {
     + waGateJs(lang) + 'waGate();' + LANG_JS + WX_JS
     + '</' + 'script></body></html>';
 }
-function claimPageHtml() {
-  return '<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>小红书订单取卡 · LU 保存助手</title><style>' + PAGE_STYLE + '</style></head><body><div class="wrap nw">'
-    + '<div class="card" style="margin-top:0">'
+// ===== 快速上手页 /guide（ytfix48）：结构参考同类产品的上手页，文案原创；中英双语与购买页同判定 =====
+const GUIDE_STYLE = '.grow{display:flex;align-items:center;gap:14px;padding:15px 2px;border-bottom:1px solid #F1E4EE;text-decoration:none;color:#20222a}'
+  + '.grow:last-child{border-bottom:0}.gtile{width:46px;height:46px;border-radius:14px;flex:0 0 auto;display:flex;align-items:center;justify-content:center;font-size:22px}'
+  + '.gname{font-weight:800;font-size:16px}.gsub{color:#5b6472;font-size:13.5px;margin-top:2px;line-height:1.55}.gchev{margin-left:auto;color:#B9A6B8;font-size:20px;font-weight:700;flex:0 0 auto}'
+  + '.gstep{display:flex;gap:13px;padding:13px 2px}.gno{width:30px;height:30px;border-radius:50%;background:#20222a;color:#fff;font-weight:800;font-size:15px;display:flex;align-items:center;justify-content:center;flex:0 0 auto;margin-top:1px}'
+  + '.gtx{font-size:15px;line-height:1.7}.gtx b{font-size:16px}.gdis{display:block;width:100%;margin:16px 0 8px;padding:15px;font-size:17px;background:#E9E2EA;color:#8a7f8c;border:0;border-radius:999px;font-weight:700;font-family:inherit;cursor:default}';
+const GUIDE_STR = {
+  zh: {
+    title: '快速上手 · LU 保存助手', badge: '快速上手', h1: 'LU 保存助手 · 快速上手',
+    sub: '三步装好，之后看到喜欢的帖子，一键存进相册。',
+    s1: '1. 安装所需应用',
+    apps: [
+      ['🧩', 'linear-gradient(135deg,#E4DFFF,#C7C0F9)', '快捷指令', 'iPhone 自带 · 运行 LU 保存助手', ''],
+      ['🌸', 'linear-gradient(135deg,#FFD3E6,#FF99C9)', '照片', 'iPhone 自带 · 保存图片和视频', ''],
+      ['📁', 'linear-gradient(135deg,#CDEFFA,#87D7F5)', '文件', 'iPhone 自带 · 存到文件归档时需要', ''],
+      ['◎', 'linear-gradient(135deg,#FFE3C2,#FFAB5F)', 'LU Moment', '实况照片与大文件原画时需要', 'app']
+    ],
+    s1note: '前三个是 iPhone 自带的应用；如果删掉了，可以在 App Store 免费重新安装。',
+    s2: '2. 添加快捷指令', s2tx: '点下方按钮，在打开的页面里点「添加快捷指令」即可。',
+    s2btn: '📥 添加到快捷指令', s2off: '系统正在准备中，请稍后再来',
+    s2note: '添加后第一次运行，按提示完成激活就可以开始用了。',
+    s3: '3. 使用方法', s3sub: '两种方式，选顺手的：',
+    ways: [
+      ['复制链接打开指令', '复制帖子链接，打开 LU 保存助手，链接会被自动读取，选想存的内容即可。'],
+      ['通过分享菜单', '在帖子所在 App 里点分享 → 更多 → LU 保存助手，直接选想存的内容。']
+    ],
+    s3hint: '首次激活小窍门：把卡密和帖子链接一起复制，再运行指令，会自动识别卡密完成激活，不用手动输入。',
+    s3note: '第一次运行时如果弹出粘贴许可，点「始终允许」；之后就不会再问了。',
+    s4: '帮助与指南',
+    helps: [
+      ['🗂️', 'linear-gradient(135deg,#D8F5E3,#ABEDE2)', '支持的平台', '23 个平台，每个平台能存什么', '/platforms'],
+      ['🔎', 'linear-gradient(135deg,#FFF0B3,#FCE17E)', '分享菜单里找不到？', '分享 → 更多 → 编辑操作，把 LU 保存助手打开', ''],
+      ['🎫', 'linear-gradient(135deg,#FFD3E6,#FF99C9)', '小红书订单取卡', '凭订单号查看卡密', '/claim'],
+      ['💬', 'linear-gradient(135deg,#CDEFFA,#87D7F5)', '联系卖家', '遇到问题直接留言', '/contact']
+    ],
+    foot1: '购买年卡', foot2: '联系卖家'
+  },
+  en: {
+    title: 'Quick Start · LU Saver', badge: 'QUICK START', h1: 'LU Saver · Quick Start',
+    sub: 'Set up in three steps, then save any post you love in one tap.',
+    s1: '1. Apps you need',
+    apps: [
+      ['🧩', 'linear-gradient(135deg,#E4DFFF,#C7C0F9)', 'Shortcuts', 'Built into iPhone · runs LU Saver', ''],
+      ['🌸', 'linear-gradient(135deg,#FFD3E6,#FF99C9)', 'Photos', 'Built into iPhone · where saves land', ''],
+      ['📁', 'linear-gradient(135deg,#CDEFFA,#87D7F5)', 'Files', 'Built into iPhone · for file archiving', ''],
+      ['◎', 'linear-gradient(135deg,#FFE3C2,#FFAB5F)', 'LU Moment', 'For Live Photos and large originals', 'app']
+    ],
+    s1note: 'The first three come with every iPhone. If you deleted one, reinstall it free from the App Store.',
+    s2: '2. Add the Shortcut', s2tx: 'Tap the button below, then tap "Add Shortcut" on the page that opens.',
+    s2btn: '📥 Add to Shortcuts', s2off: 'Getting things ready — please check back shortly',
+    s2note: 'On first run, follow the prompt to activate, and you are ready to save.',
+    s3: '3. How to save', s3sub: 'Two ways — pick whichever feels natural:',
+    ways: [
+      ['Copy the link, open LU Saver', 'Copy a post link, open LU Saver, and the link is read automatically. Pick what to save.'],
+      ['Use the share sheet', 'In the post\'s app, tap Share → More → LU Saver, then pick what to save.']
+    ],
+    s3hint: 'First-time tip: copy your card code together with a post link, then run the Shortcut — it detects the code and activates automatically, no typing needed.',
+    s3note: 'If iOS asks about paste permission on first run, tap "Always Allow" and it will not ask again.',
+    s4: 'Help & guides',
+    helps: [
+      ['🗂️', 'linear-gradient(135deg,#D8F5E3,#ABEDE2)', 'Supported platforms', '23 platforms and what each can save', '/platforms'],
+      ['🔎', 'linear-gradient(135deg,#FFF0B3,#FCE17E)', 'Not in the share sheet?', 'Share → More → Edit Actions, and switch LU Saver on', ''],
+      ['🎫', 'linear-gradient(135deg,#FFD3E6,#FF99C9)', 'Get your card', 'Look up your card with your order number', '/claim'],
+      ['💬', 'linear-gradient(135deg,#CDEFFA,#87D7F5)', 'Contact the seller', 'Message us if anything goes wrong', '/contact']
+    ],
+    foot1: 'Buy a yearly card', foot2: 'Contact the seller'
+  }
+};
+function guidePageHtml(lang) {
+  normalizeData();
+  const G = GUIDE_STR[lang === 'en' ? 'en' : 'zh'];
+  const escA = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const appUrl = (data.linkCfg && data.linkCfg.appUrl) || 'https://vlink.cc/yelan';
+  const scUrl = (data.buyConfig && data.buyConfig.shortcutUrl) || '';
+  const row = (ic, bg, name, sub, href) => {
+    const inner = '<span class="gtile" style="background:' + bg + '">' + ic + '</span><span><span class="gname">' + name + '</span><div class="gsub">' + sub + '</div></span>' + (href ? '<span class="gchev">›</span>' : '');
+    return href ? '<a class="grow" href="' + escA(href) + '" target="_blank" rel="noopener">' + inner + '</a>' : '<div class="grow">' + inner + '</div>';
+  };
+  const appsHtml = G.apps.map(a => row(a[0], a[1], a[2], a[3], a[4] === 'app' ? appUrl : '')).join('');
+  const addHtml = scUrl
+    ? '<a class="btn blk" href="' + escA(scUrl) + '" target="_blank" rel="noopener">' + G.s2btn + '</a>'
+    : '<button class="gdis" disabled>' + G.s2off + '</button>';
+  const waysHtml = G.ways.map((w, i) => '<div class="gstep"><div class="gno">' + (i + 1) + '</div><div class="gtx"><b>' + w[0] + '</b><br>' + w[1] + '</div></div>').join('');
+  const helpsHtml = G.helps.map(h => row(h[0], h[1], h[2], h[3], h[4])).join('');
+  return '<!doctype html><html lang="' + (lang === 'en' ? 'en' : 'zh') + '"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>' + G.title + '</title><style>' + PAGE_STYLE + GUIDE_STYLE + SITE_NAV_STYLE + '</style></head><body><div class="wrap nw">'
+    + siteNavHtml(lang, 'guide')
+    + '<div class="card" style="margin-top:14px">'
+    + '<img class="mascot" src="/assets/lu-happy.jpg" alt="" onerror="this.remove()">'
+    + '<div class="badge"><i></i>' + G.badge + '</div>'
+    + '<h1 class="heroT">' + G.h1 + LU_MARK + '</h1>'
+    + '<div class="brandsub">' + G.sub + '</div>'
+    + '</div>'
+    + '<div class="card"><div class="sect">' + G.s1 + LU_MARK_SM + '</div>' + appsHtml
+    + '<div class="tip" style="margin-top:12px">' + G.s1note + '</div></div>'
+    + '<div class="card"><div class="sect">' + G.s2 + LU_MARK_SM + '</div>'
+    + '<div class="tip">' + G.s2tx + '</div>' + addHtml
+    + '<div class="tip">' + G.s2note + '</div></div>'
+    + '<div class="card"><div class="sect">' + G.s3 + LU_MARK_SM + '</div>'
+    + '<div class="tip">' + G.s3sub + '</div>' + waysHtml
+    + '<div class="hint">' + G.s3hint + '</div>'
+    + '<div class="tip">' + G.s3note + '</div></div>'
+    + '<div class="card"><div class="sect">' + G.s4 + LU_MARK_SM + '</div>' + helpsHtml + '</div>'
+    + '<div class="foot"><a href="/buy">' + G.foot1 + '</a> · <a href="/contact">' + G.foot2 + '</a></div>'
+    + '</div><script>' + LANG_JS + '</' + 'script></body></html>';
+}
+
+function claimPageHtml(lang) {
+  return '<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>小红书订单取卡 · LU 保存助手</title><style>' + PAGE_STYLE + SITE_NAV_STYLE + '</style></head><body><div class="wrap nw">'
+    + siteNavHtml(lang, 'claim')
+    + '<div class="card" style="margin-top:14px">'
     + '<img class="mascot" src="/assets/lu-sleep.jpg" alt="" onerror="this.remove()">'
     + '<div class="badge"><i></i>小红书店铺专属取卡</div>'
     + '<h1 class="heroT">凭订单号取卡' + LU_MARK + '</h1>'
@@ -7083,7 +7304,7 @@ function claimPageHtml() {
     + '</div><script>'
     + 'async function submitClaim(){var btn=document.getElementById("sGo");var res=document.getElementById("sRes");btn.disabled=true;btn.textContent="提交中…";try{var r=await fetch("/api/claim/submit",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({orderNo:document.getElementById("sNo").value,tier:document.getElementById("sTier").value,contact:document.getElementById("sContact").value})});var d=await r.json();if(d.ok){res.innerHTML="<div class=\\"hint\\">✅ 已提交，系统正在核对订单，一般 ' + CLAIM_WAIT_MINUTES + ' 分钟内发卡；之后凭订单号回到本页查看卡密。如遇系统繁忙或高峰期可能稍有延迟，长时间还没看到卡密，请<a href=\\"/contact\\">联系卖家</a>核实，不要重复提交。</div>"}else{res.innerHTML="<div class=\\"tip\\" style=\\"color:#c60\\">"+(d.error||"提交失败，请稍后再试")+"</div>";btn.disabled=false;btn.textContent="提交申请"}}catch(e){res.innerHTML="<div class=\\"tip\\" style=\\"color:#c60\\">网络不太顺，请稍后再试</div>";btn.disabled=false;btn.textContent="提交申请"}}'
     + 'async function queryClaim(){var res=document.getElementById("qRes");res.innerHTML="<div class=\\"tip\\">查询中…</div>";try{var r=await fetch("/api/claim/status",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({orderNo:document.getElementById("qNo").value,contact:document.getElementById("qContact").value})});var d=await r.json();if(!d.ok){res.innerHTML="<div class=\\"tip\\" style=\\"color:#c60\\">"+(d.error||"订单号或联系方式不对，或申请不存在")+"</div>"}else if(d.status==="issued"){res.innerHTML="<div class=\\"tip\\">✅ 你的卡密（点一下即可复制）：</div><div class=\\"keybox\\" id=\\"ckey\\" title=\\"点击复制\\">"+d.card+"</div><div class=\\"tip\\">打开 LU 保存助手，按提示粘贴卡密即可激活；年卡自首次激活之日起 365 天有效。</div>"+(d.shortcutUrl?"<a class=\\"btn blk\\" href=\\""+d.shortcutUrl+"\\" target=\\"_blank\\" rel=\\"noopener\\">📥 安装 LU 保存助手</a><div class=\\"tip\\">还没装快捷指令？先点这里安装，再打开粘贴卡密激活。</div>":"");var kb=document.getElementById("ckey");kb.style.cursor="pointer";kb.onclick=function(){if(navigator.clipboard)navigator.clipboard.writeText(d.card)}}else if(d.status==="rejected"){res.innerHTML="<div class=\\"hint\\">这笔订单系统暂时没能核对通过。如果订单号填错了，确认后可以重新提交；有疑问请<a href=\\"/contact\\">联系卖家</a>核实。</div>"}else{res.innerHTML="<div class=\\"hint\\">⏳ 订单核对中，系统核对通过后自动发卡，一般 ' + CLAIM_WAIT_MINUTES + ' 分钟内完成；如遇系统繁忙或高峰期可能稍有延迟，请稍后再查看。长时间还没看到卡密，请<a href=\\"/contact\\">联系卖家</a>核实，不要重复提交。</div>"}}catch(e){res.innerHTML="<div class=\\"tip\\" style=\\"color:#c60\\">网络不太顺，请稍后再试</div>"}}'
-    + '</' + 'script></body></html>';
+    + LANG_JS + '</' + 'script></body></html>';
 }
 function orderPageHtml(o, lang) {
   normalizeData();
@@ -7647,7 +7868,9 @@ const server = http.createServer(async (req, res) => {
       return res.end(abuf);
     }
     if (req.method === 'GET' && u.pathname === '/admin') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(ADMIN_HTML); }
-    if (req.method === 'GET' && u.pathname === '/') return json(res, 200, { ok: true, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
+    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
+    if (req.method === 'GET' && u.pathname === '/') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(homePageHtml(buyLangOf(req))); }
+    if (req.method === 'GET' && u.pathname === '/platforms') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(platformsPageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/update') {
       // 买家看到的更新页：内容来自后台「版本更新弹窗」设置，卖家改完即时生效
       normalizeData();
@@ -7661,7 +7884,8 @@ const server = http.createServer(async (req, res) => {
 
     // ===== 自建购买（v8.7）公开路由 =====
     if (req.method === 'GET' && u.pathname === '/buy') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(buyPageHtml(buyLangOf(req))); }
-    if (req.method === 'GET' && u.pathname === '/claim') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(claimPageHtml()); }
+    if (req.method === 'GET' && u.pathname === '/claim') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(claimPageHtml(buyLangOf(req))); }
+    if (req.method === 'GET' && u.pathname === '/guide') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(guidePageHtml(buyLangOf(req))); }
     // 跳转路由：指令里「去购买/联系卖家」只打开本站 /shop、/contact，真实地址在后台 linkCfg 里改
     if (req.method === 'GET' && u.pathname === '/shop') { normalizeData(); res.writeHead(302, { 'Location': data.linkCfg.shop, 'Cache-Control': 'no-store' }); return res.end(); }
     if (req.method === 'GET' && u.pathname === '/contact') { normalizeData(); res.writeHead(302, { 'Location': data.linkCfg.contact, 'Cache-Control': 'no-store' }); return res.end(); }
@@ -8295,7 +8519,7 @@ const server = http.createServer(async (req, res) => {
         if (b.shopUrl !== undefined) { const v = String(b.shopUrl || '').trim().slice(0, 500); data.linkCfg.shop = /^https?:\/\//i.test(v) ? v : 'https://xhslink.com/m/4ZWouTOYhVU'; }
         if (b.contactUrl !== undefined) { const v = String(b.contactUrl || '').trim().slice(0, 500); data.linkCfg.contact = /^https?:\/\//i.test(v) ? v : 'https://vlink.cc/yelan'; }
         // 教程视频链接：没带字段不动；带了的是 http(s) 才存，否则存空（= 购买页该条不显示）
-        for (const vk of ['videoInstallBili', 'videoInstallYt', 'videoUsageBili', 'videoUsageYt']) {
+        for (const vk of ['videoInstallBili', 'videoInstallYt', 'videoUsageBili', 'videoUsageYt', 'appUrl']) {
           if (b[vk] !== undefined) { const v = String(b[vk] || '').trim().slice(0, 500); data.linkCfg[vk] = /^https?:\/\//i.test(v) ? v : ''; }
         }
         data.buyConfig = { price: priceAll, priceCn, priceGlobal, priceAll, qrImg: qr, aliQrImg: aliQr, paypal: pp, shortcutUrl: sc, pushKey: pk, enabled: b.enabled === undefined ? !!curCfg.enabled : !!b.enabled };
