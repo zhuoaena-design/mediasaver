@@ -89,6 +89,7 @@ const PARSE_CACHE_PERM_REFRESH_MS = 30 * 24 * 3600 * 1000;    // 永久档刷新
 const PARSE_CACHE_FALLBACK_TTL = { _default: 3600, sinaweibo: 1800, vimeo: 1800, twitch: 1800, snapchat: 1800, likee: 1800 };
 const parseCacheMem = new Map(); // Redis 未就绪时的兜底：key -> { payload, exp }
 
+// ytfix41: key 升 v3——微博 app 通道 720p 无阶梯结果曾被缓存钉住，整批作废重解析。
 function parseCacheKey(rawUrl, farmat, platId) {
   // 归一与 parseMediaCore 开头同款：提取第一个链接、去尾随标点；再去 fragment、主机小写
   let u = String(rawUrl || '');
@@ -98,7 +99,7 @@ function parseCacheKey(rawUrl, farmat, platId) {
   // farmat 归一：YouTube 与 parseMediaCore 的 fNorm 同名单；其他平台小写原文
   let f = String(farmat || '').toLowerCase().trim();
   if (platId === 'youtube') f = ['144', '240', '360', '480', '720', '1080', '1440', '2160', 'mp3'].includes(f) ? f : '1080';
-  return 'mediasaver:parsecache:v1:' + crypto.createHash('sha256').update(u + '|' + f).digest('hex');
+  return 'mediasaver:parsecache:v3:' + crypto.createHash('sha256').update(u + '|' + f).digest('hex');
 }
 
 // 从一条媒体地址抽过期信息：{ exp: epoch 秒 | null, signed: 是否带签名/会过期 }
@@ -333,7 +334,9 @@ async function parseMediaCached(rawUrl, farmat, platId) {
     return rewriteImgProxyMedia(hit);
   }
   const r = await parseMedia(rawUrl, farmat);
-  if (r && Array.isArray(r.media) && r.media.length) {
+  // ytfix40: 完整性校验不过的结果（r.noCache，如公众号残缺）只下发不缓存，下次重解析
+  if (r && r.noCache) console.log('[parse-cache] skip incomplete plat=' + platId);
+  else if (r && Array.isArray(r.media) && r.media.length) {
     try {
       const plan = parseCachePlanFor(r.media, platId);
       // ttlSec=0 = 直链剩余寿命太短、不值得缓存（ytfix35）；跳过存入，
@@ -1103,7 +1106,7 @@ async function parseCacheEntryCount() {
     try {
       let cursor = '0', n = 0, rounds = 0;
       do {
-        const r = await redisCmd(['SCAN', cursor, 'MATCH', 'mediasaver:parsecache:v1:*', 'COUNT', '500']);
+        const r = await redisCmd(['SCAN', cursor, 'MATCH', 'mediasaver:parsecache:v3:*', 'COUNT', '500']);
         if (!Array.isArray(r)) break;
         cursor = String(r[0]); n += Array.isArray(r[1]) ? r[1].length : 0; rounds++;
       } while (cursor !== '0' && rounds < 40);
@@ -1250,17 +1253,44 @@ function validateCard(body, ip) {
 // ===== 付费解析通道（SaverAPI）：海外平台优先走它，失败自动回落到下面的免费解析 =====
 const SAVER_KEY = process.env.SAVERAPI_KEY || '';
 const SAVER_BASE = process.env.SAVERAPI_BASE || 'https://saverapi.net';
-const SAVER_HOSTS = /(youtube\.com|youtu\.be|instagram\.com|tiktok\.com|facebook\.com|fb\.watch|twitter\.com|x\.com|threads\.net|threads\.com|pinterest\.|pin\.it|vimeo\.com|twitch\.tv|snapchat\.com|likee\.video)/i;
+const SAVER_HOSTS = /(youtube\.com|youtu\.be|instagram\.com|tiktok\.com|facebook\.com|fb\.watch|twitter\.com|(^|[\/.])x\.com|threads\.net|threads\.com|pinterest\.|pin\.it|vimeo\.com|twitch\.tv|snapchat\.com|likee\.video)/i; // ytfix42: x.com 加边界，pipix.com 不再误入 Saver
 
 const isVideoUrl = u => /\.(mp4|mov|m4v|webm|mkv)(\?|&|$)/i.test(u);
 const isImageUrl = u => /\.(jpe?g|png|webp|gif|heic|avif)(\?|&|$)/i.test(u);
 
 // 通用媒体收集器：递归扫解析服务的返回 JSON，把视频/图片直链都收齐（图文、轮播一张不漏）
 // 注意：不要按域名/缩略图字样排除 scontent 等 CDN 链接——Instagram 的帖子原图本身就托管在 scontent 上，排掉等于把正文图片排没了
+// ytfix40: 占位图过滤——app_logo/图标/头像类不是帖子媒体，头条视频曾把 app_logo 当媒体假成功
+const PLACEHOLDER_IMG_RE = /(app[_-]?logo|app[_-]?icon|favicon|placeholder|default[_-]?avatar|sprite|emoji)/i;
+function isPlaceholderImg(u) { return typeof u === 'string' && isImageUrl(u) && PLACEHOLDER_IMG_RE.test(u); }
+// ytfix42 完整性地基：媒体结果的顶档短边（比高度不认形状）+ 封面冒充判定。
+// 短边取自主视频条目尺寸与 variants 各档尺寸/标签的最大值；无尺寸信息回 0（未知，不臆测）。
+function mediaTopShort(arr) {
+  let top = 0;
+  for (const m of (arr || [])) {
+    if (!m || m.type !== 'video') continue;
+    const w = Number(m.width) || 0, h = Number(m.height) || 0;
+    if (w && h) top = Math.max(top, Math.min(w, h)); else if (h || w) top = Math.max(top, h || w);
+    for (const v of (Array.isArray(m.variants) ? m.variants : [])) {
+      const vw = Number(v && v.width) || 0, vh = Number(v && v.height) || 0;
+      if (vw && vh) top = Math.max(top, Math.min(vw, vh));
+      else if (vh || vw) top = Math.max(top, vh || vw);
+      else { const mm = String((v && v.label) || '').match(/(\d{3,4})P/); if (mm) top = Math.max(top, parseInt(mm[1], 10)); }
+    }
+  }
+  return top;
+}
+function mediaHasLadder(arr) {
+  return (arr || []).some(m => m && m.type === 'video' && Array.isArray(m.variants) && m.variants.length >= 2);
+}
+// 只有封面图（role=cover）不算解析成功——封面冒充是多平台假成功根源（完整性审计 P1）
+function isCoverOnly(arr) {
+  return Array.isArray(arr) && arr.length > 0 && arr.every(m => m && m.type === 'image' && m.role === 'cover');
+}
 function collectMedia(node, out) {
   if (!node || out.length >= 20) return;
   if (typeof node === 'string') {
-    if (/^https?:\/\//i.test(node) && (isVideoUrl(node) || isImageUrl(node)))
+    if (/^https?:\/\//i.test(node) && (isVideoUrl(node) || isImageUrl(node)) && !isPlaceholderImg(node))
       out.push({ url: node, type: isVideoUrl(node) ? 'video' : 'image' });
     return;
   }
@@ -1278,14 +1308,30 @@ function collectMedia(node, out) {
       if (Array.isArray(vl.arr) && vl.arr.length) {
         const sorted = vl.arr.filter(c => c && typeof (c.url || c.src) === 'string')
           .sort((a, b) => (Number(b.width) || 0) * (Number(b.height) || 0) - (Number(a.width) || 0) * (Number(a.height) || 0));
-        if (sorted.length) out.push({ url: sorted[0].url || sorted[0].src, type: vl.kind });
+        if (sorted.length && !isPlaceholderImg(sorted[0].url || sorted[0].src)) {
+          const it = { url: sorted[0].url || sorted[0].src, type: vl.kind };
+          if (Number(sorted[0].width)) it.width = Number(sorted[0].width);
+          if (Number(sorted[0].height)) it.height = Number(sorted[0].height);
+          out.push(it);
+        }
       }
     }
     const u = node.download_url || node.url || node.link || node.video_url || node.image_url || node.src;
-    if (typeof u === 'string' && /^https?:\/\//i.test(u)) {
-      if (isVideoUrl(u) || t.includes('video')) out.push({ url: u, type: 'video' });
-      else if (isImageUrl(u) || t.includes('image') || t.includes('photo') || t.includes('carousel') || t.includes('graphic') || t.includes('album')) out.push({ url: u, type: 'image' });
-      else if (node.download_url === u) out.push({ url: u, type: 'video' }); // 主下载链接且无从判型时按视频兜底（顶层会在 parseViaSaver 按 d.type 修正图片帖）
+    if (typeof u === 'string' && /^https?:\/\//i.test(u) && !isPlaceholderImg(u)) {
+      // ytfix42: 保留尺寸/体积/档位标签，供 Saver 提取器内部选最高档（旧版全收不排序）
+      const mk = (type) => {
+        const it = { url: u, type };
+        const w = Number(node.width) || Number(node.w) || 0, h = Number(node.height) || Number(node.h) || 0;
+        if (w) it.width = w; if (h) it.height = h;
+        const sz = Number(node.size) || Number(node.filesize) || Number(node.file_size) || Number(node.content_length) || 0;
+        if (sz) it.size = sz;
+        const q = node.quality || node.quality_label || node.label || node.definition || node.resolution;
+        if (q != null && String(q)) it.quality = String(q);
+        return it;
+      };
+      if (isVideoUrl(u) || t.includes('video')) out.push(mk('video'));
+      else if (isImageUrl(u) || t.includes('image') || t.includes('photo') || t.includes('carousel') || t.includes('graphic') || t.includes('album')) out.push(mk('image'));
+      else if (node.download_url === u) out.push(mk('video')); // 主下载链接且无从判型时按视频兜底（顶层会在 parseViaSaver 按 d.type 修正图片帖）
     }
     ['medias', 'media', 'downloads', 'links', 'results', 'result', 'data', 'images', 'photos', 'videos', 'carousel', 'items', 'urls', 'children', 'resources', 'list', 'post', 'detail', 'info', 'content'].forEach(k => { if (node[k]) collectMedia(node[k], out); });
   }
@@ -1974,7 +2020,7 @@ async function parseViaSaver(url, farmat) {
       const th = cover || d.thumb || d.thumbnail || (Array.isArray(d.thumbnails) ? (d.thumbnails[0] && (d.thumbnails[0].url || d.thumbnails[0])) : null);
       if (typeof th === 'string' && /^https?:\/\//i.test(th) && !out.find(m => m.url === th)) out.push({ url: th, type: 'image', role: 'cover' });
     }
-    if (!out.length) throw new Error('付费解析通道没有返回媒体');
+    if (!out.length || isCoverOnly(out)) throw new Error('付费解析通道没有返回媒体');
     console.log('[parse] youtube farmat=' + f + ' n=' + out.length, out.map(x => x.type).join(','));
     return { media: out, text: makeText({ title: typeof d.title === 'string' ? d.title : '', body: typeof d.description === 'string' ? d.description : '', author: (typeof d.author === 'string' && d.author) || (typeof d.channel === 'string' ? d.channel : '') }, url) };
   }
@@ -1997,7 +2043,14 @@ async function parseViaSaver(url, farmat) {
     if (ex) { ex.type = t; out.splice(out.indexOf(ex), 1); out.unshift(ex); }
     else out.unshift({ url: d.download_url, type: t });
   }
-  const seen = new Set(); const media = out.filter(m => !seen.has(m.url) && seen.add(m.url));
+  // ytfix42: 同 URL 重复条目保留信息更全的一条（download_url 裸条目不遮蔽带尺寸的 medias 条目）
+  const byUrl = new Map();
+  for (const m of out) {
+    const prev = byUrl.get(m.url);
+    if (!prev) byUrl.set(m.url, m);
+    else { for (const k of ['width', 'height', 'size', 'quality']) if (!prev[k] && m[k]) prev[k] = m[k]; }
+  }
+  const media = [...byUrl.values()];
   // TikTok 图文帖（2026-12-07 扩容）：付费通道对图文帖的返回形态不稳（medias 可能漏图或只给
   // 视频式条目）。载荷里若带 aweme 同系的 image_post_info，按备用通道同一规则逐张补齐原图。
   if (/tiktok\.com/i.test(url)) {
@@ -2014,7 +2067,30 @@ async function parseViaSaver(url, farmat) {
   // HLS 播放列表（.m3u8）不是可保存的视频文件（Vimeo 实测只给这个）：剔除，免得买家把一个
   // 播不了的播放列表文本当视频存进相册；剔完没有了就走下面的正常失败
   for (let i = media.length - 1; i >= 0; i--) { if (media[i].type === 'video' && /\.m3u8(\?|&|$)/i.test(media[i].url)) media.splice(i, 1); }
-  if (!media.length) throw new Error('付费解析通道没有返回媒体');
+  // ytfix42 Saver 内部选档（X/Facebook/Pinterest）：旧版 collectMedia 全收不排序、
+  // download_url 无条件队首，4K 档可能排在 720 后当第二条媒体。按面积>体积>档位标签
+  // 降序选最高档作主视频，其余档挂 variants（同帖多档口径），不再重复下发低档。
+  if (/(facebook\.com|fb\.watch|twitter\.com|x\.com|pinterest\.|pin\.it)/i.test(url)) {
+    const vids = media.filter(m => m.type === 'video');
+    if (vids.length > 1) {
+      const scoreOf = m => {
+        const area = (Number(m.width) || 0) * (Number(m.height) || 0);
+        if (area) return area * 1000 + (Number(m.size) || 0);
+        const qm = String(m.quality || '').match(/(\d{3,4})/);
+        if (qm) return parseInt(qm[1], 10) * parseInt(qm[1], 10) * 1000 + (Number(m.size) || 0);
+        return Number(m.size) || 0;
+      };
+      const sorted = [...vids].sort((a, b) => scoreOf(b) - scoreOf(a));
+      const best = sorted[0];
+      const rends = sorted.map(m => ({ url: m.url, width: Number(m.width) || 0, height: Number(m.height) || 0, score: scoreOf(m), name: m.quality || '' }));
+      const vs = variantsFromRends(rends);
+      if (vs) best.variants = vs;
+      for (let i = media.length - 1; i >= 0; i--) if (media[i].type === 'video' && media[i] !== best) media.splice(i, 1);
+      media.splice(media.indexOf(best), 1); media.unshift(best);
+      console.log('[parse] saver best-rung top=' + mediaTopShort(media) + ' rungs=' + sorted.length);
+    }
+  }
+  if (!media.length || isCoverOnly(media)) throw new Error('付费解析通道没有返回媒体');
   // 正文（尽力而为）：all-in-one 顶层或 data/result 里的标题/描述/文案/作者字段，带了就一并返回
   // 覆盖 Instagram/TikTok/Facebook/X/Threads 与新增的 Pinterest（title+description）/Vimeo（title+description）/Twitch（title）/Likee（desc）/Snapchat（title）
   let st = null;
@@ -2053,7 +2129,13 @@ const TIKHUB_GLOBAL_HOSTS = /(reddit\.com|redd\.it|lemon8|t\.me|telegram\.me)/i;
 async function tikhub(p) {
   capPaidGuard(String(p).split('?')[0]);
   ledgerNote('tikhub', String(p).split('?')[0]);
-  const r = await fetch(TIKHUB_BASE + p, { headers: { 'Authorization': 'Bearer ' + TIKHUB_KEY, 'Accept': 'application/json' } });
+  let r;
+  try { r = await fetch(TIKHUB_BASE + p, { headers: { 'Authorization': 'Bearer ' + TIKHUB_KEY, 'Accept': 'application/json' } }); }
+  catch (e) { // ytfix40: 连接层错误自动重试 1 次（巡检 TikTok/Shorts 首测断连）；HTTP 错误不重试
+    console.log('[tikhub] conn retry', String(p).split('?')[0], String(e && e.message || e).slice(0, 80));
+    capPaidGuard(String(p).split('?')[0]); ledgerNote('tikhub', String(p).split('?')[0]);
+    r = await fetch(TIKHUB_BASE + p, { headers: { 'Authorization': 'Bearer ' + TIKHUB_KEY, 'Accept': 'application/json' } });
+  }
   const d = await r.json().catch(() => null);
   if (!r.ok || !d || (d.code !== undefined && d.code !== 200)) throw new Error('HTTP ' + r.status + (d && d.message ? '：' + d.message : ''));
   diagCapture('tikhub ' + String(p).split('?')[0], d.data);
@@ -2064,11 +2146,14 @@ async function tikhub(p) {
 async function tikhubPost(p, bodyObj) {
   capPaidGuard(String(p).split('?')[0]);
   ledgerNote('tikhub', String(p).split('?')[0]);
-  const r = await fetch(TIKHUB_BASE + p, {
+  const doPost = () => fetch(TIKHUB_BASE + p, {
     method: 'POST',
     headers: { 'Authorization': 'Bearer ' + TIKHUB_KEY, 'Accept': 'application/json', 'Content-Type': 'application/json' },
     body: JSON.stringify(bodyObj || {}),
   });
+  let r;
+  try { r = await doPost(); }
+  catch (e) { console.log('[tikhub] conn retry', String(p).split('?')[0], String(e && e.message || e).slice(0, 80)); capPaidGuard(String(p).split('?')[0]); ledgerNote('tikhub', String(p).split('?')[0]); r = await doPost(); }
   const d = await r.json().catch(() => null);
   if (!r.ok || !d || (d.code !== undefined && d.code !== 200)) throw new Error('HTTP ' + r.status + (d && d.message ? '：' + d.message : ''));
   diagCapture('tikhub ' + String(p).split('?')[0], d.data);
@@ -3033,9 +3118,18 @@ function kuaishouLadderRends(data) {
   if (data.photo && typeof data.photo === 'object') { pushCand(data.photo.manifest); pushCand(data.photo.streamManifest); }
   if (Array.isArray(data.photos)) for (const ph of data.photos) { if (ph && typeof ph === 'object') { pushCand(ph.streamManifest); pushCand(ph.manifest); } }
   pushCand(data.manifest); pushCand(data.streamManifest);
-  for (const c of candidates) {
-    const rends = kuaishouManifestRends(c);
-    if (rends.length) return rends;
+  // ytfix42: 全部 manifest 候选合并择优（旧版首个产出即返回，低档 manifest 挡高档）
+  {
+    const merged = [];
+    const seenU = new Map();
+    for (const c of candidates) {
+      for (const r of kuaishouManifestRends(c)) {
+        const prev = seenU.get(r.url);
+        if (!prev) { seenU.set(r.url, r); merged.push(r); }
+        else if ((r.score || 0) > (prev.score || 0)) Object.assign(prev, r);
+      }
+    }
+    if (merged.length) return merged;
   }
   // 深找兜底：任意层级的 manifest（带 adaptationSet 才算，防误认同名字段）
   const deep = (node, depth) => {
@@ -3171,12 +3265,16 @@ function biliPickDash(dash) {
   if (!dash || !Array.isArray(dash.video) || !dash.video.length || !Array.isArray(dash.audio) || !dash.audio.length) return null;
   const urlOf = s => (s && typeof s.baseUrl === 'string' && s.baseUrl) ? s.baseUrl : ((s && typeof s.base_url === 'string' && s.base_url) ? s.base_url : '');
   const best = arr => arr.reduce((m, s) => ((s && (s.bandwidth || 0) > (m ? (m.bandwidth || 0) : -1)) ? s : m), null);
-  let v = null;
-  for (const cidWanted of [7, 12, 13]) {
-    const g = dash.video.filter(s => s && s.codecid === cidWanted && urlOf(s));
-    if (g.length) { v = best(g); break; }
-  }
-  if (!v) v = best(dash.video.filter(s => s && urlOf(s)));
+  // ytfix42: 先比分辨率再比编码（旧版 AVC 任意档先 break，HEVC 4K 永不比较）。
+  // 短边优先（竖屏同口径），无尺寸时用 qn id 映射档位；同分辨率才按 AVC>HEVC>AV1、码率。
+  const qnShort = { 16: 360, 32: 480, 64: 720, 74: 720, 80: 1080, 112: 1080, 116: 1080, 120: 2160, 125: 2160, 126: 2160, 127: 4320 };
+  const codecRank = c => c === 7 ? 3 : c === 12 ? 2 : c === 13 ? 1 : 0;
+  const shortOf = s => { const w = Number(s.width) || 0, h = Number(s.height) || 0; return (w && h) ? Math.min(w, h) : (qnShort[s.id] || 0); };
+  const v = dash.video.filter(s => s && urlOf(s)).sort((a, b) =>
+    (shortOf(b) - shortOf(a)) ||
+    (((Number(b.width) || 0) * (Number(b.height) || 0)) - ((Number(a.width) || 0) * (Number(a.height) || 0))) ||
+    (codecRank(b.codecid) - codecRank(a.codecid)) ||
+    ((b.bandwidth || 0) - (a.bandwidth || 0)))[0] || null;
   const a = best(dash.audio.filter(s => s && urlOf(s)));
   if (!v || !a) return null;
   return { v: urlOf(v), a: urlOf(a), vq: v.id || 0, vw: v.width || 0, vh: v.height || 0, vc: v.codecid || 0 };
@@ -3350,7 +3448,27 @@ function extractWeibo(data, out) {
       const info = picInfos[id];
       // 优先 largest 真原图，其次任一规格字段改写 /large/（ytfix35；旧版恒取 original=orh1080）
       const u = info && (picInfoUrl(info.largest) || picInfoUrl(info.original) || picInfoUrl(info.large) || picInfoUrl(info.bmiddle));
-      if (u) out.push({ url: weiboLargestUrl(u), type: 'image' });
+      if (u) {
+        const imgItem = { url: weiboLargestUrl(u), type: 'image' };
+        // ytfix40 微博实况：pic_infos 条目带 live 标记/动效地址时不再静默丢动效——
+        // 扫条目内 mp4/mov 直链作 live 配对视频（role=live，stillUrl 指回静图，供 LU Moment 合成）；
+        // 有 live 标记却扫不到动效地址时在静图上标 live:true 明示，不假装普通图。
+        const liveHint = !!(info && (info.live_photo || info.livephoto || info.live_video || /live/i.test(String(info.type || info.pic_type || ''))));
+        let liveUrl = null;
+        if (info && typeof info === 'object') {
+          const scanLive = (n, d, force) => {
+            if (liveUrl || !n || d > 5) return;
+            if (typeof n === 'string') { if (force && /^https?:\/\//i.test(n) && /\.(mp4|mov)(\?|&|$)/i.test(n)) liveUrl = n; return; }
+            if (Array.isArray(n)) { n.forEach(x => scanLive(x, d + 1, force)); return; }
+            if (typeof n === 'object') for (const [k, v] of Object.entries(n)) scanLive(v, d + 1, force || /live|video|mov/i.test(k));
+          };
+          scanLive(info, 0);
+        }
+        if (liveUrl) imgItem.live = true;
+        else if (liveHint) { imgItem.live = true; console.log('[weibo] live photo without motion url, marked live'); }
+        out.push(imgItem);
+        if (liveUrl && !out.find(x => x.url === liveUrl)) out.push({ url: liveUrl, type: 'video', role: 'live', stillUrl: imgItem.url });
+      }
     }
   }
   const mediaInfo = deepFind(data, 'media_info');
@@ -3439,16 +3557,22 @@ async function parseWeibo(url) {
   if (/t\.cn/i.test(url)) { try { const r = await fetch(url, { redirect: 'follow', headers: { 'User-Agent': 'Mozilla/5.0' } }); target = r.url || url; } catch {} }
   const out = [];
   let data = null, firstErr = null;
-  const tryExtract = async (fn) => {
+  // ytfix41：提取到指定数组（候选结果先不污染 out），供 app/web_v2 完整性对比后择优。
+  const tryExtractTo = async (fn, target) => {
     try {
       const d = await fn();
-      const before = out.length;
-      extractWeibo(d, out);
-      if (out.length === before) collectMedia(d, out);
-      if (out.length > before) { if (!data) data = d; return true; }
+      const before = target.length;
+      extractWeibo(d, target);
+      if (target.length === before) collectMedia(d, target);
+      if (target.length > before) return { ok: true, data: d };
       if (!firstErr) firstErr = new Error('微博上游返回无媒体');
-      return false;
-    } catch (e) { if (e && e.capBlocked) throw e; if (!firstErr) firstErr = e; return false; }
+      return { ok: false, data: null };
+    } catch (e) { if (e && e.capBlocked) throw e; if (!firstErr) firstErr = e; return { ok: false, data: null }; }
+  };
+  const tryExtract = async (fn) => {
+    const r = await tryExtractTo(fn, out);
+    if (r.ok && !data) data = r.data;
+    return r.ok;
   };
   // ytfix38：t.cn 跳转可能落到登录页把 oid 丢了——原链接里有 oid 就以原链接为准
   const oid = weiboVideoOidOf(target) || weiboVideoOidOf(url);
@@ -3463,21 +3587,37 @@ async function parseWeibo(url) {
     // 且耗时极短。改法：oid 链内 capBlocked 只记账、继续下一条；全失败且确因封顶时仍抛
     // capBlocked（买家文案维持通用口径，不提封顶），非封顶失败才给引导文案。
     let capHit = false;
-    const tryOid = async (name, fn) => {
+    // ytfix42 oid 链完整性门：旧版任一出媒体即停，app-suffix 720 短路带阶梯的后两路
+    // （复刻 ytfix41 修掉的普通帖 bug）。改为逐路收集候选：顶档短边 >720 且带阶梯才停，
+    // 否则继续试下一路，最后按顶档高度>阶梯>条目数择优；封面-only 不算候选。
+    const oidRoutes = [
+      ['web_v2-oid', () => tikhub('/api/v1/weibo/web_v2/fetch_post_detail?id=' + encodeURIComponent(oid))],
+    ];
+    if (/^\d{10,}$/.test(suffix)) {
+      oidRoutes.push(['app-suffix', () => tikhub('/api/v1/weibo/app/fetch_status_detail?status_id=' + encodeURIComponent(suffix))]);
+      oidRoutes.push(['web_v2-suffix', () => tikhub('/api/v1/weibo/web_v2/fetch_post_detail?id=' + encodeURIComponent(suffix))]);
+    }
+    oidRoutes.push(['tv-component', () => weiboTvComponent(oid)]);
+    let oidBest = null, oidBestData = null;
+    const oidScore = arr => [mediaTopShort(arr), mediaHasLadder(arr) ? 1 : 0, arr.length];
+    for (const [name, fn] of oidRoutes) {
       const t0 = Date.now();
+      const cand = [];
       try {
-        const ok = await tryExtract(fn);
-        console.log('[weibo-oid] ' + name + ' ' + (ok ? 'ok' : 'no-media') + ' ms=' + (Date.now() - t0));
-        return ok;
+        const r = await tryExtractTo(fn, cand);
+        const usable = r.ok && cand.length && !isCoverOnly(cand);
+        console.log('[weibo-oid] ' + name + ' ' + (usable ? 'ok top=' + mediaTopShort(cand) : 'no-media') + ' ms=' + (Date.now() - t0));
+        if (usable) {
+          const sc = oidScore(cand), bs = oidBest ? oidScore(oidBest) : null;
+          if (!bs || sc[0] > bs[0] || (sc[0] === bs[0] && (sc[1] > bs[1] || (sc[1] === bs[1] && sc[2] > bs[2])))) { oidBest = cand; oidBestData = r.data; }
+          if (mediaTopShort(oidBest) > 720 && mediaHasLadder(oidBest)) break;
+        }
       } catch (e) {
-        if (e && e.capBlocked) { capHit = true; console.log('[weibo-oid] ' + name + ' cap-blocked'); return false; }
+        if (e && e.capBlocked) { capHit = true; console.log('[weibo-oid] ' + name + ' cap-blocked'); continue; }
         throw e;
       }
-    };
-    if (await tryOid('web_v2-oid', () => tikhub('/api/v1/weibo/web_v2/fetch_post_detail?id=' + encodeURIComponent(oid)))) { /* ok */ }
-    else if (/^\d{10,}$/.test(suffix) && await tryOid('app-suffix', () => tikhub('/api/v1/weibo/app/fetch_status_detail?status_id=' + encodeURIComponent(suffix)))) { /* ok */ }
-    else if (/^\d{10,}$/.test(suffix) && await tryOid('web_v2-suffix', () => tikhub('/api/v1/weibo/web_v2/fetch_post_detail?id=' + encodeURIComponent(suffix)))) { /* ok */ }
-    else await tryOid('tv-component', () => weiboTvComponent(oid));
+    }
+    if (oidBest) { out.push(...oidBest); data = oidBestData; }
     if (!out.length) {
       if (capHit && !firstErr) { const ce = new Error('cap-paid-blocked'); ce.capBlocked = true; throw ce; }
       const e = new Error('微博视频 oid 解析失败: ' + oid + (firstErr ? ' (' + String(firstErr.message || firstErr).slice(0, 80) + ')' : ''));
@@ -3491,10 +3631,37 @@ async function parseWeibo(url) {
     let m = target.match(/\/(?:status|statuses|detail)\/([0-9A-Za-z]+)/) || target.match(/weibo\.(?:com|cn)\/\d+\/([0-9A-Za-z]+)/);
     if (m && /^(detail|status|statuses|video|tv|hot|search|discover|home)$/i.test(m[1])) m = null;
     if (!m) throw new Error('微博链接里没找到帖子ID');
-    if (!await tryExtract(() => tikhub('/api/v1/weibo/app/fetch_status_detail?status_id=' + encodeURIComponent(m[1])))) {
-      // app 接口拿不到媒体时，用 web_v2 帖子详情兜底（参数名是 id，不是 status_id）
-      await tryExtract(() => tikhub('/api/v1/weibo/web_v2/fetch_post_detail?id=' + encodeURIComponent(m[1])));
+    const appOut = [];
+    const appR = await tryExtractTo(() => tikhub('/api/v1/weibo/app/fetch_status_detail?status_id=' + encodeURIComponent(m[1])), appOut);
+    // ytfix41 完整性门（2026-12-11 实测）：app 通道视频帖只回 stream_url 720p、无
+    // playback_list 阶梯，旧版一出媒体就短路，2K 帖也被钉在 720p；web_v2 详情有完整
+    // 阶梯（至 1440×2560）。app 结果含主视频但无带真实尺寸的 variants 阶梯时，继续
+    // 调 web_v2，拿到阶梯才整体替换（文案数据源同步换 web_v2）；web_v2 失败/被拦截/
+    // 也无阶梯时保留 app 结果不降级。纯图片帖不触发额外调用（省成本）。
+    const mainVideo = (arr) => arr.find(x => x && x.type === 'video' && x.role !== 'live') || null;
+    const hasLadder = (arr) => { const v = mainVideo(arr); return !!(v && Array.isArray(v.variants) && v.variants.some(x => Number(x && x.height) > 0)); };
+    let chosen = null, chosenData = null;
+    // ytfix42 门改比高度不认形状：app 无阶梯、或阶梯顶档 ≤720（截断阶梯）都问 web_v2；
+    // web 单档更高（如 1440 无 variants）也替换，顶档不高于 app 才保留 app。
+    if (appR.ok && mainVideo(appOut) && (!hasLadder(appOut) || mediaTopShort(appOut) <= 720)) {
+      const webOut = [];
+      try {
+        const webR = await tryExtractTo(() => tikhub('/api/v1/weibo/web_v2/fetch_post_detail?id=' + encodeURIComponent(m[1])), webOut);
+        if (webR.ok && mainVideo(webOut) && (mediaTopShort(webOut) > mediaTopShort(appOut) || (hasLadder(webOut) && mediaTopShort(webOut) >= mediaTopShort(appOut)))) { chosen = webOut; chosenData = webR.data; console.log('[weibo] web_v2 wins top=' + mediaTopShort(webOut) + ' appTop=' + mediaTopShort(appOut)); }
+      } catch (e) {
+        // app 已有可用结果，web_v2 被成本拦截时不整单失败，保留 app 档
+        if (!(e && e.capBlocked)) throw e;
+        console.log('[weibo] web_v2 ladder cap-blocked, keep app result');
+      }
     }
+    if (!chosen && appR.ok) { chosen = appOut; chosenData = appR.data; }
+    if (!chosen) {
+      // app 接口拿不到媒体时，用 web_v2 帖子详情兜底（参数名是 id，不是 status_id）
+      const webOut = [];
+      const webR = await tryExtractTo(() => tikhub('/api/v1/weibo/web_v2/fetch_post_detail?id=' + encodeURIComponent(m[1])), webOut);
+      if (webR.ok) { chosen = webOut; chosenData = webR.data; }
+    }
+    if (chosen) { out.push(...chosen); data = chosenData; }
     if (!out.length && firstErr) throw firstErr;
   }
   const textSrc = data || {};
@@ -3549,6 +3716,8 @@ function extractByteDance(data, out) {
   const srt = sortedRenditions(rends);
   if (srt.length && !out.find(m => m.url === srt[0].url)) {
     const item = { url: srt[0].url, type: 'video' };
+    if (srt[0].width) item.width = srt[0].width;
+    if (srt[0].height) item.height = srt[0].height;
     const vs = variantsFromRends(rends);
     if (vs) item.variants = vs;
     out.push(item);
@@ -3577,7 +3746,7 @@ function extractByteDance(data, out) {
 
 async function parseXigua(url) {
   let target = url;
-  let m = target.match(/ixigua\.com\/(\d{10,})/);
+  let m = target.match(/ixigua\.com\/(?:video\/)?(\d{10,})/); // ytfix40: /video/<id> 形一并认
   if (!m) {
     // v.ixigua.com 等短链先跟随跳转拿真实地址（同 B站 b23.tv 的处理）
     try { const r = await fetch(url, { redirect: 'follow', headers: { 'User-Agent': 'Mozilla/5.0' } }); target = r.url || url; } catch {}
@@ -3591,6 +3760,22 @@ async function parseXigua(url) {
   let pdObj = null;
   // 正文取法（2026-12-06 修）：实测整段 text 缺失——旧 strField 靠 deepFind 命中第一个同名键就停，
   // 值是对象/空串或嵌套超过 6 层就漏掉。改用 strFieldDeep 继续找非空字符串，并多备几个候选键。
+  // ytfix42 合并择优：详情阶梯顶档高于已保留视频时整体替换（旧版先到先得整组丢弃）
+  const mergeTmp = (tmp) => {
+    const tmpV = tmp.find(x => x.type === 'video');
+    const keptIdx = out.findIndex(x => x.type === 'video');
+    if (tmpV && keptIdx >= 0) {
+      const better = mediaTopShort([tmpV]) > mediaTopShort([out[keptIdx]])
+        || (mediaHasLadder([tmpV]) && !mediaHasLadder([out[keptIdx]]) && mediaTopShort([tmpV]) >= mediaTopShort([out[keptIdx]]));
+      if (better) out[keptIdx] = tmpV;
+      else if (!out[keptIdx].variants && tmpV.variants && tmpV.url === out[keptIdx].url) out[keptIdx].variants = tmpV.variants;
+    }
+    const hasVideo = out.some(x => x.type === 'video');
+    for (const mm of tmp) {
+      if (mm.type === 'video' && hasVideo) continue;
+      if (!out.find(x => x.url === mm.url)) out.push(mm);
+    }
+  };
   const partsOf = d => d ? {
     title: strFieldDeep(d, ['title', 'video_title', 'name']),
     body: strFieldDeep(d, ['abstract', 'description', 'desc']),
@@ -3609,15 +3794,7 @@ async function parseXigua(url) {
     const tmp = [];
     extractByteDance(dd, tmp);
     if (!tmp.length) collectMedia(dd, tmp);
-    // 播放接口先拿到的视频若没档位、详情里有同地址的多档，把 variants 补到保留的那条上
-    const keptV = out.find(x => x.type === 'video' && !x.variants);
-    const tmpV = tmp.find(x => x.type === 'video' && x.variants);
-    if (keptV && tmpV && tmpV.url === keptV.url) keptV.variants = tmpV.variants;
-    const hasVideo = out.some(x => x.type === 'video');
-    for (const mm of tmp) {
-      if (mm.type === 'video' && hasVideo) continue;
-      if (!out.find(x => x.url === mm.url)) out.push(mm);
-    }
+    mergeTmp(tmp);
   } catch (e) { if (!firstErr) firstErr = e; }
   // V2 详情失败/没给出正文时，再试 V1 详情（fetch_one_video）：2026-12-07 实测 V2 被 TikHub
   // 回 HTTP 400（其上游故障），而播放接口的载荷里根本没有标题/作者（里面的 account_name 是
@@ -3631,13 +3808,21 @@ async function parseXigua(url) {
         const tmp = [];
         extractByteDance(d1, tmp);
         if (!tmp.length) collectMedia(d1, tmp);
-        const hasVideo = out.some(x => x.type === 'video');
-        for (const mm of tmp) {
-          if (mm.type === 'video' && hasVideo) continue;
-          if (!out.find(x => x.url === mm.url)) out.push(mm);
-        }
+        mergeTmp(tmp);
       }
     } catch (e) { if (!firstErr) firstErr = e; }
+  }
+  if (!out.length) {
+    // ytfix40: ixigua 形三接口全空时落回抖音提取器——西瓜作品与抖音同 aweme 体系，
+    // iesdouyin /xg/video/<id> 形巡检实测能存；原链接与 iesdouyin 形各试一次。
+    for (const share of [url, 'https://www.iesdouyin.com/xg/video/' + itemId]) {
+      try {
+        const dd2 = await tikhub('/api/v1/douyin/web/fetch_one_video_by_share_url?share_url=' + encodeURIComponent(share));
+        const o2 = extractDouyin(dd2);
+        if (!o2.length) collectMedia(dd2, o2);
+        if (o2.length) { out.push(...o2); if (!textParts || (!textParts.title && !textParts.body)) { const dt = douyinText(dd2, url); if (dt) textParts = { title: dt.title, body: dt.body, author: dt.author }; } break; }
+      } catch (e) { if (e && e.capBlocked) throw e; if (!firstErr) firstErr = e; }
+    }
   }
   if (!out.length) throw firstErr || new Error('西瓜解析没有返回媒体');
   // 详情没给出正文时，播放接口的载荷里若带了标题/作者就用它兜底（不额外花调用）
@@ -3655,8 +3840,19 @@ function extractToutiaoImages(data, out) {
     if (!Array.isArray(list) || !list.length) continue;
     for (const im of list) {
       if (!im) continue;
-      const u = typeof im === 'string' ? im : (im.url || firstUrlListEntry(im.url_list) || (im.origin && im.origin.url) || (im.large && im.large.url));
-      if (u && /^https?:\/\//i.test(u) && !out.find(x => x.url === u)) out.push({ url: u, type: 'image' });
+      // ytfix42: origin/large 原图字段优先于 im.url 缩略档（旧顺序先取 url 漏原图）
+      let u = null;
+      if (typeof im === 'string') u = im;
+      else {
+        const cands = [
+          im.origin && im.origin.url, im.origin_image && im.origin_image.url, im.origin_url,
+          im.large && im.large.url, im.large_image && im.large_image.url, im.large_url,
+          firstUrlListEntry(im.origin && im.origin.url_list), firstUrlListEntry(im.large && im.large.url_list),
+          firstUrlListEntry(im.url_list), im.url,
+        ].filter(x => typeof x === 'string' && /^https?:\/\//i.test(x));
+        u = cands[0] || null;
+      }
+      if (u && !out.find(x => x.url === u)) out.push({ url: u, type: 'image' });
     }
     if (out.length) return;
   }
@@ -3762,10 +3958,13 @@ async function parseToutiao(url) {
     if (!out.length) { extractByteDance(d, out); if (!out.length) collectMedia(d, out); }
   };
   // 按链接形态先试对应接口，拿不到媒体再试另一个（类型判错时兜底，第二次调用只在第一次为空时发生）
-  const seq = /\/video\//.test(target) ? [tryVideo, tryArticle] : [tryArticle, tryVideo];
+  // ytfix40 头条视频诚实化：/video/ 链接必须拿到 video 才算成功——只拿到封面/logo 不停链、不假成功
+  const isVideoLink = /\/video\//.test(target) || /\/video\//.test(url);
+  const toutiaoDone = () => out.length && (!isVideoLink || out.some(x => x.type === 'video'));
+  const seq = isVideoLink ? [tryVideo, tryArticle] : [tryArticle, tryVideo];
   for (const fn of seq) {
     try { await fn(); } catch (e) { if (!firstErr) firstErr = e; }
-    if (out.length) break;
+    if (toutiaoDone()) break;
   }
   if (!out.length) {
     // 2026-12-06 补：app 两个接口对真实视频链接都返回空（真链验收实测），再试 web 版接口
@@ -3782,12 +3981,15 @@ async function parseToutiao(url) {
       extractToutiaoImages(d, out);
       if (!out.length) { extractByteDance(d, out); if (!out.length) collectMedia(d, out); }
     };
-    const wseq = /\/video\//.test(target) ? [tryWebVideo, tryWebArticle] : [tryWebArticle, tryWebVideo];
+    const wseq = isVideoLink ? [tryWebVideo, tryWebArticle] : [tryWebArticle, tryWebVideo];
     for (const fn of wseq) {
       try { await fn(); } catch (e) { if (!firstErr) firstErr = e; }
-      if (out.length) break;
+      if (toutiaoDone()) break;
     }
   }
+  // 过滤占位图后重新判定：视频链接无视频 → 抛错落 OG（OG 也无视频时 core 守卫回 422），绝不拿封面冒充
+  for (let i = out.length - 1; i >= 0; i--) if (isPlaceholderImg(out[i].url)) out.splice(i, 1);
+  if (isVideoLink && !out.some(x => x.type === 'video')) throw firstErr || new Error('头条视频未拿到视频媒体');
   if (!out.length) throw firstErr || new Error('头条解析没有返回媒体');
   let bestParts = null;
   for (const p of textCands) { if (!bestParts || (p.body || '').length > (bestParts.body || '').length) bestParts = p; }
@@ -3831,17 +4033,24 @@ async function parsePipixia(url) {
     addCand(video.video_fallback);
     addCand(video.video_play);
     addCand(video);
-    if (!cands.length) {
-      // video_model（JSON 字符串）档位表兜底：常挂在 video_high 上，字段结构与西瓜/头条的 video_list 同系
+    {
+      // ytfix42: video_model 阶梯始终并入候选比较（旧版仅候选全空才看，高档被挡）
       for (const holder of [video.video_high, video]) {
         const vm = holder && typeof holder.video_model === 'string' ? holder.video_model : '';
         if (!vm) continue;
-        try { const best = pickVideoListBest((JSON.parse(vm) || {}).video_list); if (best) { cands.push({ url: best, score: 0 }); break; } } catch {}
+        try {
+          for (const r of videoListRenditions((JSON.parse(vm) || {}).video_list)) {
+            if (!cands.find(c => c.url === r.url)) cands.push({ url: r.url, width: r.width, height: r.height, score: (r.width * r.height) || r.score || 0, origin: false });
+          }
+        } catch {}
       }
     }
     if (cands.length) {
       cands.sort((a, b) => b.score - a.score);
-      const originCand = cands.find(c => c.origin);
+      // ytfix42 origin 门：原画分辨率低于最高转码档时不覆盖（旧版无条件覆盖降档）；
+      // 同分/更高/尺寸未知才走原画优先（实测同分辨率原画码率更高）。
+      const bestNonOrigin = cands.find(c => !c.origin);
+      const originCand = cands.find(c => c.origin && (!bestNonOrigin || !c.score || c.score >= bestNonOrigin.score));
       if (originCand) {
         // 原画优先（2026-12-09 实测升级）：origin_video_download 是转码前的原文件（实测同为
         // 1280×720 时码率 1.64Mbps 对 video_high 转码版 0.92Mbps）——两者同分辨率同分时，
@@ -3858,7 +4067,12 @@ async function parsePipixia(url) {
         if (vs.length >= 2) item.variants = vs;
         out.push(item);
       } else {
-        out.push({ url: cands[0].url, type: 'video' });
+        const item = { url: cands[0].url, type: 'video' };
+        if (cands[0].width) item.width = cands[0].width;
+        if (cands[0].height) item.height = cands[0].height;
+        const vs = variantsFromRends(cands.map(c => ({ url: c.url, width: c.width || 0, height: c.height || 0, score: c.score || 0, name: c.origin ? '原画' : '' })));
+        if (vs) item.variants = vs;
+        out.push(item);
       }
     }
     const cov = video.cover_image || video.cover || item.cover;
@@ -3885,13 +4099,21 @@ async function parsePipixia(url) {
 
 // ===== 知乎 / 公众号共用：正文 HTML 提取 =====
 // 收集所有名为 content / content_html 的字符串字段（知乎回答/文章/想法、公众号文章的正文都放这里）
+// ytfix40: 公众号原始载荷的正文 HTML 带 JS 转义（\x26=&、\x3c=< 等），不反转义时
+// img/video 正则在转义处截断——46 图只回 1 图、视频链截断 403 的根因。收集时统一反转义。
+function unescapeJsEscapes(s) {
+  return String(s == null ? '' : s)
+    .replace(/\\x([0-9a-fA-F]{2})/g, (m, h) => String.fromCharCode(parseInt(h, 16)))
+    .replace(/\\u([0-9a-fA-F]{4})/g, (m, h) => String.fromCharCode(parseInt(h, 16)))
+    .replace(/\\\//g, '/');
+}
 function collectHtmlStrings(node, out, depth) {
   if (!node || (depth || 0) > 6 || out.length >= 5) return;
   if (Array.isArray(node)) { node.forEach(n => collectHtmlStrings(n, out, (depth || 0) + 1)); return; }
   if (typeof node === 'object') {
     for (const k of Object.keys(node)) {
       const v = node[k];
-      if ((k === 'content' || k === 'content_html' || k === 'content_noencode') && typeof v === 'string' && v.includes('<')) { out.push(v); continue; }
+      if ((k === 'content' || k === 'content_html' || k === 'content_noencode') && typeof v === 'string' && (v.includes('<') || v.includes('\\x3c'))) { out.push(unescapeJsEscapes(v)); continue; }
       collectHtmlStrings(v, out, (depth || 0) + 1);
     }
   }
@@ -4044,6 +4266,8 @@ async function parseZhihu(url) {
   if (!zhTitle) zhTitle = strField(data, ['title']);
   const headline = authorObj && typeof authorObj === 'object' ? (authorObj.headline || '') : '';
   if (zhTitle && headline && zhTitle === headline) zhTitle = '';
+  // ytfix40: 纯文字回答独立买家文案，与真解析失败区分（不落 OG 冲成通用报错）
+  if (!out.length && (body || zhTitle)) { const e = new Error('知乎纯文字内容无媒体'); e.buyer = '这条知乎内容是纯文字，没有图片或视频可保存'; throw e; }
   return { media: out, text: makeText({ title: zhTitle, body, bodyIsHtml, author }, url) };
 }
 
@@ -4072,7 +4296,7 @@ async function parseZhihuZvideo(url, id) {
       if (ogImg && !out.find(x => x.url === ogImg)) out.push({ url: ogImg.replace(/&amp;/g, '&'), type: 'image', role: 'cover' });
     }
   }
-  if (!out.length) throw new Error('知乎视频（zvideo）暂时没解析到媒体');
+  if (!out.length) { const e = new Error('知乎视频（zvideo）暂时没解析到媒体'); e.buyer = '知乎视频链接暂时不支持保存，请换一条分享链接重试'; throw e; }
   const titleM = html.match(/property="og:title"[^>]*content="([^"]+)"/i) || html.match(/<title>([^<]+)<\/title>/i);
   const title = titleM ? titleM[1].replace(/\s*-\s*知乎\s*$/, '').trim() : '';
   return { media: out, text: makeText({ title }, url) };
@@ -4086,7 +4310,8 @@ function upgradeWxImg(u) {
 }
 
 function extractWechatMp(data, out) {
-  const push = (url, type) => { if (url && /^https?:\/\//i.test(url) && !out.find(x => x.url === url) && out.length < 20) out.push({ url, type }); };
+  // ytfix40: 公众号长文可达 46+ 图，20 上限会截断；放宽到 60
+  const push = (url, type) => { if (url && /^https?:\/\//i.test(url) && !out.find(x => x.url === url) && out.length < 60) out.push({ url, type }); };
   // 封面：不同结构里字段名不一（原始结构是 msg_cdn_url），逐个试
   let cover = null;
   for (const k of ['msg_cdn_url', 'cdn_url', 'cover_image', 'cover_url', 'cover', 'thumb_url', 'pic_url']) {
@@ -4136,11 +4361,16 @@ function extractWechatMp(data, out) {
     if (Array.isArray(infos)) for (const vi of infos) { if (vi && Array.isArray(vi.mp_video_trans_info)) trans.push(...vi.mp_video_trans_info); }
     const single = deepFind(data, 'video_page_info');
     if (single && Array.isArray(single.mp_video_trans_info)) trans.push(...single.mp_video_trans_info);
-    const rends = trans
-      .filter(x => x && typeof x.url === 'string')
-      .map(x => ({ url: x.url.replace(/&amp;/g, '&'), score: (Number(x.width) || 0) * (Number(x.height) || 0) || (Number(x.filesize) || 0) }));
-    const best = sortedRenditions(rends)[0];
-    if (best) push(best.url, 'video');
+    // ytfix40: 按视频分组去重取最佳档（多视频文章每条各取最高档；无分组键时整组取一档，与旧版一致）
+    const groups = new Map();
+    for (const x of trans) {
+      if (!x || typeof x.url !== 'string') continue;
+      const gk = String(x.vid || x.video_id || x.media_id || x.id || '_single');
+      const rend = { url: unescapeJsEscapes(x.url).replace(/&amp;/g, '&'), score: (Number(x.width) || 0) * (Number(x.height) || 0) || (Number(x.filesize) || 0) };
+      if (!groups.has(gk)) groups.set(gk, []);
+      groups.get(gk).push(rend);
+    }
+    for (const rends of groups.values()) { const best = sortedRenditions(rends)[0]; if (best) push(best.url, 'video'); }
   }
   // 公众号语音（2026-12-07 定案，真实载荷实测）：正文 HTML 里的语音播放器是
   // <mp-common-mpaudio voice_encode_fileid="<ID>">，可播放地址是固定拼法
@@ -4173,6 +4403,12 @@ async function parseWechatMp(url) {
   // 2026-12-06 补：第一次只拿到一张封面时也要走原始结构——正文图片清单（itemPictureUrls）和
   // 自上传视频都在原始载荷里，旧版"有封面就不重试"会把它们全漏掉（真链验收实测）。
   const onlyCover = out.length > 0 && out.every(x => x.role === 'cover');
+  // ytfix40 raw 重试触发放宽：≤1 张正文图 / 无作者 / 正文过短都疑似残缺，走原始结构补全
+  const bodyImgs0 = out.filter(x => x.type === 'image' && x.role !== 'cover').length;
+  const author0 = data ? strField(data, ['nick_name', 'nickname', 'author', 'msg_author']) : '';
+  const hs0 = []; if (data) collectHtmlStrings(data, hs0);
+  const bodyLen0 = hs0.length ? Math.max(...hs0.map(h => h.length)) : 0;
+  const suspectIncomplete = !!data && (bodyImgs0 <= 1 || !author0 || bodyLen0 < 200);
   // 2026-12-07 补：正文图片改从 content_noencode 取到后，"只有封面"不再是唯一信号——
   // 自上传视频只在原始结构里，精简结构只能从正文 HTML 的播放器标记（mpvideo/video_player_tmpl）
   // 或 video_ids 字段看出这篇文章有视频；有这个信号且第一遍没拿到视频时，照样走原始结构。
@@ -4181,7 +4417,7 @@ async function parseWechatMp(url) {
     if (deepFind(data, 'video_ids')) videoHint = true;
     else { const hs = []; collectHtmlStrings(data, hs); videoHint = hs.some(h => /mpvideo|video_player_tmpl/i.test(h)); }
   }
-  if (!out.length || onlyCover || videoHint) {
+  if (!out.length || onlyCover || videoHint || suspectIncomplete) {
     try {
       const d2 = await tikhubPost('/api/v1/wechat_mp/v2/fetch_article_detail_h5', { url, raw: true });
       rawData = d2;
@@ -4200,7 +4436,28 @@ async function parseWechatMp(url) {
   };
   const t1 = textFrom(data), t2 = textFrom(rawData);
   const tp = (t2 && (t2.body || '').length > (t1 ? (t1.body || '').length : 0)) ? t2 : t1;
-  return { media: out, text: makeText(tp || {}, url) };
+  // ytfix40 完整性校验：正文 HTML 里图片数明显多于已收图片、或有视频信号却没拿到视频
+  // → 残缺结果只下发不缓存（noCache），下次重解析而不是把残缺钉进永久档
+  const completeness = () => {
+    let htmlImgCount = 0;
+    for (const d of [data, rawData]) { if (!d) continue; const hs = []; collectHtmlStrings(d, hs); for (const h of hs) htmlImgCount = Math.max(htmlImgCount, imgUrlsFromHtml(h, ['data-src', 'src']).filter(u => !/res\.wx\.qq\.com|mp\.weixin\.qq\.com/i.test(u)).length); }
+    const gotImgs = out.filter(x => x.type === 'image' && x.role !== 'cover').length;
+    return { htmlImgCount, gotImgs, incomplete: (htmlImgCount > gotImgs + 2) || (videoHint && !out.some(x => x.type === 'video')) };
+  };
+  let comp = completeness();
+  // ytfix42: 精简结构回子集（≥2图+作者+正文够长）时旧触发不查 raw，校验残缺后补查一次
+  if (comp.incomplete && !rawData) {
+    try {
+      const d2 = await tikhubPost('/api/v1/wechat_mp/v2/fetch_article_detail_h5', { url, raw: true });
+      rawData = d2;
+      extractWechatMp(d2, out);
+      comp = completeness();
+      console.log('[wechatmp] raw recheck gotImgs=' + comp.gotImgs + ' htmlImgs=' + comp.htmlImgCount);
+    } catch (e) { if (!firstErr) firstErr = e; }
+  }
+  const { htmlImgCount, gotImgs, incomplete } = comp;
+  if (incomplete) console.log('[wechatmp] incomplete htmlImgs=' + htmlImgCount + ' gotImgs=' + gotImgs + ' videoHint=' + videoHint + ' noCache');
+  return { media: out, text: makeText(tp || {}, url), ...(incomplete ? { noCache: true } : {}) };
 }
 
 // ===== Reddit（TikHub reddit_app）：帖子详情 → 图集原图 / 视频。注意：reddit_video 的 fallback_url 是 DASH 视频轨（通常无声），
@@ -4349,8 +4606,40 @@ async function parseReddit(url) {
 }
 
 // ===== Lemon8（TikHub lemon8_app）：作品详情 → 图片 + 视频（字节系结构，防御式提取）
+// ytfix40 Lemon8 视频全载荷扫描：视频帖只回分享卡图、漏视频——旧提取只认 play_addr/video.url
+// 两个位置。改为递归扫所有节点：mime_type/media_type/type 含 video 的对象、bit_rate 档位、
+// play_addr url_list、裸 mp4/mov 直链都收，按分辨率/码率取最佳档；音乐/音频上下文排除。
+function scanLemon8Video(data, out) {
+  const cands = [];
+  const add = (u, w, h, br) => { if (typeof u === 'string' && /^https?:\/\//i.test(u) && !cands.find(c => c.url === u)) cands.push({ url: u, width: Number(w) || 0, height: Number(h) || 0, score: ((Number(w) || 0) * (Number(h) || 0)) || Number(br) || 0 }); };
+  const walk = (n, d, keyCtx) => {
+    if (!n || d > 8) return;
+    if (typeof n === 'string') { if (/\.(mp4|mov)(\?|&|$)/i.test(n) && !/music|audio/i.test(keyCtx || '')) add(n); return; }
+    if (Array.isArray(n)) { n.forEach(x => walk(x, d + 1, keyCtx)); return; }
+    if (typeof n !== 'object') return;
+    const mime = String(n.mime_type || n.media_type || n.type || '').toLowerCase();
+    const pa = n.play_addr || n.video_play_addr;
+    if (pa && Array.isArray(pa.url_list)) pa.url_list.forEach(u => add(typeof u === 'string' ? u : (u && u.url), pa.width, pa.height));
+    if (Array.isArray(n.bit_rate)) for (const br of n.bit_rate) { const bpa = br && br.play_addr; if (bpa && Array.isArray(bpa.url_list)) bpa.url_list.forEach(u => add(typeof u === 'string' ? u : (u && u.url), bpa.width, bpa.height, br.bit_rate)); }
+    if (mime.includes('video')) {
+      for (const k of ['play_url', 'download_url', 'video_url', 'url', 'src']) if (typeof n[k] === 'string') add(n[k], n.width, n.height);
+      if (Array.isArray(n.url_list)) n.url_list.forEach(u => add(typeof u === 'string' ? u : (u && u.url), n.width, n.height));
+    }
+    for (const [k, v] of Object.entries(n)) { if (/music|audio|avatar|cover|poster|thumb/i.test(k) && typeof v === 'string') continue; walk(v, d + 1, k); }
+  };
+  walk(data, 0, '');
+  const srt = sortedRenditions(cands);
+  if (srt.length && !out.find(x => x.url === srt[0].url)) {
+    const item = { url: srt[0].url, type: 'video' };
+    const vs = variantsFromRends(cands);
+    if (vs) item.variants = vs;
+    out.unshift(item);
+  }
+  return srt.length;
+}
 function extractLemon8(data, out) {
   const push = (u, type) => { if (u && /^https?:\/\//i.test(u) && !out.find(x => x.url === u) && out.length < 20) out.push({ url: u, type }); };
+  scanLemon8Video(data, out);
   // 视频：play_addr 风格优先，其次 video 对象里的直链
   const pa = deepFind(data, 'play_addr') || deepFind(data, 'video_play_addr');
   const vu = pa && firstUrlListEntry(pa.url_list);
@@ -4396,13 +4685,19 @@ async function parseLemon8(url) {
   const data = await tikhub('/api/v1/lemon8/app/fetch_post_detail?item_id=' + encodeURIComponent(itemId));
   const out = [];
   extractLemon8(data, out);
-  if (!out.length) collectMedia(data, out);
+  // ytfix40: 分享卡图使 out 非空时旧版永不触发 collectMedia 兜底——改为始终合并扫描（去重）
+  { const extra = []; collectMedia(data, extra); for (const m of extra) if (!out.find(x => x.url === m.url) && out.length < 20) out.push(m); }
+  if (!out.some(x => x.type === 'video')) {
+    // 原始载荷形状日志（只记键名树，不记值）：视频仍漏时靠它定位字段位置
+    const keyTree = (n, d) => { if (!n || d > 2 || typeof n !== 'object') return ''; const ks = Array.isArray(n) ? ['[' + n.length + ']'] : Object.keys(n).slice(0, 24); return ks.map(k => k + (d < 2 && !Array.isArray(n) && n[k] && typeof n[k] === 'object' ? '{' + keyTree(n[k], d + 1) + '}' : '')).join(','); };
+    console.log('[lemon8] no video, payload keys: ' + keyTree(data, 0).slice(0, 600));
+  }
   // 作者：author 对象之外再试 author_info / user 容器与扁平 author_name（实测作者为空）
   const authorObj = deepFind(data, 'author') || deepFind(data, 'author_info') || deepFind(data, 'user');
   const author = (authorObj && typeof authorObj === 'object' ? (authorObj.nickname || authorObj.nick_name || authorObj.name || authorObj.unique_id || '') : (typeof authorObj === 'string' ? authorObj : ''))
     || strFieldDeep(data, ['author_name']);
   // 标题与正文分开取（旧版把 title 塞进 body，标题位反而是空的）
-  return { media: out, text: makeText({ title: strField(data, ['title']), body: strField(data, ['desc', 'caption']), author }, url) };
+  return { media: out, text: makeText({ title: strFieldDeep(data, ['title', 'note_title']), body: strFieldDeep(data, ['desc', 'caption', 'content', 'text']), author }, url) };
 }
 
 // ===== 海外三巨头备用通道（TikHub）：YouTube/Instagram/TikTok 平时走 SaverAPI（包月划算），
@@ -5520,14 +5815,15 @@ async function parseYouTubePost(url, postId) {
 async function parseViaTikHub(url) {
   let out = [];
   let text = null;
+  let noCache = false; // ytfix42: 子解析器完整性标记透传（旧版在此丢弃，残缺照常缓存）
+  const takeSub = (r) => { out = r.media; text = r.text; if (r && r.noCache) noCache = true; };
   if (/(douyin\.com|iesdouyin\.com)/i.test(url)) {
     const data = await tikhub('/api/v1/douyin/web/fetch_one_video_by_share_url?share_url=' + encodeURIComponent(url));
     out = extractDouyin(data);
     if (!out.length) collectMedia(data, out);
     text = douyinText(data, url);
   } else if (/(xiaohongshu\.com|xhslink\.com|xhslink\.cn|rednote\.com)/i.test(url)) {
-    const r = await parseXiaohongshu(url);
-    out = r.media; text = r.text;
+    takeSub(await parseXiaohongshu(url));
   } else if (/(kuaishou\.com|gifshow\.com)/i.test(url)) {
     // 2026-12-06 修：app 版 fetch_one_video_by_url 的必填参数是 share_text 不是 url——旧代码传 url，
     // TikHub 直接回 HTTP 422，快手从来没通过（此前未拿真链接验过）。改走 web 版（参数就叫 url），
@@ -5626,54 +5922,41 @@ async function parseViaTikHub(url) {
   } else if (/(bilibili\.com|b23\.tv)/i.test(url)) {
     // 动态（opus / t.bilibili.com 数字帖）走动态提取，其余仍是视频解析（b23 短链在各自函数里跟随跳转后判定）
     if (/opus\/\d{10,}|t\.bilibili\.com\/\d{10,}/i.test(url)) {
-      const r = await parseBilibiliDynamic(url);
-      out = r.media; text = r.text;
+      takeSub(await parseBilibiliDynamic(url));
     } else if (/b23\.tv/i.test(url)) {
       let tgt = url;
       try { const rr = await fetch(url, { redirect: 'follow', headers: { 'User-Agent': 'Mozilla/5.0' } }); tgt = rr.url || url; } catch {}
       if (/opus\/\d{10,}|t\.bilibili\.com\/\d{10,}/i.test(tgt)) {
-        const r = await parseBilibiliDynamic(url);
-        out = r.media; text = r.text;
+        takeSub(await parseBilibiliDynamic(url));
       } else {
-        const r = await parseBilibili(url);
-        out = r.media; text = r.text;
+        takeSub(await parseBilibili(url));
       }
     } else {
-      const r = await parseBilibili(url);
-      out = r.media; text = r.text;
+      takeSub(await parseBilibili(url));
     }
   } else if (/(weibo\.com|weibo\.cn)/i.test(url)) {
-    const r = await parseWeibo(url);
-    out = r.media; text = r.text;
+    takeSub(await parseWeibo(url));
   } else if (/(ixigua\.com)/i.test(url)) {
-    const r = await parseXigua(url);
-    out = r.media; text = r.text;
+    takeSub(await parseXigua(url));
   } else if (/(toutiao\.com)/i.test(url)) {
-    const r = await parseToutiao(url);
-    out = r.media; text = r.text;
+    takeSub(await parseToutiao(url));
   } else if (/(pipixia\.com|pipix\.com)/i.test(url)) {
-    const r = await parsePipixia(url);
-    out = r.media; text = r.text;
+    takeSub(await parsePipixia(url));
   } else if (/(zhihu\.com)/i.test(url)) {
-    const r = await parseZhihu(url);
-    out = r.media; text = r.text;
+    takeSub(await parseZhihu(url));
   } else if (/(mp\.weixin\.qq\.com)/i.test(url)) {
-    const r = await parseWechatMp(url);
-    out = r.media; text = r.text;
+    takeSub(await parseWechatMp(url));
   } else if (/(reddit\.com|redd\.it)/i.test(url)) {
-    const r = await parseReddit(url);
-    out = r.media; text = r.text;
+    takeSub(await parseReddit(url));
   } else if (/(?:^|[\/.])t\.me(?:\/|$)|telegram\.me/i.test(url)) {
-    const r = await parseTelegram(url);
-    out = r.media; text = r.text;
+    takeSub(await parseTelegram(url));
   } else if (/(lemon8)/i.test(url)) {
-    const r = await parseLemon8(url);
-    out = r.media; text = r.text;
+    takeSub(await parseLemon8(url));
   }
   const seen = new Set();
   out = out.filter(x => x && x.url && !seen.has(x.url) && seen.add(x.url));
-  if (!out.length) throw new Error('解析通道没有返回媒体');
-  return { media: out, text };
+  if (!out.length || isCoverOnly(out)) throw new Error('解析通道没有返回媒体');
+  return { media: out, text, ...(noCache ? { noCache: true } : {}) };
 }
 
 // ===== 链接质检：上游偶尔返回签名失效的坏链接，手机下载到的是 "Bad URL hash" 之类的错误文本。
@@ -5696,7 +5979,7 @@ async function verifyMedia(media) {
     if (m && typeof m.url === 'string' && (m.url.includes('/api/bili-proxy?') || m.url.includes('/api/ig-proxy?') || m.url.includes('/api/ig-file?') || m.url.includes('/api/img-proxy?'))) return true;
     try {
       const ctl = new AbortController();
-      const to = setTimeout(() => ctl.abort(), 8000);
+      const to = setTimeout(() => ctl.abort(), 4000); // ytfix40: 探测超时 8s→4s，配合总时限
       let r;
       const headers = { 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15', 'Range': 'bytes=0-0' };
       const ref = probeReferer(m.url);
@@ -5715,7 +5998,12 @@ async function verifyMedia(media) {
       return true;
     } catch { return true; }
   };
-  const flags = await Promise.all(media.map(check));
+  // ytfix40: 长文 46+ 图逐个探测会拖爆解析总时限——最多探 12 条（视频优先、其余按序），
+  // 未探条目直接放行（质检本就是防坏链的抽查，不是逐条验收）
+  const probeIdx = new Set();
+  media.forEach((m, i) => { if (m && m.type === 'video' && probeIdx.size < 12) probeIdx.add(i); });
+  for (let i = 0; i < media.length && probeIdx.size < 12; i++) probeIdx.add(i);
+  const flags = await Promise.all(media.map((m, i) => probeIdx.has(i) ? check(m) : true));
   const kept = media.filter((_, i) => flags[i]);
   if (kept.length !== media.length) console.log('[parse] verify dropped ' + (media.length - kept.length) + '/' + media.length);
   return kept;
@@ -5788,9 +6076,10 @@ async function parseTwitchClip(url) {
   const qs = [...clip.videoQualities].sort((a, b) => (parseInt(b.quality, 10) || 0) - (parseInt(a.quality, 10) || 0));
   const top = qs[0];
   if (!top || typeof top.sourceURL !== 'string' || !/^https?:\/\//i.test(top.sourceURL)) return null;
-  let vu = top.sourceURL;
   const tok = clip.playbackAccessToken;
-  if (tok && tok.signature && tok.value) vu += (vu.includes('?') ? '&' : '?') + 'sig=' + encodeURIComponent(tok.signature) + '&token=' + encodeURIComponent(tok.value);
+  // ytfix42 token 门：无签名 sourceURL 是必死链，旧版照样判成功；缺 token 返回 null 落回既有链
+  if (!tok || !tok.signature || !tok.value) return null;
+  let vu = top.sourceURL + (top.sourceURL.includes('?') ? '&' : '?') + 'sig=' + encodeURIComponent(tok.signature) + '&token=' + encodeURIComponent(tok.value);
   const out = [{ url: vu, type: 'video' }];
   if (typeof clip.thumbnailURL === 'string' && /^https?:\/\//i.test(clip.thumbnailURL)) out.push({ url: clip.thumbnailURL, type: 'image', role: 'cover' });
   return { media: out, text: makeText({ title: typeof clip.title === 'string' ? clip.title : '' }, url) };
@@ -5823,15 +6112,17 @@ async function parseMediaCore(url, farmat) {
     const r = await parseViaSaver(url, farmat);
     let m = r.media;
     if (!/youtube\.com|youtu\.be/i.test(url)) { m = await verifyMedia(m); if (!m.length) throw new Error('付费通道返回的链接已失效'); }
+    if (isCoverOnly(m)) throw new Error('付费通道只返回封面');
     console.log('[parse] via=saver ok n=' + m.length, m.map(x => x.type + ':' + x.url.slice(0, 60)).join(' | '));
-    return { media: m, text: r.text };
+    return { media: m, text: r.text, ...(r.noCache ? { noCache: true } : {}) };
   };
   const tryBig3 = async () => {
     const r = await parseViaTikHubBig3(url, farmat);
     let m = r.media;
     if (!/(youtube\.com|youtu\.be)/i.test(url)) { m = await verifyMedia(m); if (!m.length) throw new Error('备用通道返回的链接已失效'); }
+    if (isCoverOnly(m)) throw new Error('备用通道只返回封面');
     console.log('[parse] via=tikhub-big3 ok n=' + m.length, m.map(x => x.type + ':' + x.url.slice(0, 60)).join(' | '));
-    return { media: m, text: r.text };
+    return { media: m, text: r.text, ...(r.noCache ? { noCache: true } : {}) };
   };
   // YouTube 高画质（2026-12-07 新增）：买家选 1080/2160 时先试分离流 + 本站合流代理
   // （1080 AVC / 2160 AV1，都是带声单文件），顺序 TikHub 自适应流 → Innertube——
@@ -5856,13 +6147,13 @@ async function parseMediaCore(url, farmat) {
   if (/vimeo\.com/i.test(url)) {
     try {
       const r = await parseVimeoPlayer(url);
-      if (r) { const mm = await verifyMedia(r.media); if (mm.length) { console.log('[parse] via=vimeo-player ok n=' + mm.length, mm.map(x => x.type).join(',')); return { media: mm, text: r.text }; } }
+      if (r) { const mm = await verifyMedia(r.media); if (mm.length && !isCoverOnly(mm)) { console.log('[parse] via=vimeo-player ok n=' + mm.length, mm.map(x => x.type).join(',')); return { media: mm, text: r.text, ...(r.noCache ? { noCache: true } : {}) }; } }
     } catch (e) { console.log('[parse] via=vimeo-player FAIL', e.message || ''); }
   }
   if (/twitch\.tv/i.test(url)) {
     try {
       const r = await parseTwitchClip(url);
-      if (r) { const mm = await verifyMedia(r.media); if (mm.length) { console.log('[parse] via=twitch-clip ok n=' + mm.length, mm.map(x => x.type).join(',')); return { media: mm, text: r.text }; } }
+      if (r) { const mm = await verifyMedia(r.media); if (mm.length && !isCoverOnly(mm)) { console.log('[parse] via=twitch-clip ok n=' + mm.length, mm.map(x => x.type).join(',')); return { media: mm, text: r.text, ...(r.noCache ? { noCache: true } : {}) }; } }
     } catch (e) { console.log('[parse] via=twitch-clip FAIL', e.message || ''); }
   }
   const attempts = [];
@@ -5870,9 +6161,9 @@ async function parseMediaCore(url, farmat) {
     if (process.env.IG_COOKIE) attempts.push(['ig-session', async () => {
       const r = await parseInstagramViaSession(url);
       const m = await verifyMedia(r.media);
-      if (!m.length) throw new Error('IG 会话通道返回的链接已失效');
+      if (!m.length || isCoverOnly(m)) throw new Error('IG 会话通道返回的链接已失效');
       console.log('[parse] via=ig-session ok n=' + m.length, m.map(x => x.type + ':' + x.url.slice(0, 60)).join(' | '));
-      return { media: m, text: r.text };
+      return { media: m, text: r.text, ...(r.noCache ? { noCache: true } : {}) };
     }, e => { console.log('[parse] via=ig-session FAIL', e.message || ''); }]);
     if (TIKHUB_KEY && BIG3_HOSTS.test(url)) attempts.push(['tikhub-big3', tryBig3, e => { big3Msg = e.message || ''; }]);
     if (SAVER_KEY && SAVER_HOSTS.test(url)) attempts.push(['saver', trySaver, e => { saverMsg = e.message || ''; }]);
@@ -5884,7 +6175,22 @@ async function parseMediaCore(url, farmat) {
     if (TIKHUB_KEY && BIG3_HOSTS.test(url)) attempts.push(['tikhub-big3', tryBig3, e => { big3Msg = e.message || ''; }]);
   }
   for (const [via, attemptFn, recordFail] of attempts) {
-    try { return await attemptFn(); }
+    try {
+      const r = await attemptFn();
+      // ytfix42 TikTok 门：Saver 无阶梯结果不终局，补问 TikHub 全阶梯择优
+      // （强通道在弱通道之后被短路，与微博 app/web_v2 同构；TikHub 失败保留 Saver）
+      if (via === 'saver' && /tiktok\.com/i.test(url) && TIKHUB_KEY && BIG3_HOSTS.test(url)
+        && r.media.some(x => x.type === 'video') && !mediaHasLadder(r.media)) {
+        try {
+          const r2 = await tryBig3();
+          if (mediaHasLadder(r2.media) || mediaTopShort(r2.media) > mediaTopShort(r.media)) {
+            console.log('[parse] tiktok tikhub ladder wins top=' + mediaTopShort(r2.media));
+            return r2;
+          }
+        } catch (e) { big3Msg = e.message || ''; console.log('[parse] tiktok tikhub gate FAIL, keep saver', big3Msg); }
+      }
+      return r;
+    }
     catch (e) { recordFail(e); console.log('[parse] via=' + via + ' FAIL', e.message || ''); }
   }
   // 组合错误文案按实际尝试顺序拼（IG：先备用通道后付费通道；其余：先付费后备用）
@@ -5897,13 +6203,13 @@ async function parseMediaCore(url, farmat) {
     try {
       const r = await parseViaTikHub(url);
       const m = await verifyMedia(r.media);
-      if (!m.length) {
+      if (!m.length || isCoverOnly(m)) {
         // ytfix38：oid 路线拿到了媒体却被质检全灭时，引导文案不能被通用报错吞掉
         if (weiboVideoOidOf(url)) { const e = new Error('微博视频 oid 媒体质检全灭'); e.buyer = WEIBO_OID_BUYER; throw e; }
         throw new Error('返回的链接已失效');
       }
       console.log('[parse] via=tikhub ok n=' + m.length, m.map(x => x.type + ':' + x.url.slice(0, 60)).join(' | '));
-      return { media: m, text: r.text };
+      return { media: m, text: r.text, ...(r.noCache ? { noCache: true } : {}) };
     }
     catch (e) {
       // ytfix37：带买家引导文案的失败（如微博视频 oid 全路线失败）直接上抛，
@@ -5940,7 +6246,13 @@ async function parseMediaCore(url, farmat) {
   ])].slice(0, 10);
   if (out.length && ogImages.length) out.push({ url: ogImages[0], type: 'image', role: 'cover' });
   else ogImages.forEach(u => out.push({ url: u, type: 'image' }));
-  const vout = out.length ? await verifyMedia(out) : out;
+  let vout = out.length ? await verifyMedia(out) : out;
+  vout = vout.filter(x => !isPlaceholderImg(x.url));
+  // ytfix40: 头条 /video/ 链接 OG 只捡到封面/logo 时同样不假成功
+  if (/toutiao\.com\/video\//i.test(url) && !vout.some(x => x.type === 'video')) vout = [];
+  // ytfix42 OG 层封面冒充拒绝：只剩封面、或视频型平台无视频时不假成功（不入永久缓存）
+  if (isCoverOnly(vout)) vout = [];
+  if (/(vimeo\.com|twitch\.tv|snapchat\.com|likee\.video|pipixia\.com|pipix\.com|ixigua\.com)/i.test(url) && !vout.some(x => x.type === 'video')) vout = [];
   if (!vout.length) { console.log('[parse] via=og FAIL', url.slice(0, 100)); throw new Error('这个链接没解析到可保存的媒体（平台可能拦截或需要登录），请换分享链接重试' + channelFailMsg + (tikMsg ? '｜' + (TIKHUB_GLOBAL_HOSTS.test(url) ? '解析通道' : '国内通道') + '返回：' + tikMsg : '')); }
   console.log('[parse] via=og ok n=' + vout.length, vout.map(x => x.type + ':' + x.url.slice(0, 60)).join(' | '));
   // 通用网页的正文：og:title / og:description 就是页面标题与摘要，一并带回给备忘录备份
@@ -5957,8 +6269,14 @@ async function parseMediaCore(url, farmat) {
 // 营销文案、或唯一媒体是静态资源域名的图——命中任一即按解析失败处理（/api/parse 会记入失败记录）。
 const THREADS_LOGIN_BODY_RE = /(登录|登入|Log\s?in|Sign\s?up)[^。！？\n]{0,40}(Threads|Instagram)|(Threads|Instagram)[^。！？\n]{0,40}(登录|登入|Log\s?in|Sign\s?up)|使用\s*Instagram\s*(账号|帐号|账户)?\s*(登录|继续)|通过\s*Instagram\s*(账号|帐号|账户)?\s*(登录|继续)|分享想法[^。！？\n]{0,20}对话|对话[^。！？\n]{0,20}分享想法/;
 
+// ytfix40 解析总时限：串行通道链无总预算时首测可拖到 75s+ 断连；55s 到期回买家繁忙文案
+const PARSE_DEADLINE_MS = Number(process.env.MS_PARSE_DEADLINE_MS) || 55000;
 async function parseMedia(url, farmat) {
-  const r = await parseMediaCore(url, farmat);
+  let timer = null;
+  const deadline = new Promise((_, reject) => { timer = setTimeout(() => { const e = new Error('parse deadline ' + PARSE_DEADLINE_MS + 'ms'); e.buyer = '系统繁忙，请稍后重试'; reject(e); }, PARSE_DEADLINE_MS); });
+  let r;
+  try { r = await Promise.race([parseMediaCore(url, farmat), deadline]); }
+  finally { if (timer) clearTimeout(timer); }
   if (/(threads\.net|threads\.com)/i.test(String(url || ''))) {
     const t = (r && r.text) || {};
     const media = (r && Array.isArray(r.media)) ? r.media : [];
@@ -6420,53 +6738,6 @@ function wxModalHtml(lang) {
 const WX_JS = 'function wxCopy(){var t="Yelan516_";function open(){document.getElementById("wxMask").classList.add("open")}function fb(){var ta=document.createElement("textarea");ta.value=t;ta.style.position="fixed";ta.style.opacity="0";document.body.appendChild(ta);ta.select();try{document.execCommand("copy")}catch(e){}document.body.removeChild(ta);open()}if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t).then(open).catch(fb)}else fb()}'
   + 'function wxClose(){document.getElementById("wxMask").classList.remove("open")}'
   + 'function wxSel(el){try{var r=document.createRange();r.selectNodeContents(el);var s=window.getSelection();s.removeAllRanges();s.addRange(r)}catch(e){}}';
-// ===== 购买页平台能力网格（只列已实测通过的平台与能力，2026-12-06/07 验收；口径以 buypage-i18n-spec.md §2 为准）；能力条以 * 开头 = 金色 4K 条，! 开头 = 灰色「暂不支持」条 =====
-const PLAT_CAPS = [
-  { g: { zh: '国内平台', en: 'Chinese Platforms' }, items: [
-    { k: 'douyin', name: { zh: '抖音', en: 'Douyin' }, caps: { zh: ['*4K', '视频', '图文', '实况', '封面', '文案', '音频'], en: ['*4K', 'Video', 'Photos & Posts', 'Live Photo', 'Cover', 'Text', 'Audio'] }, hint: { zh: '画质随源帖：源帖有 4K 才有 4K', en: 'Quality follows the source post — 4K only when the original is 4K' } },
-    { k: 'kuaishou', name: { zh: '快手', en: 'Kuaishou' }, caps: { zh: ['图文（整集）', '视频 1080p', '文案'], en: ['Photo Posts (full set)', 'Video 1080p', 'Text'] }, hint: { zh: '实况帖只能存静态图', en: 'Live Photo posts save as still images only' } },
-    { k: 'sinaweibo', name: { zh: '微博', en: 'Weibo' }, caps: { zh: ['视频 720p', '图文', '封面', '文案'], en: ['Video 720p', 'Photos & Posts', 'Cover', 'Text'] } },
-    { k: 'xigua', name: { zh: '西瓜视频', en: 'Xigua Video' }, caps: { zh: ['*4K', '视频', '封面', '文案'], en: ['*4K', 'Video', 'Cover', 'Text'] }, hint: { zh: '4K 走西瓜 App 分享（抖音通道），画质随源帖；西瓜自有网页通道分辨率未实测', en: '4K comes via sharing from the Xigua app (Douyin pipeline) and follows the source; the native Xigua web channel\'s resolution is unmeasured' } },
-    { k: 'zhihu', name: { zh: '知乎', en: 'Zhihu' }, caps: { zh: ['图文', '文案'], en: ['Photos & Posts', 'Text'] }, hint: { zh: '图片带知乎平台的作者署名（原图如此）；知乎视频（zvideo）不支持', en: 'Images carry Zhihu\'s own author credit (as in the originals); Zhihu videos (zvideo) aren\'t supported' } },
-    { k: 'wechat', name: { zh: '微信公众号', en: 'WeChat Official Accounts' }, caps: { zh: ['图文', '视频 720p', '音频', '封面', '文案'], en: ['Articles & Images', 'Video 720p', 'Audio', 'Cover', 'Text'] } },
-    { k: 'pipixia', name: { zh: '皮皮虾', en: 'Pipixia' }, caps: { zh: ['视频 720p', '封面'], en: ['Video 720p', 'Cover'] }, hint: { zh: '文案偶尔取不到', en: 'Captions occasionally come back empty' } },
-    { k: 'bilibili', name: { zh: 'B站', en: 'Bilibili' }, caps: { zh: ['图文', '视频 1080p', '封面', '文案'], en: ['Photos & Posts', 'Video 1080p', 'Cover', 'Text'] }, hint: { zh: '4K 与大会员专享画质需 B 站大会员账号', en: '4K and Premium-only quality tiers need a Bilibili Premium account' } }
-  ] },
-  { g: { zh: '海外平台', en: 'International Platforms' }, items: [
-    { k: 'youtube', name: { zh: 'YouTube', en: 'YouTube' }, caps: { zh: ['视频 1080p', 'MP3 音频', '封面', '文案'], en: ['Video 1080p', 'MP3 Audio', 'Cover', 'Text'] } },
-    { k: 'instagram', name: { zh: 'Instagram', en: 'Instagram' }, caps: { zh: ['视频', '图片', 'Stories', '文案'], en: ['Video', 'Photos', 'Stories', 'Text'] }, hint: { zh: '视频最高 720p（通道上限）', en: 'Video tops out at 720p (channel limit)' } },
-    { k: 'tiktok', name: { zh: 'TikTok', en: 'TikTok' }, caps: { zh: ['视频 720p', '图文', '文案'], en: ['Video 720p', 'Photo Posts', 'Text'] } },
-    { k: 'facebook', name: { zh: 'Facebook', en: 'Facebook' }, caps: { zh: ['视频 720p'], en: ['Video 720p'] }, hint: { zh: '帖子文案取不到（只有视频）', en: 'Post text isn\'t available — video only' } },
-    { k: 'x', name: { zh: 'X', en: 'X' }, caps: { zh: ['*4K', '视频', '文案'], en: ['*4K', 'Video', 'Text'] }, hint: { zh: '画质随源帖：源帖有 4K 才有 4K', en: 'Quality follows the source post — 4K only when the original is 4K' } },
-    { k: 'threads', name: { zh: 'Threads', en: 'Threads' }, caps: { zh: ['视频', '图文'], en: ['Video', 'Photos & Posts'] }, hint: { zh: '视频偶尔不稳定，可能重试才成功', en: 'Video can be occasionally unstable — a retry may be needed' } },
-    { k: 'pinterest', name: { zh: 'Pinterest', en: 'Pinterest' }, caps: { zh: ['视频 720p', '图片'], en: ['Video 720p', 'Photos'] }, hint: { zh: '帖子文案取不到', en: 'Post text isn\'t available' } },
-    { k: 'snapchat', name: { zh: 'Snapchat', en: 'Snapchat' }, caps: { zh: ['视频', '文案'], en: ['Video', 'Text'] }, hint: { zh: '视频实测 540×960（源规格）', en: 'Video measured at 540×960 (source spec)' } },
-    { k: 'likee', name: { zh: 'Likee', en: 'Likee' }, caps: { zh: ['视频'], en: ['Video'] } },
-    { k: 'reddit', name: { zh: 'Reddit', en: 'Reddit' }, caps: { zh: ['视频 1080p', '图文', '封面', '文案'], en: ['Video 1080p', 'Photo Posts', 'Cover', 'Text'] } },
-    { k: 'lemon8', name: { zh: 'Lemon8', en: 'Lemon8' }, caps: { zh: ['图片', '文案'], en: ['Photos', 'Text'] }, hint: { zh: '多图帖可能只返回第一张（未确认）', en: 'Multi-photo posts may return only the first photo (unconfirmed)' } },
-    { k: 'telegram', name: { zh: 'Telegram', en: 'Telegram' }, caps: { zh: ['图片', '文案'], en: ['Photos', 'Text'] }, hint: { zh: '视频帖暂不支持（服务器网络限制）', en: 'Video posts aren\'t supported yet (server network limit)' } }
-  ] }
-];
-function platIconHtml(key) {
-  var ic = PLAT_ICONS[key];
-  if (ic) return '<svg viewBox="0 0 24 24" fill="' + ic.c + '" aria-hidden="true"><path d="' + ic.d + '"/></svg>';
-  var t = PLAT_TILES[key];
-  return '<span class="ptile" style="background:' + t.c + '">' + t.t + '</span>';
-}
-function platGridHtml(lang) {
-  return PLAT_CAPS.map(function (grp) {
-    var cells = grp.items.map(function (it) {
-      var caps = it.caps[lang].map(function (c) {
-        if (c.charAt(0) === '!') return '<span class="cap no">' + c.slice(1) + '</span>';
-        if (c.charAt(0) === '*') return '<span class="cap cap4k">' + c.slice(1) + '</span>';
-        return '<span class="cap">' + c + '</span>';
-      }).join('');
-      var hint = it.hint ? '<div class="phint">' + it.hint[lang] + '</div>' : '';
-      return '<div class="pcell"><div class="phead">' + platIconHtml(it.k) + '<span class="pname">' + it.name[lang] + '</span></div><div class="caps">' + caps + '</div>' + hint + '</div>';
-    }).join('');
-    return '<div class="grouplab">' + grp.g[lang] + '</div><div class="pgrid">' + cells + '</div>';
-  }).join('');
-}
 // ===== 购买页「为什么选 LU」优势卡（只写已验证的卖点；不承诺原画质/无水印，不宣传实况伴侣 App）=====
 function advHtml(lang) {
   return '<div class="adv">' + BUY_STR[lang].ADV.map(function (a) { return '<div class="advcard"><div class="at">' + a[0] + '</div><div class="ad">' + a[1] + '</div></div>'; }).join('') + '</div>';
@@ -6532,7 +6803,7 @@ const MKT = {
     platsE: '支持平台', platsT: '23 个平台，一个指令全搞定', platsS: '国内、海外全覆盖 —— 你常刷的平台，都在这里。', platsHint: '点一点图标，看每个平台能存什么',
     groups: [
       { t: '国内平台', n: '9 个 · 国内版 / 通用版可用', tiles: [["douyin", "抖音", "rgba(32,34,42,.35)", ["4K", "b4k"], [["图片"], ["视频"], ["封面"], ["音频"], ["文案"], ["备忘录"], ["实况", 1]], "图文原图最高 2160×3840 · 视频最高 4K"], ["bilibili", "B站", "rgba(251,114,153,.42)", ["高清", "bhd"], [["图片"], ["视频"], ["封面"], ["音频"], ["文案"], ["备忘录"]], "视频最高 1080p 直存"], ["weibo", "微博", "rgba(230,22,45,.34)", ["高清", "bhd"], [["图片"], ["视频"], ["封面"], ["音频"], ["文案"], ["备忘录"]], "图片原图 · 视频 · 动图"], ["wechat", "微信公众号", "rgba(7,193,96,.36)", ["标清", "bsd"], [["图片"], ["视频"], ["封面"], ["音频"], ["文案"], ["备忘录"]], "正文原图（含动图）· 语音音频也能存"], ["xigua", "西瓜视频", "rgba(255,23,68,.36)", ["4K", "b4k"], [["视频"], ["封面"], ["音频"], ["文案"], ["备忘录"]], "App 分享最高 4K 直存"], ["kuaishou", "快手", "rgba(255,73,6,.38)", ["高清", "bhd"], [["图片"], ["视频"], ["文案"], ["备忘录"]], "图集原图全集保存 · 视频最高 1080p"], ["zhihu", "知乎", "rgba(0,102,255,.36)", null, [["图片"], ["文案"], ["备忘录"]], "回答 / 文章原图与全文"], ["pipixia", "皮皮虾", "rgba(255,84,112,.40)", ["标清", "bsd"], [["视频"], ["封面"], ["音频"], ["备忘录"]], "视频 + 封面原图"], ["toutiao", "今日头条", "rgba(255,46,46,.34)", null, [["图片"], ["文案"]], "文章原图与全文"]] },
-      { t: '海外平台', n: '14 个 · 海外版 / 通用版可用', tiles: [["youtube", "YouTube", "rgba(255,0,51,.34)", ["高清", "bhd"], [["图片"], ["视频"], ["封面"], ["音频"], ["文案"], ["备忘录"]], "可选画质 · 社区帖图片也能存"], ["tiktok", "TikTok", "rgba(32,34,42,.38)", ["高清", "bhd"], [["图片"], ["视频"], ["音频"], ["文案"], ["备忘录"]], "最高 1080×1920 原画 · 图文帖可存"], ["x", "X（推特）", "rgba(32,34,42,.38)", ["4K", "b4k"], [["视频"], ["音频"], ["文案"], ["备忘录"]], "视频最高 3840×2160"], ["reddit", "Reddit", "rgba(255,69,0,.38)", ["高清", "bhd"], [["图片"], ["视频"], ["封面"], ["音频"], ["文案"], ["备忘录"]], "图集原图 · 视频带原声"], ["instagram", "Instagram", "rgba(238,42,123,.40)", ["标清", "bsd"], [["图片"], ["视频"], ["音频"], ["文案"], ["备忘录"]], "帖子 · Reels · Stories · 图文"], ["telegram", "Telegram", "rgba(34,158,217,.40)", null, [["图片"], ["视频"], ["封面"], ["文案"], ["备忘录"]], "公开频道帖子整帖保存"], ["facebook", "Facebook", "rgba(8,102,255,.36)", ["标清", "bsd"], [["视频"], ["音频"]], "视频 · Reels"], ["pinterest", "Pinterest", "rgba(189,8,28,.38)", ["标清", "bsd"], [["图片"], ["视频"], ["音频"]], "图片原图 · 视频"], ["snapchat", "Snapchat", "rgba(230,200,0,.42)", ["标清", "bsd"], [["视频"], ["音频"], ["文案"], ["备忘录"]], "Spotlight 视频"], ["threads", "Threads", "rgba(32,34,42,.38)", null, [["图片"], ["视频"], ["文案"], ["备忘录"]], "视频 · 图片帖整帖保存"], ["lemon8", "Lemon8", "rgba(230,210,0,.40)", null, [["图片"], ["文案"], ["备忘录"]], "图文帖保存"], ["likee", "Likee", "rgba(255,46,99,.36)", null, [["视频"], ["音频"]], "短视频"], ["vimeo", "Vimeo", "rgba(26,183,234,.40)", ["高清", "bhd"], [["视频"], ["封面"]], "视频最高 1920×1080"], ["twitch", "Twitch", "rgba(145,70,255,.42)", ["高清", "bhd"], [["视频"], ["封面"]], "剪辑最高 1920×1080"]] }
+      { t: '海外平台', n: '14 个 · 海外版 / 通用版可用', tiles: [["youtube", "YouTube", "rgba(255,0,51,.34)", ["高清", "bhd"], [["图片"], ["视频"], ["封面"], ["音频"], ["文案"], ["备忘录"]], "可选画质 · 社区帖图片也能存"], ["tiktok", "TikTok", "rgba(32,34,42,.38)", ["标清", "bsd"], [["图片"], ["视频"], ["音频"], ["文案"], ["备忘录"]], "视频最高 720×1280 · 图文帖可存"], ["x", "X（推特）", "rgba(32,34,42,.38)", ["4K", "b4k"], [["视频"], ["音频"], ["文案"], ["备忘录"]], "视频最高 3840×2160"], ["reddit", "Reddit", "rgba(255,69,0,.38)", ["高清", "bhd"], [["图片"], ["视频"], ["封面"], ["音频"], ["文案"], ["备忘录"]], "图集原图 · 视频带原声"], ["instagram", "Instagram", "rgba(238,42,123,.40)", ["标清", "bsd"], [["图片"], ["视频"], ["音频"], ["文案"], ["备忘录"]], "帖子 · Reels · Stories · 图文"], ["telegram", "Telegram", "rgba(34,158,217,.40)", null, [["图片"], ["视频"], ["封面"], ["文案"], ["备忘录"]], "公开频道帖子整帖保存"], ["facebook", "Facebook", "rgba(8,102,255,.36)", ["标清", "bsd"], [["视频"], ["音频"]], "视频 · Reels"], ["pinterest", "Pinterest", "rgba(189,8,28,.38)", ["标清", "bsd"], [["图片"], ["视频"], ["音频"]], "图片原图 · 视频"], ["snapchat", "Snapchat", "rgba(230,200,0,.42)", ["流畅", "bsd"], [["视频"], ["音频"], ["文案"], ["备忘录"]], "Spotlight 视频"], ["threads", "Threads", "rgba(32,34,42,.38)", null, [["图片"], ["视频"], ["文案"], ["备忘录"]], "视频 · 图片帖整帖保存"], ["lemon8", "Lemon8", "rgba(230,210,0,.40)", null, [["图片"], ["文案"], ["备忘录"]], "图文帖保存"], ["likee", "Likee", "rgba(255,46,99,.36)", null, [["视频"], ["音频"]], "短视频"], ["vimeo", "Vimeo", "rgba(26,183,234,.40)", ["高清", "bhd"], [["视频"], ["封面"]], "视频最高 1920×1080"], ["twitch", "Twitch", "rgba(145,70,255,.42)", ["高清", "bhd"], [["视频"], ["封面"]], "剪辑最高 1920×1080"]] }
     ],
     stripG: '✅ <b>保存的是平台原始文件</b>，LU 不额外添加任何水印。原文件直存、不二次压缩，格式随源文件。',
     stripA: '知乎图片带平台作者署名；个别创作者自行压入视频的台标为原文件自带。',
@@ -6566,7 +6837,7 @@ const MKT = {
     platsE: 'PLATFORMS', platsT: '23 platforms, one Shortcut', platsS: 'China and overseas, covered — the apps you scroll every day are all here.', platsHint: 'Tap an icon to see what each platform can save',
     groups: [
       { t: 'Chinese Platforms', n: '9 platforms · Domestic / Universal plans', tiles: [["douyin", "Douyin", "rgba(32,34,42,.35)", ["4K", "b4k"], [["Photos"], ["Videos"], ["Cover"], ["Audio"], ["Text"], ["Notes"], ["Live", 1]], "Photos up to 2160×3840 · Video up to 4K"], ["bilibili", "Bilibili", "rgba(251,114,153,.42)", ["HD", "bhd"], [["Photos"], ["Videos"], ["Cover"], ["Audio"], ["Text"], ["Notes"]], "Video up to 1080p"], ["weibo", "Weibo", "rgba(230,22,45,.34)", ["HD", "bhd"], [["Photos"], ["Videos"], ["Cover"], ["Audio"], ["Text"], ["Notes"]], "Original photos · Video · GIFs"], ["wechat", "WeChat Articles", "rgba(7,193,96,.36)", ["SD", "bsd"], [["Photos"], ["Videos"], ["Cover"], ["Audio"], ["Text"], ["Notes"]], "Original article images (incl. GIFs) · Voice audio too"], ["xigua", "Xigua", "rgba(255,23,68,.36)", ["4K", "b4k"], [["Videos"], ["Cover"], ["Audio"], ["Text"], ["Notes"]], "Up to 4K via app share"], ["kuaishou", "Kuaishou", "rgba(255,73,6,.38)", ["HD", "bhd"], [["Photos"], ["Videos"], ["Text"], ["Notes"]], "Full photo sets, originals · Video up to 1080p"], ["zhihu", "Zhihu", "rgba(0,102,255,.36)", null, [["Photos"], ["Text"], ["Notes"]], "Original images & full text from answers & articles"], ["pipixia", "Pipixia", "rgba(255,84,112,.40)", ["SD", "bsd"], [["Videos"], ["Cover"], ["Audio"], ["Notes"]], "Video + cover original"], ["toutiao", "Toutiao", "rgba(255,46,46,.34)", null, [["Photos"], ["Text"]], "Article images & full text"]] },
-      { t: 'Overseas Platforms', n: '14 platforms · Overseas / Universal plans', tiles: [["youtube", "YouTube", "rgba(255,0,51,.34)", ["HD", "bhd"], [["Photos"], ["Videos"], ["Cover"], ["Audio"], ["Text"], ["Notes"]], "Pick your quality · Community post photos too"], ["tiktok", "TikTok", "rgba(32,34,42,.38)", ["HD", "bhd"], [["Photos"], ["Videos"], ["Audio"], ["Text"], ["Notes"]], "Up to 1080×1920 original · Photo posts too"], ["x", "X", "rgba(32,34,42,.38)", ["4K", "b4k"], [["Videos"], ["Audio"], ["Text"], ["Notes"]], "Video up to 3840×2160"], ["reddit", "Reddit", "rgba(255,69,0,.38)", ["HD", "bhd"], [["Photos"], ["Videos"], ["Cover"], ["Audio"], ["Text"], ["Notes"]], "Original gallery images · Video with sound"], ["instagram", "Instagram", "rgba(238,42,123,.40)", ["SD", "bsd"], [["Photos"], ["Videos"], ["Audio"], ["Text"], ["Notes"]], "Posts · Reels · Stories · Photos"], ["telegram", "Telegram", "rgba(34,158,217,.40)", null, [["Photos"], ["Videos"], ["Cover"], ["Text"], ["Notes"]], "Whole public-channel posts"], ["facebook", "Facebook", "rgba(8,102,255,.36)", ["SD", "bsd"], [["Videos"], ["Audio"]], "Video · Reels"], ["pinterest", "Pinterest", "rgba(189,8,28,.38)", ["SD", "bsd"], [["Photos"], ["Videos"], ["Audio"]], "Original images · Video"], ["snapchat", "Snapchat", "rgba(230,200,0,.42)", ["SD", "bsd"], [["Videos"], ["Audio"], ["Text"], ["Notes"]], "Spotlight videos"], ["threads", "Threads", "rgba(32,34,42,.38)", null, [["Photos"], ["Videos"], ["Text"], ["Notes"]], "Videos · Photo posts, whole"], ["lemon8", "Lemon8", "rgba(230,210,0,.40)", null, [["Photos"], ["Text"], ["Notes"]], "Photo posts"], ["likee", "Likee", "rgba(255,46,99,.36)", null, [["Videos"], ["Audio"]], "Short videos"], ["vimeo", "Vimeo", "rgba(26,183,234,.40)", ["HD", "bhd"], [["Videos"], ["Cover"]], "Video up to 1920×1080"], ["twitch", "Twitch", "rgba(145,70,255,.42)", ["HD", "bhd"], [["Videos"], ["Cover"]], "Clips up to 1920×1080"]] }
+      { t: 'Overseas Platforms', n: '14 platforms · Overseas / Universal plans', tiles: [["youtube", "YouTube", "rgba(255,0,51,.34)", ["HD", "bhd"], [["Photos"], ["Videos"], ["Cover"], ["Audio"], ["Text"], ["Notes"]], "Pick your quality · Community post photos too"], ["tiktok", "TikTok", "rgba(32,34,42,.38)", ["SD", "bsd"], [["Photos"], ["Videos"], ["Audio"], ["Text"], ["Notes"]], "Video up to 720×1280 · Photo posts too"], ["x", "X", "rgba(32,34,42,.38)", ["4K", "b4k"], [["Videos"], ["Audio"], ["Text"], ["Notes"]], "Video up to 3840×2160"], ["reddit", "Reddit", "rgba(255,69,0,.38)", ["HD", "bhd"], [["Photos"], ["Videos"], ["Cover"], ["Audio"], ["Text"], ["Notes"]], "Original gallery images · Video with sound"], ["instagram", "Instagram", "rgba(238,42,123,.40)", ["SD", "bsd"], [["Photos"], ["Videos"], ["Audio"], ["Text"], ["Notes"]], "Posts · Reels · Stories · Photos"], ["telegram", "Telegram", "rgba(34,158,217,.40)", null, [["Photos"], ["Videos"], ["Cover"], ["Text"], ["Notes"]], "Whole public-channel posts"], ["facebook", "Facebook", "rgba(8,102,255,.36)", ["SD", "bsd"], [["Videos"], ["Audio"]], "Video · Reels"], ["pinterest", "Pinterest", "rgba(189,8,28,.38)", ["SD", "bsd"], [["Photos"], ["Videos"], ["Audio"]], "Original images · Video"], ["snapchat", "Snapchat", "rgba(230,200,0,.42)", ["540p", "bsd"], [["Videos"], ["Audio"], ["Text"], ["Notes"]], "Spotlight videos"], ["threads", "Threads", "rgba(32,34,42,.38)", null, [["Photos"], ["Videos"], ["Text"], ["Notes"]], "Videos · Photo posts, whole"], ["lemon8", "Lemon8", "rgba(230,210,0,.40)", null, [["Photos"], ["Text"], ["Notes"]], "Photo posts"], ["likee", "Likee", "rgba(255,46,99,.36)", null, [["Videos"], ["Audio"]], "Short videos"], ["vimeo", "Vimeo", "rgba(26,183,234,.40)", ["HD", "bhd"], [["Videos"], ["Cover"]], "Video up to 1920×1080"], ["twitch", "Twitch", "rgba(145,70,255,.42)", ["HD", "bhd"], [["Videos"], ["Cover"]], "Clips up to 1920×1080"]] }
     ],
     stripG: '✅ <b>You get the platform\'s original file</b> — LU never adds a watermark of its own. Original files, saved as-is — no recompression, and the format follows the source file.',
     stripA: 'Zhihu images carry the platform\'s author credit; a logo baked into a video by its creator is part of the original file.',
