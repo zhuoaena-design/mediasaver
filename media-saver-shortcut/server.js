@@ -4637,9 +4637,65 @@ function scanLemon8Video(data, out) {
   }
   return srt.length;
 }
+// ytfix45 Lemon8 视频结构化提取（2026-12-11 diag 实测载荷）：
+// data.video / data.share_download_video 各带 url_list[] 档位 {bit_rate, urls[双CDN镜像],
+// size, codec_type, logo_type, origin_duration}，直链无扩展名（query 带 mime_type=video_mp4），
+// 旧扫描按 .mp4 后缀找链必然漏掉。video 档实测 540x960 HEVC、logo_type 为空（干净）；
+// share_download_video 码率约 2 倍但 logo_type 非空（水印标）——干净档优先，
+// 高码率档只有 logo_type 为空时才可胜出，水印档仅在无干净档时兜底。
+function lemon8VideoContainer(data, key) {
+  const roots = [data, data && data.data, data && data.data && data.data.data];
+  for (const r of roots) {
+    const c = r && typeof r === 'object' ? r[key] : null;
+    if (c && typeof c === 'object' && (Array.isArray(c.url_list) || typeof c.cdn_url === 'string')) return c;
+  }
+  const found = deepFind(data, key);
+  return (found && typeof found === 'object' && (Array.isArray(found.url_list) || typeof found.cdn_url === 'string')) ? found : null;
+}
+function lemon8Renditions(container) {
+  const rends = [];
+  if (!container) return rends;
+  const w = Number(container.width) || 0, h = Number(container.height) || 0;
+  const accept = u => typeof u === 'string' && /^https?:\/\//i.test(u)
+    && !/\.(jpe?g|png|webp|heic|gif)(\?|&|$)/i.test(u)
+    && (isVideoUrl(u) || /[?&]mime_type=video/i.test(u) || /\/video\/tos\//i.test(u) || !/\.[a-z0-9]{2,5}(\?|&|$)/i.test(u));
+  if (Array.isArray(container.url_list)) {
+    for (const e of container.url_list) {
+      if (!e || typeof e !== 'object') continue;
+      const urls = Array.isArray(e.urls) ? e.urls : (typeof e.url === 'string' ? [e.url] : []);
+      const u = urls.find(accept);
+      if (!u) continue;
+      const br = Number(e.bit_rate) || 0;
+      rends.push({ url: u, width: w, height: h, bitRate: br,
+        logo: typeof e.logo_type === 'string' ? e.logo_type.trim() : '',
+        score: (w * h) * 1000000 + br });
+    }
+  }
+  if (!rends.length && accept(container.cdn_url)) {
+    rends.push({ url: container.cdn_url, width: w, height: h, bitRate: 0, logo: '', score: (w * h) * 1000000 });
+  }
+  return rends;
+}
 function extractLemon8(data, out) {
   const push = (u, type) => { if (u && /^https?:\/\//i.test(u) && !out.find(x => x.url === u) && out.length < 20) out.push({ url: u, type }); };
-  scanLemon8Video(data, out);
+  // 结构化视频档位：video + share_download_video 合并，干净档（logo_type 空）优先
+  const videoBox = lemon8VideoContainer(data, 'video');
+  const shareBox = lemon8VideoContainer(data, 'share_download_video');
+  const allRends = [...lemon8Renditions(videoBox), ...lemon8Renditions(shareBox)];
+  const cleanRends = allRends.filter(r => !r.logo);
+  const pool = cleanRends.length ? cleanRends : allRends;
+  if (pool.length) {
+    const srt = sortedRenditions(pool);
+    if (srt.length && !out.find(x => x.url === srt[0].url)) {
+      const item = { url: srt[0].url, type: 'video' };
+      if (srt[0].width) item.width = srt[0].width;
+      if (srt[0].height) item.height = srt[0].height;
+      const vs = variantsFromRends(pool);
+      if (vs) item.variants = vs;
+      out.unshift(item);
+    }
+  }
+  if (!out.some(x => x.type === 'video')) scanLemon8Video(data, out);
   // 视频：play_addr 风格优先，其次 video 对象里的直链
   const pa = deepFind(data, 'play_addr') || deepFind(data, 'video_play_addr');
   const vu = pa && firstUrlListEntry(pa.url_list);
@@ -4658,10 +4714,21 @@ function extractLemon8(data, out) {
       push(typeof im === 'string' ? im : (firstUrlListEntry(im.url_list) || im.url || im.download_url), 'image');
     }
   }
-  // 视频封面：有视频且详情带封面时附带并标 role=cover
+  // 视频封面：first_frame_image 优先，其次 cover/poster；有视频才附带并标 role=cover
   if (out.some(x => x.type === 'video')) {
-    const cov = deepFind(data, 'cover') || deepFind(data, 'poster');
-    const cu = typeof cov === 'string' ? cov : (cov && typeof cov === 'object' ? (cov.url || firstUrlListEntry(cov.url_list)) : null);
+    const ffi = (videoBox && videoBox.first_frame_image) || deepFind(data, 'first_frame_image');
+    let cu = null;
+    if (ffi && typeof ffi === 'object') {
+      cu = (typeof ffi.url === 'string' && ffi.url) || null;
+      if (!cu && Array.isArray(ffi.url_list)) {
+        const e0 = ffi.url_list.find(e => e && typeof e.url === 'string');
+        cu = e0 ? e0.url : null;
+      }
+    }
+    if (!cu) {
+      const cov = deepFind(data, 'cover') || deepFind(data, 'poster');
+      cu = typeof cov === 'string' ? cov : (cov && typeof cov === 'object' ? (cov.url || firstUrlListEntry(cov.url_list)) : null);
+    }
     if (cu && /^https?:\/\//i.test(cu) && !out.find(x => x.url === cu)) out.push({ url: cu, type: 'image', role: 'cover' });
   }
 }
@@ -8066,11 +8133,25 @@ const server = http.createServer(async (req, res) => {
             }
           };
           walk(data, '', 0);
+          // ytfix45: video/share 两档完整直链单独回（候选区截断链无法下载实测水印/尺寸）
+          const fullVideoUrls = [];
+          for (const key of ['video', 'share_download_video']) {
+            const box = lemon8VideoContainer(data, key);
+            if (!box) continue;
+            fullVideoUrls.push({ box: key, width: Number(box.width) || 0, height: Number(box.height) || 0,
+              cdn_url: typeof box.cdn_url === 'string' ? box.cdn_url : null,
+              renditions: (Array.isArray(box.url_list) ? box.url_list : []).map(e => ({
+                bit_rate: Number(e && e.bit_rate) || 0, size: Number(e && e.size) || 0,
+                codec_type: String((e && e.codec_type) || ''), logo_type: String((e && e.logo_type) || ''),
+                origin_duration: Number(e && e.origin_duration) || 0,
+                urls: (e && Array.isArray(e.urls)) ? e.urls.filter(x => typeof x === 'string') : [],
+              })) });
+          }
           const media = [];
           try { extractLemon8(data, media); } catch (e) { media.push({ error: String(e.message || e).slice(0, 120) }); }
           return { ok: true, itemId, idSource, idPayloadKeys,
             payloadBytes: JSON.stringify(data || null).length,
-            keyTree: tree(data, 0), candidates: cands, urlHosts,
+            keyTree: tree(data, 0), candidates: cands, urlHosts, fullVideoUrls,
             extracted: media.map(m => ({ type: m.type, role: m.role || null, url: String(m.url || '').slice(0, 220) })) };
         });
         await capCommit(cap);
