@@ -950,7 +950,7 @@ const PLATFORMS = [
 ];
 const platformOf = url => PLATFORMS.find(p => p.hosts.test(String(url || ''))) || PLATFORMS[PLATFORMS.length - 1];
 
-function findCard(key) { return data.cards.find(c => c.key === String(key || '').trim().toUpperCase()); }
+function findCard(key) { const raw = String(key || '').toUpperCase(); const m = raw.match(/MS-[0-9A-Z]{3,6}-[0-9A-Z]{3,6}-[0-9A-Z]{3,6}/); const k = m ? m[0] : raw.trim(); return data.cards.find(c => c.key === k); }
 
 // ===== 使用统计 + 失败分析（2026-12-04）：后台能实时看到谁在用、用多少次、谁在哪一步失败、什么原因。
 // 买家请求 IP：反代（Render）后看 x-forwarded-for 第一跳，没有就用 socket 地址。只用于后台统计展示。
