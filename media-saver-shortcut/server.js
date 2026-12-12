@@ -1,5 +1,13 @@
 // 媒体保存快捷指令 · 卡密验证服务器（零依赖 Node.js）
 // 功能：年卡生成/激活/作废、首次激活起365天、剩余天数倒计时接口、链接解析(og:video/og:image/直链)
+// ytfix54（2026-12-12 Jn 决定：取消更新口令——check/comments 下发服务器签名更新链接（30 分钟有效，绑卡+设备），
+//   买家点「立即更新」打开本站 /update?t=…，验签通过才展示后台填的新版 iCloud 链接；无令牌/过期/伪造一律通用过期页。
+//   指令 v16 同步：立即更新打开 check 下发的 updateUrl，空则回落本站 /update 通用页。）
+// ytfix53（2026-12-12 Jn 决定：更新弹窗只告知版本几→版本几+更新教程，updateNote 转内部备注不下发买家）
+// ytfix52（2026-12-12 Jn 决定）：一卡一设备——卡密只存服务器 + LU Moment App，退役 iCloud 授权文件；
+//   设备号由 App 提供并稳定不变（停用设备码轮换），激活绑定后 parse/check/comments 必须带同一 deviceId，
+//   缺失或不一致一律拒绝；换设备由客服后台解绑。App 门禁验签 appGate 默认关（同小红书版 v4.10.10），
+//   开启后 parse/comments 须带 appSig=<ts>.<HMAC(card|deviceId|url|ts)>，密钥 env APP_GATE_SECRET。
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
@@ -865,7 +873,8 @@ function normalizeData() {
   if (!Array.isArray(data.feedback)) data.feedback = [];
   if (!Array.isArray(data.parseFailures)) data.parseFailures = [];
   if (!Array.isArray(data.usageEvents)) data.usageEvents = [];
-  if (!data.appConfig || typeof data.appConfig !== 'object') data.appConfig = { latestVer: 0, updateNote: '', updateUrl: '', saverPlanExpiry: '', monthlyPaidBudgetYuan: 1, dailyCap: 200 };
+  if (!data.appConfig || typeof data.appConfig !== 'object') data.appConfig = { latestVer: 0, updateNote: '', updateUrl: '', saverPlanExpiry: '', monthlyPaidBudgetYuan: 1, dailyCap: 200, appGate: false };
+  if (typeof data.appConfig.appGate !== 'boolean') data.appConfig.appGate = false;
   if (typeof data.appConfig.saverPlanExpiry !== 'string') data.appConfig.saverPlanExpiry = '';
   // 成本封顶配置（ytfix32）：月付费预算（元）/ 每日请求上限；0 = 关闭该项
   if (typeof data.appConfig.monthlyPaidBudgetYuan !== 'number' || !Number.isFinite(data.appConfig.monthlyPaidBudgetYuan) || data.appConfig.monthlyPaidBudgetYuan < 0) data.appConfig.monthlyPaidBudgetYuan = 1;
@@ -906,6 +915,9 @@ function normalizeData() {
   // B站合流代理的令牌签名密钥：首次启动随机生成，随数据一起持久化（Upstash/本地文件）；
   // 密钥更换只会让已发出的 2 小时令牌提前失效，无其他影响
   if (typeof data.proxySecret !== 'string' || !data.proxySecret) data.proxySecret = crypto.randomBytes(32).toString('hex');
+  // ytfix54 更新链接签名密钥：env UPDATE_TOKEN_SECRET 优先，否则用这把持久化的（同 proxySecret 口径）；
+  // 密钥更换只会让已发出的 30 分钟更新链接提前失效，买家重开指令即可拿到新链接
+  if (typeof data.updateTokenSecret !== 'string' || !data.updateTokenSecret) data.updateTokenSecret = crypto.randomBytes(32).toString('hex');
 }
 
 // 平台状态页：每个平台一行，可在后台贴链接实测；通道与 parseMedia 的分流保持一致
@@ -1277,6 +1289,14 @@ function validateCard(body, ip) {
   if (!card) return { error: '卡密不存在，请检查后重试', code: 404 };
   if (card.status === 'revoked') return { error: '该卡密已被作废，请联系卖家', code: 403 };
   const out = { card };
+  if (card.activatedAt && !card.deviceId) {
+    // ytfix52：客服解绑后、重新激活前，任何设备都不能直接使用，必须先走激活绑定
+    return { error: '卡密尚未激活，请先激活', code: 403 };
+  }
+  if (card.activatedAt && card.deviceId && !body.deviceId) {
+    // ytfix52：一卡一设备——已绑定卡不带设备号一律拒绝（旧版不带不查的口径退役）
+    return { error: '这张卡已绑定其他设备，换设备请联系客服', code: 403 };
+  }
   if (card.activatedAt && card.deviceId && body.deviceId) {
     if (body.deviceId === card.deviceId) {
       out.devMatch = 'current';
@@ -1291,12 +1311,71 @@ function validateCard(body, ip) {
         out.healDeviceId = card.deviceId;
       }
     } else {
-      return { error: '该卡密已绑定其他设备，一人一卡', code: 403 };
+      return { error: '这张卡已绑定其他设备，换设备请联系客服', code: 403 };
     }
   }
   if (card.expiresAt && Date.now() > new Date(card.expiresAt).getTime())
     return { error: '年卡已到期，请联系卖家续费', code: 403, expiresAt: card.expiresAt, daysLeft: 0 };
   return out;
+}
+
+// ytfix52 App 门禁验签（同小红书版 v4.10.10）：后台 appGate 开启且 env APP_GATE_SECRET 已设时强制；
+// appSig = "<unix秒>.<HMAC-SHA256 hex>"，签名原文 card|deviceId|url|ts，10 分钟有效。
+// 默认关：App 上架、指令插入校验动作后再开启。密钥未设时不强制（与小红书版一致，避免误开全线拒绝）。
+function appGateOk(body) {
+  if (!data.appConfig || !data.appConfig.appGate || !process.env.APP_GATE_SECRET) return true;
+  const parts = String(body.appSig || '').split('.');
+  const ts = parseInt(parts[0], 10);
+  if (!ts || !parts[1] || Math.abs(Date.now() / 1000 - ts) >= 600) return false;
+  const expect = crypto.createHmac('sha256', process.env.APP_GATE_SECRET)
+    .update(`${body.card}|${body.deviceId}|${String(body.url || '')}|${ts}`).digest('hex');
+  return expect.length === parts[1].length && crypto.timingSafeEqual(Buffer.from(expect), Buffer.from(parts[1]));
+}
+
+// ===== ytfix54 服务器签名更新链接（取消更新口令）=====
+// check/comments 对有效已激活卡下发 updateUrl = 本站 /update?t=<payload>.<sig>，30 分钟有效；
+// payload = base64url(JSON {c:卡号, d:设备号, v:latestVer, exp:unix秒})，
+// sig = HMAC-SHA256(secret, 'update:'+payload) 的 base64url。/update 验签+查卡+对设备全过才展示
+// 后台 appConfig.updateUrl（新版 iCloud 链接）；其余一律通用过期页，不露安装链接、不露失败原因。
+function updateTokenSecret() {
+  if (process.env.UPDATE_TOKEN_SECRET) return process.env.UPDATE_TOKEN_SECRET;
+  normalizeData();
+  return data.updateTokenSecret;
+}
+function requestOrigin(req) {
+  const protoRaw = String((req.headers && req.headers['x-forwarded-proto']) || '').split(',')[0].trim().toLowerCase();
+  const proto = (protoRaw === 'https' || protoRaw === 'http') ? protoRaw : ((req.socket && req.socket.encrypted) ? 'https' : 'http');
+  const host = String((req.headers && (req.headers['x-forwarded-host'] || req.headers.host)) || '').split(',')[0].trim();
+  if (!/^[A-Za-z0-9.\-:\[\]]+$/.test(host)) return '';
+  return proto + '://' + host;
+}
+function mintUpdateUrl(req, card, deviceId) {
+  const payload = Buffer.from(JSON.stringify({
+    c: card.key,
+    d: String(deviceId || card.deviceId || ''),
+    v: (data.appConfig && data.appConfig.latestVer) || 0,
+    exp: Math.floor(Date.now() / 1000) + 1800,
+  }), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', updateTokenSecret()).update('update:' + payload).digest('base64url');
+  return requestOrigin(req) + '/update?t=' + payload + '.' + sig;
+}
+function verifyUpdateToken(t) {
+  try {
+    const parts = String(t || '').split('.');
+    if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+    const expect = crypto.createHmac('sha256', updateTokenSecret()).update('update:' + parts[0]).digest('base64url');
+    const got = Buffer.from(parts[1], 'utf8');
+    const want = Buffer.from(expect, 'utf8');
+    if (got.length !== want.length || !crypto.timingSafeEqual(got, want)) return null;
+    const p = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8'));
+    if (!p || typeof p.c !== 'string' || typeof p.d !== 'string' || !p.d) return null;
+    if (typeof p.exp !== 'number' || !(p.exp > Date.now() / 1000)) return null;
+    const card = findCard(p.c);
+    if (!card || card.status === 'revoked' || !card.activatedAt) return null;
+    if (card.expiresAt && Date.now() > new Date(card.expiresAt).getTime()) return null;
+    if (p.d !== card.deviceId && p.d !== card.prevDeviceId) return null;
+    return { card, ver: typeof p.v === 'number' ? p.v : 0 };
+  } catch { return null; }
 }
 
 // ===== 付费解析通道（SaverAPI）：海外平台优先走它，失败自动回落到下面的免费解析 =====
@@ -6508,7 +6587,7 @@ ${THEME_CSS}</style></head>
 <pre id="newKeys" style="white-space:pre-wrap"></pre></div>
 <div class="card"><b>卡密列表</b><div id="list"></div></div>
 <div class="card" id="sec-platforms"><b>平台状态</b> <span class="sec-note">每个平台贴一条分享链接点「测试」，服务器会真跑一次解析（会消耗少量解析额度）；结果和备注都存在云端，重启不丢。状态不对时先看详情，再去对应通道处理。</span><div id="plats" style="margin-top:10px"></div></div>
-<div class="card" id="sec-settings"><b>⚙️ 设置</b> <span class="sec-note">发布新版指令后：把版本号改大、填更新说明和新版 iCloud 链接保存。旧版买家每次运行时会收到更新提示，直到换上新版为止（新版指令里写死的版本号要和这里一致）。</span><br><br><b style="font-size:14.5px;color:var(--ink)">版本更新弹窗</b><br><br>最新版本号 <input id="cfgVer" type="number" style="width:80px"> 更新链接 <input id="cfgUrl" placeholder="新版指令的 iCloud 链接" style="width:320px"><br><br><textarea id="cfgNote" rows="4" style="width:100%;box-sizing:border-box" placeholder="更新说明，如：本次更新：1. 新增 XX；2. 修复 XX"></textarea><br>SaverAPI 包月到期日 <input id="cfgSaverExp" type="date"> <span class="sec-note">经营看板用它算包月剩余天数；留空显示未设置。和更新设置一起保存。</span><br><br><button onclick="saveCfg()">保存更新设置</button> <span id="cfgTip" class="sec-note"></span><br><br><b style="font-size:14.5px;color:var(--ink)">购买设置</b> <span class="sec-note">购买页 /buy 的售价、收款方式、教程链接等都在这里，改完点「保存购买设置」。</span><br><br>售价：国内版 ¥ <input id="buyPriceCn" type="number" style="width:70px"> 海外版 ¥ <input id="buyPriceGlobal" type="number" style="width:70px"> 通用版 ¥ <input id="buyPriceAll" type="number" style="width:70px"> <label><input type="checkbox" id="buyEnabled"> 启用购买</label> <label><input type="checkbox" id="muteChk"> 静音</label><br><br>微信收款码 <input type="file" id="buyQrFile" accept="image/*" onchange="qrPick(this)"> <button onclick="qrClear()">清除收款码</button><br><img id="buyQrPrev" style="display:none;width:140px;height:140px;object-fit:contain;border:1px solid #e7e7e2;border-radius:12px;margin-top:8px"><br>支付宝收款码 <input type="file" id="buyAliQrFile" accept="image/*" onchange="aliQrPick(this)"> <button onclick="aliQrClear()">清除收款码</button><br><img id="buyAliQrPrev" style="display:none;width:140px;height:140px;object-fit:contain;border:1px solid #e7e7e2;border-radius:12px;margin-top:8px"><br>PayPal 收款链接 <input id="buyPaypal" placeholder="如 https://www.paypal.com/paypalme/你的名" style="width:320px"><br><br>指令下载链接（iCloud） <input id="buyShortcut" placeholder="如 https://www.icloud.com/shortcuts/…" style="width:320px"> <span class="sec-note">买家付款、你发卡后，订单页会出现「添加快捷指令」按钮，买家点它就能装指令</span><br><br>订单推送 SendKey（Server酱） <input id="buyPushKey" type="password" placeholder="填 Server酱 SendKey，新订单/待发卡推送到你微信" style="width:320px"> <button onclick="pushTest()">发送测试推送</button> <span id="pushTip" class="sec-note"></span><br><span class="sec-note">先填好 SendKey 点「保存购买设置」，再点「发送测试推送」确认微信能收到；不填就不推送（本页响铃提醒照常）。</span><br><br>店铺跳转链接 <input id="buyShopUrl" placeholder="如 https://xhslink.com/m/…" style="width:320px"> <span class="sec-note">指令里「去购买」打开的是本站 /shop，会自动跳转到这个地址；换店铺链接只改这里，不用重发指令</span><br><br>联系卖家跳转链接 <input id="buyContactUrl" placeholder="如 https://vlink.cc/…" style="width:320px"> <span class="sec-note">指令里「联系卖家」打开的是本站 /contact，会自动跳转到这个地址；换联系页只改这里，不用重发指令</span><br><br>B站安装教程链接 <input id="buyVideoInstallBili" placeholder="如 https://www.bilibili.com/video/BV…" style="width:320px"> <span class="sec-note">购买页教程区·中文页用；留空则中文页不显示这条</span><br><br>YouTube 安装教程链接 <input id="buyVideoInstallYt" placeholder="如 https://www.youtube.com/watch?v=…" style="width:320px"> <span class="sec-note">购买页教程区·英文页用；留空则英文页不显示这条</span><br><br>B站使用教程链接 <input id="buyVideoUsageBili" placeholder="如 https://www.bilibili.com/video/BV…" style="width:320px"> <span class="sec-note">购买页教程区·中文页用；留空则中文页不显示这条</span><br><br>YouTube 使用教程链接 <input id="buyVideoUsageYt" placeholder="如 https://www.youtube.com/watch?v=…" style="width:320px"> <span class="sec-note">购买页教程区·英文页用；留空则英文页不显示这条</span><br><br>LU Moment App 链接 <input id="buyAppUrl" placeholder="如 https://apps.apple.com/app/id…" style="width:320px"> <span class="sec-note">快速上手页 /guide 里 LU Moment 那一行的跳转；留空则跳到联系页，App 上架后填 App Store 链接</span><br><br><button onclick="saveBuyCfg()">保存购买设置</button> <span id="buyCfgTip" class="sec-note"></span><br><br></div>
+<div class="card" id="sec-settings"><b>⚙️ 设置</b> <span class="sec-note">发布新版指令后：把版本号改大、填新版 iCloud 链接保存。这个链接只会出现在有效买家从指令打开的更新页里，不会直接下发。买家弹窗只显示「版本几→版本几」和更新教程。旧版买家每次运行时会收到更新提示，直到换上新版为止（新版指令里写死的版本号要和这里一致）。</span><br><br><b style="font-size:14.5px;color:var(--ink)">版本更新弹窗</b><br><br>最新版本号 <input id="cfgVer" type="number" style="width:80px"> 新版 iCloud 链接（仅通过买家指令里的更新页展示） <input id="cfgUrl" placeholder="新版指令的 iCloud 链接" style="width:320px"><br><br><textarea id="cfgNote" rows="4" style="width:100%;box-sizing:border-box" placeholder="内部备注（不显示给买家；买家弹窗只显示版本号和更新教程）"></textarea><br>SaverAPI 包月到期日 <input id="cfgSaverExp" type="date"> <span class="sec-note">经营看板用它算包月剩余天数；留空显示未设置。和更新设置一起保存。</span><br><br><label><input type="checkbox" id="cfgAppGate"> App 门禁验签</label> <span class="sec-note">开启后解析必须带 LU Moment 签名（需先在服务器环境变量设 APP_GATE_SECRET，且指令已插入校验动作；默认关，App 上架前不要开）</span><br><br><button onclick="saveCfg()">保存更新设置</button> <span id="cfgTip" class="sec-note"></span><br><br><b style="font-size:14.5px;color:var(--ink)">购买设置</b> <span class="sec-note">购买页 /buy 的售价、收款方式、教程链接等都在这里，改完点「保存购买设置」。</span><br><br>售价：国内版 ¥ <input id="buyPriceCn" type="number" style="width:70px"> 海外版 ¥ <input id="buyPriceGlobal" type="number" style="width:70px"> 通用版 ¥ <input id="buyPriceAll" type="number" style="width:70px"> <label><input type="checkbox" id="buyEnabled"> 启用购买</label> <label><input type="checkbox" id="muteChk"> 静音</label><br><br>微信收款码 <input type="file" id="buyQrFile" accept="image/*" onchange="qrPick(this)"> <button onclick="qrClear()">清除收款码</button><br><img id="buyQrPrev" style="display:none;width:140px;height:140px;object-fit:contain;border:1px solid #e7e7e2;border-radius:12px;margin-top:8px"><br>支付宝收款码 <input type="file" id="buyAliQrFile" accept="image/*" onchange="aliQrPick(this)"> <button onclick="aliQrClear()">清除收款码</button><br><img id="buyAliQrPrev" style="display:none;width:140px;height:140px;object-fit:contain;border:1px solid #e7e7e2;border-radius:12px;margin-top:8px"><br>PayPal 收款链接 <input id="buyPaypal" placeholder="如 https://www.paypal.com/paypalme/你的名" style="width:320px"><br><br>指令下载链接（iCloud） <input id="buyShortcut" placeholder="如 https://www.icloud.com/shortcuts/…" style="width:320px"> <span class="sec-note">买家付款、你发卡后，订单页会出现「添加快捷指令」按钮，买家点它就能装指令</span><br><br>订单推送 SendKey（Server酱） <input id="buyPushKey" type="password" placeholder="填 Server酱 SendKey，新订单/待发卡推送到你微信" style="width:320px"> <button onclick="pushTest()">发送测试推送</button> <span id="pushTip" class="sec-note"></span><br><span class="sec-note">先填好 SendKey 点「保存购买设置」，再点「发送测试推送」确认微信能收到；不填就不推送（本页响铃提醒照常）。</span><br><br>店铺跳转链接 <input id="buyShopUrl" placeholder="如 https://xhslink.com/m/…" style="width:320px"> <span class="sec-note">指令里「去购买」打开的是本站 /shop，会自动跳转到这个地址；换店铺链接只改这里，不用重发指令</span><br><br>联系卖家跳转链接 <input id="buyContactUrl" placeholder="如 https://vlink.cc/…" style="width:320px"> <span class="sec-note">指令里「联系卖家」打开的是本站 /contact，会自动跳转到这个地址；换联系页只改这里，不用重发指令</span><br><br>B站安装教程链接 <input id="buyVideoInstallBili" placeholder="如 https://www.bilibili.com/video/BV…" style="width:320px"> <span class="sec-note">购买页教程区·中文页用；留空则中文页不显示这条</span><br><br>YouTube 安装教程链接 <input id="buyVideoInstallYt" placeholder="如 https://www.youtube.com/watch?v=…" style="width:320px"> <span class="sec-note">购买页教程区·英文页用；留空则英文页不显示这条</span><br><br>B站使用教程链接 <input id="buyVideoUsageBili" placeholder="如 https://www.bilibili.com/video/BV…" style="width:320px"> <span class="sec-note">购买页教程区·中文页用；留空则中文页不显示这条</span><br><br>YouTube 使用教程链接 <input id="buyVideoUsageYt" placeholder="如 https://www.youtube.com/watch?v=…" style="width:320px"> <span class="sec-note">购买页教程区·英文页用；留空则英文页不显示这条</span><br><br>LU Moment App 链接 <input id="buyAppUrl" placeholder="如 https://apps.apple.com/app/id…" style="width:320px"> <span class="sec-note">快速上手页 /guide 里 LU Moment 那一行的跳转；留空则跳到联系页，App 上架后填 App Store 链接</span><br><br><button onclick="saveBuyCfg()">保存购买设置</button> <span id="buyCfgTip" class="sec-note"></span><br><br></div>
 <div class="card" id="sec-orders"><b>🛒 购买订单</b> <span class="sec-note">买家在购买页 /buy 下单、用微信/支付宝扫码或 PayPal 付款并点「我已付款」后（订单上会标出付款方式，去对应渠道核对到账），这个页面开着就会响铃并闪标题提醒；点「发卡」服务器自动生成一张新卡发给买家，你不用复制、不用手打卡密。</span><br><br><input id="ordSearch" placeholder="🔍 搜订单号 / 买家备注 / 状态" style="width:280px" oninput="filterOrders()"><div id="ordersBox" style="margin-top:12px"></div></div>
 <div class="card" id="sec-claims"><b>🎫 小红书取卡申请</b> <span class="sec-note">买家在小红书下单后到本站 /claim 填订单号申请取卡。你先去小红书千帆核对这笔订单真实存在且已付款，再回来点「发卡」——卡密在你点发卡的那一刻才当场生成，服务器里没有预生成卡池；核对不通过的点「驳回」。买家凭订单号 + 申请时的联系方式回 /claim 查看卡密。</span><div id="claimsBox" style="margin-top:12px"></div></div>
 <div class="card"><b>买家问题反馈</b> <button onclick="fbClear()" style="float:right">清空</button><div id="fbs" style="margin-top:10px"></div></div>
@@ -6516,9 +6595,9 @@ ${THEME_CSS}</style></head>
 <script>
 async function api(u,o={}){const r=await fetch(u,{headers:{'Content-Type':'application/json'},...o});return r.json()}
 async function login(){const d=await api('/api/admin/login',{method:'POST',body:JSON.stringify({password:pw.value})});if(d.ok){loginBox.style.display='none';main.style.display='block';refresh();loadPlats();loadCfg();loadOrders(true);loadClaims();startOrdPoll();loadStats();startStatsPoll();loadDash();startDashPoll()}else alert(d.error||'口令错误')}
-async function loadCfg(){const d=await api('/api/admin/app-config');if(d.ok&&d.config){cfgVer.value=d.config.latestVer||0;cfgUrl.value=d.config.updateUrl||'';cfgNote.value=d.config.updateNote||'';cfgSaverExp.value=d.config.saverPlanExpiry||''}}
-async function saveCfg(){const d=await api('/api/admin/app-config',{method:'POST',body:JSON.stringify({latestVer:+cfgVer.value||0,updateUrl:cfgUrl.value.trim(),updateNote:cfgNote.value,saverPlanExpiry:cfgSaverExp.value})});cfgTip.textContent=d.ok?'已保存 ✅ 买家下次运行旧版就会看到更新提示':'保存失败';if(d.ok)setTimeout(()=>cfgTip.textContent='',4000)}
-async function refresh(){const d=await api('/api/admin/cards');list.innerHTML='<div class="tscroll"><table style="min-width:900px"><tr><th>卡密</th><th>档位</th><th>备注</th><th>状态</th><th>激活</th><th>到期</th><th>剩余</th><th>次数</th><th>操作</th></tr>'+d.cards.map(c=>'<tr><td>'+c.key+'</td><td>'+({cn:'国内版',global:'海外版'}[c.tier]||'通用版')+'</td><td>'+(c.note||'')+' <button onclick="editNote(\\''+c.key+'\\',\\''+encodeURIComponent(c.note||'')+'\\')">改</button></td><td>'+(c.status==='revoked'?'已作废':!c.activatedAt?'未激活':(c.daysLeft===0?'已过期':'使用中'))+(c.shareSuspect?' <span style=\"color:#E53917;font-weight:700\">⚠️疑似分享</span>':'')+'</td><td>'+(c.activatedAt||'-')+'</td><td>'+(c.expiresAt||'-')+'</td><td>'+(c.daysLeft==null?'-':c.daysLeft+'天')+'</td><td>'+c.useCount+'</td><td><button onclick="rev(\\''+c.key+'\\')">'+(c.status==='revoked'?'恢复':'作废')+'</button>'+(c.activatedAt&&c.deviceId?' <button onclick="unb(\\''+c.key+'\\')">解绑</button>':'')+'</td></tr>').join('')+'</table></div>'}
+async function loadCfg(){const d=await api('/api/admin/app-config');if(d.ok&&d.config){cfgVer.value=d.config.latestVer||0;cfgUrl.value=d.config.updateUrl||'';cfgNote.value=d.config.updateNote||'';cfgSaverExp.value=d.config.saverPlanExpiry||'';cfgAppGate.checked=!!d.config.appGate}}
+async function saveCfg(){const d=await api('/api/admin/app-config',{method:'POST',body:JSON.stringify({latestVer:+cfgVer.value||0,updateUrl:cfgUrl.value.trim(),updateNote:cfgNote.value,saverPlanExpiry:cfgSaverExp.value,appGate:cfgAppGate.checked})});cfgTip.textContent=d.ok?'已保存 ✅ 买家下次运行旧版就会看到更新提示':'保存失败';if(d.ok)setTimeout(()=>cfgTip.textContent='',4000)}
+async function refresh(){const d=await api('/api/admin/cards');list.innerHTML='<div class="tscroll"><table style="min-width:900px"><tr><th>卡密</th><th>档位</th><th>备注</th><th>状态</th><th>激活</th><th>绑定设备</th><th>到期</th><th>剩余</th><th>次数</th><th>操作</th></tr>'+d.cards.map(c=>'<tr><td>'+c.key+'</td><td>'+({cn:'国内版',global:'海外版'}[c.tier]||'通用版')+'</td><td>'+(c.note||'')+' <button onclick="editNote(\\''+c.key+'\\',\\''+encodeURIComponent(c.note||'')+'\\')">改</button></td><td>'+(c.status==='revoked'?'已作废':!c.activatedAt?'未激活':(c.daysLeft===0?'已过期':'使用中'))+(c.shareSuspect?' <span style=\"color:#E53917;font-weight:700\">⚠️疑似分享</span>':'')+'</td><td>'+(c.activatedAt?String(c.activatedAt).slice(0,10):'-')+'</td><td>'+(c.deviceId?String(c.deviceId).slice(0,8)+'…'+String(c.deviceId).slice(-4):'-')+'</td><td>'+(c.expiresAt?String(c.expiresAt).slice(0,10):'-')+'</td><td>'+(c.daysLeft==null?'-':c.daysLeft+'天')+'</td><td>'+c.useCount+'</td><td><button onclick="rev(\\''+c.key+'\\')">'+(c.status==='revoked'?'恢复':'作废')+'</button>'+(c.activatedAt&&c.deviceId?' <button onclick="unb(\\''+c.key+'\\')">解绑</button>':'')+'</td></tr>').join('')+'</table></div>'}
 async function gen(){const d=await api('/api/admin/generate',{method:'POST',body:JSON.stringify({count:+n.value,note:note.value,tier:genTier.value})});newKeys.textContent=d.keys.join('\\n');refresh()}
 async function rev(k){await api('/api/admin/revoke',{method:'POST',body:JSON.stringify({key:k})});refresh()}
 async function editNote(k,enc){const v=prompt('修改备注（备注含测试或 test 豁免封顶）',decodeURIComponent(enc||''));if(v===null)return;await api('/api/admin/card-note',{method:'POST',body:JSON.stringify({key:k,note:v})});refresh()}
@@ -6933,13 +7012,13 @@ const MKT = {
     upTerms: '通用版专属加购 · +¥15/年 · 与通用版年卡同周期', upBtn: '即将推出', upNote: '更多购物平台持续扩充中',
     sisE: 'Sister Product', sisT: '存小红书？用姐妹款', sisS: '小红书链接不在本指令范围内，姐妹款专门为它而生。',
     sisName: 'LU 小红书保存助手', sisDesc: '专为小红书而生：原画图片、最高 4K 原画视频、实况照片带原声，整帖一次存好。',
-    sisChips: ['最高支持 4K 原画视频（取决于作者上传）', '原画图片', '实况照片带原声', '10 个菜单功能'],
-    sisFeatures: ['🌸 一键全存 · 整帖一次存齐', '💾 存到文件 · 按帖子归档', '📸 保存图片 · 原图直存', '🎬 保存视频 · 最高 4K 原画（取决于作者上传）', '🖼 保存封面 · 高清大图', '🎧 提取音频 · 原声提取', '📋 复制文案 · 标题正文', '📥 备份到备忘录 · 整帖保存', '💬 热门评论 · 点赞最高', '◎ 实况照片 · 动态 Live 图带原声'],
-    sisNote: '配合 LU Moment 使用，实况照片与大文件原画更稳。', sisPriceNote: '年卡 · 系统自动发卡', sisBtn: '去购买小红书版',
+    sisChips: ['最高支持 4K 原画视频<small style="font-size:.82em;white-space:nowrap">（取决于作者上传）</small>', '原画图片', '实况照片带原声', '10 个菜单功能'],
+    sisFeatures: ['🌸 一键全存 · 整帖一次存齐', '💾 存到文件 · 按帖子归档', '📸 保存图片 · 原图直存', '🎬 保存视频 · 最高 4K 原画<small style="font-size:.82em;white-space:nowrap">（取决于作者上传）</small>', '🖼 保存封面 · 高清大图', '🎧 提取音频 · 原声提取', '📋 复制文案 · 标题正文', '📥 备份到备忘录 · 整帖保存', '💬 热门评论 · 点赞最高', '◎ 实况照片 · 动态 Live 图带原声'],
+    sisNote: '', sisPriceNote: '年卡 · 系统自动发卡', sisBtn: '去购买小红书版',
     newsE: '更新动态', newsT: '最近更新',
     news: [['画质升级', '快手、微博、皮皮虾画质提升', '能取到的最高画质再上一档，保存时可选的档位更多了。'], ['新增', 'Telegram 支持视频', '公开频道的图片、视频、文案都能存了。'], ['提速', '重复解析秒出', '同一条帖子再次保存时，几乎不用等。']],
     faqE: '常见问题', faqT: '购买前你可能想问',
-    faq: [['买完多久能用上？', '付款后系统自动发卡，在订单页就能看到卡密；把快捷指令添加到 iPhone，打开粘贴卡密激活，马上就能用。'], ['年卡从什么时候开始算？', '从你第一次激活那天起算 365 天，没激活之前不计时；一张卡一个人用，你自己的 iPhone、iPad 都能用。'], ['保存的画质怎么样？', '每个平台砖块上标的就是能存到的最高画质：标 4K 的平台最高 4K，标高清的最高 1080p；帖子本身画质低时，按原帖最高的存。'], ['需要装 App 吗？', '不用。快捷指令就能完成保存；想要实况照片效果，再配免费的 LU Moment App 即可。'], ['平台改版了不能用了怎么办？', '平台调整后我们会跟进更新，更新都是免费的；新版本出来后按提示换上新版继续用，年卡有效期不受影响。']]
+    faq: [['买完多久能用上？', '付款后系统自动发卡，在订单页就能看到卡密；把快捷指令添加到 iPhone，打开粘贴卡密激活，马上就能用。'], ['年卡从什么时候开始算？', '从你第一次激活那天起算 365 天，没激活之前不计时；一张卡绑定一台设备使用，换设备联系客服迁移。'], ['保存的画质怎么样？', '每个平台砖块上标的就是能存到的最高画质：标 4K 的平台最高 4K，标高清的最高 1080p；帖子本身画质低时，按原帖最高的存。'], ['需要装 App 吗？', '需要。先装免费的 LU Moment App，再添加快捷指令，激活一次就能用。'], ['平台改版了不能用了怎么办？', '平台调整后我们会跟进更新，更新都是免费的；新版本出来后按提示换上新版继续用，年卡有效期不受影响。']]
   },
   en: {
     nav: [['#modes', 'Features'], ['#plats', 'Platforms'], ['#price', 'Pricing'], ['#upgrade', 'Upgrade'], ['#faq', 'FAQ']],
@@ -6970,11 +7049,11 @@ const MKT = {
     sisName: 'LU Xiaohongshu Saver', sisDesc: 'Made just for Xiaohongshu: original photos, video up to 4K original, and Live Photos with sound — the whole post in one go.',
     sisChips: ['Video up to 4K original (depends on the creator\'s upload)', 'Original photos', 'Live Photos with sound', '10 menu features'],
     sisFeatures: ['🌸 Save All · the whole post at once', '💾 Save to Files · filed by post', '📸 Save Photos · originals, untouched', '🎬 Save Video · up to 4K original (depends on upload)', '🖼 Save Cover · large and sharp', '🎧 Extract Audio · original sound', '📋 Copy Caption · title & text', '📥 Backup to Notes · whole post kept', '💬 Top Comments · most liked first', '◎ Live Photos · motion with sound'],
-    sisNote: 'Works with LU Moment — Live Photos and large originals stay rock-solid.', sisPriceNote: 'Annual pass · Instant automatic delivery', sisBtn: 'Get the Xiaohongshu version',
+    sisNote: '', sisPriceNote: 'Annual pass · Instant automatic delivery', sisBtn: 'Get the Xiaohongshu version',
     newsE: 'WHAT\'S NEW', newsT: 'Latest updates',
     news: [['Quality', 'Kuaishou, Weibo & Pipixia quality boost', 'The highest available quality goes a tier higher, with more tiers to pick when you save.'], ['New', 'Telegram video support', 'Photos, videos and text from public channels can now be saved.'], ['Faster', 'Repeat saves are instant', 'Saving the same post again takes almost no waiting.']],
     faqE: 'FAQ', faqT: 'Before you buy',
-    faq: [['How soon can I use it after paying?', 'Your card is issued automatically after payment and shows right on your order page. Add the Shortcut to your iPhone, paste the card to activate, and you\'re ready to go.'], ['When does the year start?', '365 days from the day you first activate — the clock doesn\'t run before that. One pass is for one person; your own iPhone and iPad both work.'], ['What quality do saves come in?', 'The badge on each platform tile is the best quality it saves at: 4K where it says 4K, up to 1080p where it says HD. If a post itself is lower quality, you get the best the post offers.'], ['Do I need an app?', 'No — the Shortcut does the saving. For the Live Photo effect, add the free LU Moment app.'], ['What if a platform changes and saving stops working?', 'We keep LU updated when platforms change, and updates are free. When a new version is out, swap it in as prompted and keep going — your pass validity isn\'t affected.']]
+    faq: [['How soon can I use it after paying?', 'Your card is issued automatically after payment and shows right on your order page. Add the Shortcut to your iPhone, paste the card to activate, and you\'re ready to go.'], ['When does the year start?', '365 days from the day you first activate — the clock doesn\'t run before that. One pass binds to one device; contact support to move it to a new device.'], ['What quality do saves come in?', 'The badge on each platform tile is the best quality it saves at: 4K where it says 4K, up to 1080p where it says HD. If a post itself is lower quality, you get the best the post offers.'], ['Do I need an app?', 'Yes — install the free LU Moment app first, then add the Shortcut and activate once.'], ['What if a platform changes and saving stops working?', 'We keep LU updated when platforms change, and updates are free. When a new version is out, swap it in as prompted and keep going — your pass validity isn\'t affected.']]
   }
 };
 const APP_ICON_IMG = 'data:image/webp;base64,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';
@@ -7026,7 +7105,7 @@ function mkFragments(lang) {
     + '<div class="promo-head-copy"><div class="promo-name">' + M.sisName + LU_MARK_SM + '</div>'
     + '<p class="promo-desc">' + M.sisDesc + '</p><div class="chips">' + M.sisChips.map(c => '<span class="chip">' + c + '</span>').join('') + '</div></div></div>'
     + '<ul class="sister-features">' + M.sisFeatures.map(f => '<li>' + f + '</li>').join('') + '</ul>'
-    + '<p class="sister-note">' + M.sisNote + '</p>'
+    + (M.sisNote ? '<p class="sister-note">' + M.sisNote + '</p>' : '')
     + '<div class="promo-foot"><p class="promo-terms">' + M.sisPriceNote + '</p><div class="promo-buy"><div class="promo-price"><span class="cur">¥</span>25.9<small> ' + M.per + '</small></div>'
     + '<a class="btn" href="https://lu-xhs-saver.onrender.com/buy">' + M.sisBtn + '</a></div></div></div>';
   return { nav, hero, modes, plats, platdata, how, phead, upgrade, news, sister, faq };
@@ -7871,14 +7950,21 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && u.pathname === '/') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(homePageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/platforms') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(platformsPageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/update') {
-      // 买家看到的更新页：内容来自后台「版本更新弹窗」设置，卖家改完即时生效
+      // ytfix54：只认 check/comments 下发的签名链接（30 分钟、绑卡+设备）；验不过一律通用过期页，
+      // 不展示安装链接、不说明失败原因。验过才展示后台「版本更新弹窗」里填的新版 iCloud 链接。
       normalizeData();
       const cfg = data.appConfig || { latestVer: 0, updateNote: '', updateUrl: '' };
       const esc = s => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-      const noteHtml = esc(cfg.updateNote).replace(/\n/g, '<br>');
-      const btn = cfg.updateUrl ? '<a class="btn blk" href="' + esc(cfg.updateUrl) + '">⬇️ 获取新版本</a>' : '';
-      const html = '<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>保存助手 · 版本更新</title><style>' + PAGE_STYLE + '</style></head><body><div class="wrap nw"><div class="card" style="margin-top:0"><img class="mascot" src="/assets/lu-sleep.jpg" alt="" onerror="this.remove()"><div class="badge"><i></i>版本更新</div><h1 class="heroT">📲 保存助手有新版本啦' + LU_MARK + '</h1><div class="brandsub">最新版本 v' + (cfg.latestVer || 0) + '</div><div class="note">' + (noteHtml || '本次更新优化了使用体验。') + '</div>' + btn + '<div class="tip">更新方法：点按钮添加新版，添加后把旧版删掉即可。<br>放心：更新后<b>不用重新激活、不用重新填卡</b>，直接用。</div></div></div></body></html>';
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(html);
+      const vt = verifyUpdateToken(u.searchParams.get('t'));
+      let inner;
+      if (!vt) {
+        inner = '<div class="badge"><i></i>版本更新</div><div class="note">链接已过期，请重新打开指令获取更新。</div>';
+      } else {
+        const btn = cfg.updateUrl ? '<a class="btn blk" href="' + esc(cfg.updateUrl) + '">⬇️ 获取新版本</a>' : '<div class="note">系统繁忙，请稍后再试</div>';
+        inner = '<div class="badge"><i></i>版本更新</div><h1 class="heroT">发现新版本：v' + (cfg.latestVer || vt.ver || 0) + '</h1><div class="note">更新教程：先删除旧版指令，再安装新版；名称保持「📥LU保存助手」不要改名。</div>' + btn;
+      }
+      const html = '<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>保存助手 · 版本更新</title><style>' + PAGE_STYLE + '</style></head><body><div class="wrap nw"><div class="card" style="margin-top:0"><img class="mascot" src="/assets/lu-sleep.jpg" alt="" onerror="this.remove()">' + inner + '</div></div></body></html>';
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }); return res.end(html);
     }
 
     // ===== 自建购买（v8.7）公开路由 =====
@@ -8001,22 +8087,20 @@ const server = http.createServer(async (req, res) => {
       const cIp = clientIpOf(req), cModel = typeof b.model === 'string' ? b.model : '', cOs = typeof b.os === 'string' ? b.os : '';
       if (!card) return json(res, 404, { ok: false, error: '卡密不存在，请检查后重试' });
       if (card.status === 'revoked') return json(res, 403, { ok: false, error: '该卡密已被作废，请联系卖家' });
+      // ytfix52：一卡一设备——设备号由 App 提供（稳定不变），服务器不再生成/轮换设备码
+      const reqDeviceId = String(b.deviceId || '').trim().slice(0, 128);
+      if (!reqDeviceId) return json(res, 400, { ok: false, error: '设备信息不完整，请重新打开指令再试' });
       if (!card.activatedAt) {
         card.activatedAt = new Date().toISOString();
         card.expiresAt = new Date(Date.now() + 365 * 86400000).toISOString();
-        // 设备码由服务器生成并回传，快捷指令只需把它存进本地卡密文件，下次带回来即可
-        card.deviceId = b.deviceId || genDeviceId();
-        // 轮换状态从零开始：无上一代码、轮换时钟从激活时刻起算、无疑似分享标记
+        card.deviceId = reqDeviceId;
         card.prevDeviceId = null; card.deviceRotatedAt = Date.now(); card.shareSuspect = false; card.lastCurrentIp = null;
       } else if (!card.deviceId) {
-        // 卖家在后台解绑后重新绑定新设备：只换设备码，激活时间/到期日保持不变
-        card.deviceId = b.deviceId || genDeviceId();
+        // 客服在后台解绑后重新绑定新设备：只换绑定设备，激活时间/到期日保持不变
+        card.deviceId = reqDeviceId;
         card.prevDeviceId = null; card.deviceRotatedAt = Date.now(); card.shareSuspect = false; card.lastCurrentIp = null;
-      } else if (b.deviceId && card.deviceId !== b.deviceId) {
-        return json(res, 403, { ok: false, error: '该卡密已绑定其他设备，一人一卡' });
-      } else if (!b.deviceId) {
-        // 防共享：已激活的卡只凭卡号不能再取回设备码，必须由卖家在后台解绑后才能重新激活
-        return json(res, 403, { ok: false, error: '该卡密已激活并绑定其他设备，如是本人换机/重装，请联系卖家解绑后重试' });
+      } else if (card.deviceId !== reqDeviceId && card.prevDeviceId !== reqDeviceId) {
+        return json(res, 403, { ok: false, error: '这张卡已绑定其他设备，换设备请联系客服' });
       }
       touchCardMeta(card, { ip: cIp, model: cModel, os: cOs });
       const v = validateCard(b, cIp); if (v.error) return json(res, v.code, { ok: false, error: v.error, expiresAt: v.expiresAt, daysLeft: v.daysLeft });
@@ -8030,26 +8114,11 @@ const server = http.createServer(async (req, res) => {
       const v = validateCard(b, cIp);
       if (v.error) return json(res, v.code, { ok: false, error: v.error, daysLeft: v.daysLeft ?? null, expiresAt: v.expiresAt ?? null });
       if (!v.card.activatedAt) return json(res, 403, { ok: false, error: '卡密尚未激活，请先激活' });
-      const out = { ok: true, expiresAt: v.card.expiresAt, daysLeft: daysLeftOf(v.card), latestVer: (data.appConfig && data.appConfig.latestVer) || 0, updateNote: (data.appConfig && data.appConfig.updateNote) || '', updateUrl: (data.appConfig && data.appConfig.updateUrl) || '', tier: normTier(v.card.tier), tierLabel: tierLabel(v.card.tier) };
-      // 设备码轮换（仅 check、仅出示当前码时）：距上次轮换满 24 小时就换新码，旧码降为上一代宽限码，
-      // 响应带 newDeviceId 让指令回写许可文件——转卖出去的固定副本最多活一天就作废。
-      // 宽限码自愈（validateCard 给了 healDeviceId）时也带 newDeviceId=当前码；其余情况不带这个字段，老版指令响应形状不变。
-      if (v.devMatch === 'current' && Date.now() - (v.card.deviceRotatedAt || 0) >= 24 * 3600000) {
-        v.card.prevDeviceId = v.card.deviceId;
-        v.card.deviceId = genDeviceId();
-        v.card.deviceRotatedAt = Date.now();
-        out.newDeviceId = v.card.deviceId;
-      } else if (v.healDeviceId) {
-        out.newDeviceId = v.healDeviceId;
-      }
-      // 附带「更新口令」：更新中心把 LU 的自动口令（30 分钟轮换）发布在共享 Redis 的 uc:update-code:lu-saver，
-      // 每次 check 都现读一次，指令把它显示在更新弹窗里给买家。读不到就不带这个字段，绝不影响验卡本身。
-      if (USE_REDIS) {
-        try {
-          const raw = await redisCmd(['GET', 'uc:update-code:lu-saver']);
-          if (raw) { const p = JSON.parse(raw); if (p && p.code) out.updateCode = String(p.code); }
-        } catch (e) { /* 口令只是附加信息，读失败就省略 */ }
-      }
+      const out = { ok: true, expiresAt: v.card.expiresAt, daysLeft: daysLeftOf(v.card), latestVer: (data.appConfig && data.appConfig.latestVer) || 0, updateNote: '', updateUrl: mintUpdateUrl(req, v.card, b.deviceId), tier: normTier(v.card.tier), tierLabel: tierLabel(v.card.tier) };
+      // ytfix52：设备码轮换退役——设备号由 App 稳定持有，服务器不再换码。
+      // 仅保留旧授权文件时代的宽限码自愈：出示上一代设备码时回 newDeviceId=当前绑定码，存量买家平滑迁移。
+      if (v.healDeviceId) out.newDeviceId = v.healDeviceId;
+      // ytfix54：updateUrl 已是签名更新链接（见 mintUpdateUrl），更新口令退役，不再下发 updateCode。
       touchCardMeta(v.card, { ip: cIp, model: cModel, os: cOs });
       recordUsage({ kind: 'check', card: v.card.key, deviceId: b.deviceId || v.card.deviceId, ok: true, ip: cIp, model: cModel, os: cOs });
       return json(res, 200, out);
@@ -8066,6 +8135,7 @@ const server = http.createServer(async (req, res) => {
       if (v.card) touchCardMeta(v.card, { ip: cIp, model: cModel, os: cOs });
       if (v.error) { recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: false, ms: Date.now() - parseT0, error: v.error }); return json(res, v.code, { ok: false, error: v.error, daysLeft: v.daysLeft ?? null }); }
       if (!v.card.activatedAt) { recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: false, ms: Date.now() - parseT0, error: '卡密尚未激活，请先激活' }); return json(res, 403, { ok: false, error: '卡密尚未激活，请先激活' }); }
+      if (!appGateOk(b)) { recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: false, ms: Date.now() - parseT0, error: 'appGate 验签未过' }); return json(res, 403, { ok: false, error: '请先安装 LU Moment 后再使用' }); }
       // 档位拦截：小红书拒绝优先（与 parseMedia 内一致）；再按卡档位判平台归属，越界直接拒绝，不调用任何解析通道（不花钱）
       const purl = purl0;
       if (/xiaohongshu\.com|xhslink\.com|xhslink\.cn|rednote\.com/i.test(purl)) { recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: 'xiaohongshu', ok: false, ms: Date.now() - parseT0, error: '暂不支持小红书链接' }); return json(res, 422, { ok: false, error: '暂不支持小红书链接' }); }
@@ -8129,6 +8199,7 @@ const server = http.createServer(async (req, res) => {
       if (v.card) touchCardMeta(v.card, { ip: cIp, model: cModel, os: cOs });
       if (v.error) { recordUsage({ kind: 'comments', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: false, ms: Date.now() - commentsT0, error: v.error }); return json(res, v.code, { ok: false, error: v.error, daysLeft: v.daysLeft ?? null }); }
       if (!v.card.activatedAt) { recordUsage({ kind: 'comments', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: false, ms: Date.now() - commentsT0, error: '卡密尚未激活，请先激活' }); return json(res, 403, { ok: false, error: '卡密尚未激活，请先激活' }); }
+      if (!appGateOk(b)) { recordUsage({ kind: 'comments', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: false, ms: Date.now() - commentsT0, error: 'appGate 验签未过' }); return json(res, 403, { ok: false, error: '请先安装 LU Moment 后再使用' }); }
       if (/xiaohongshu\.com|xhslink\.com|xhslink\.cn|rednote\.com/i.test(rawUrl)) { recordUsage({ kind: 'comments', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: 'xiaohongshu', ok: false, ms: Date.now() - commentsT0, error: '暂不支持小红书链接' }); return json(res, 422, { ok: false, error: '暂不支持小红书链接' }); }
       if (!inputUrl) { recordUsage({ kind: 'comments', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: false, ms: Date.now() - commentsT0, error: '链接格式不对' }); return json(res, 422, { ok: false, error: '链接格式不对，请粘贴完整的分享链接' }); }
       const ctier = normTier(v.card.tier);
@@ -8154,8 +8225,8 @@ const server = http.createServer(async (req, res) => {
           daysLeft: daysLeftOf(v.card),
           expiresAt: v.card.expiresAt,
           latestVer: (data.appConfig && data.appConfig.latestVer) || 0,
-          updateNote: (data.appConfig && data.appConfig.updateNote) || '',
-          updateUrl: (data.appConfig && data.appConfig.updateUrl) || '',
+          updateNote: '',
+          updateUrl: mintUpdateUrl(req, v.card, b.deviceId),
           tier: ctier,
           tierLabel: tierLabel(v.card.tier),
         };
@@ -8488,7 +8559,7 @@ const server = http.createServer(async (req, res) => {
         normalizeData();
         if (req.method === 'GET') return json(res, 200, { ok: true, config: data.appConfig });
         if (req.method === 'POST') {
-          data.appConfig = { latestVer: Math.max(0, parseInt(b.latestVer) || 0), updateNote: String(b.updateNote || '').slice(0, 1000), updateUrl: String(b.updateUrl || '').slice(0, 500), saverPlanExpiry: b.saverPlanExpiry === undefined ? (data.appConfig.saverPlanExpiry || '') : (/^\d{4}-\d{2}-\d{2}$/.test(String(b.saverPlanExpiry || '')) ? String(b.saverPlanExpiry) : ''), monthlyPaidBudgetYuan: (typeof b.monthlyPaidBudgetYuan === 'number' && Number.isFinite(b.monthlyPaidBudgetYuan) && b.monthlyPaidBudgetYuan >= 0) ? b.monthlyPaidBudgetYuan : (typeof data.appConfig.monthlyPaidBudgetYuan === 'number' ? data.appConfig.monthlyPaidBudgetYuan : 1), dailyCap: (typeof b.dailyCap === 'number' && Number.isFinite(b.dailyCap) && b.dailyCap >= 0) ? Math.floor(b.dailyCap) : (typeof data.appConfig.dailyCap === 'number' ? data.appConfig.dailyCap : 200) };
+          data.appConfig = { latestVer: Math.max(0, parseInt(b.latestVer) || 0), updateNote: String(b.updateNote || '').slice(0, 1000), updateUrl: String(b.updateUrl || '').slice(0, 500), saverPlanExpiry: b.saverPlanExpiry === undefined ? (data.appConfig.saverPlanExpiry || '') : (/^\d{4}-\d{2}-\d{2}$/.test(String(b.saverPlanExpiry || '')) ? String(b.saverPlanExpiry) : ''), monthlyPaidBudgetYuan: (typeof b.monthlyPaidBudgetYuan === 'number' && Number.isFinite(b.monthlyPaidBudgetYuan) && b.monthlyPaidBudgetYuan >= 0) ? b.monthlyPaidBudgetYuan : (typeof data.appConfig.monthlyPaidBudgetYuan === 'number' ? data.appConfig.monthlyPaidBudgetYuan : 1), dailyCap: (typeof b.dailyCap === 'number' && Number.isFinite(b.dailyCap) && b.dailyCap >= 0) ? Math.floor(b.dailyCap) : (typeof data.appConfig.dailyCap === 'number' ? data.appConfig.dailyCap : 200), appGate: b.appGate !== undefined ? !!b.appGate : !!data.appConfig.appGate };
           saveData(data);
           return json(res, 200, { ok: true, config: data.appConfig });
         }
