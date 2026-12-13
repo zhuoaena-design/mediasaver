@@ -108,7 +108,7 @@ function parseCacheKey(rawUrl, farmat, platId) {
   // farmat 归一：YouTube 与 parseMediaCore 的 fNorm 同名单；其他平台小写原文
   let f = String(farmat || '').toLowerCase().trim();
   if (platId === 'youtube') f = ['144', '240', '360', '480', '720', '1080', '1440', '2160', 'mp3'].includes(f) ? f : '1080';
-  return 'mediasaver:parsecache:v7:' + crypto.createHash('sha256').update(u + '|' + f).digest('hex');
+  return 'mediasaver:parsecache:v8:' + crypto.createHash('sha256').update(u + '|' + f).digest('hex');
 }
 
 // 从一条媒体地址抽过期信息：{ exp: epoch 秒 | null, signed: 是否带签名/会过期 }
@@ -1167,7 +1167,7 @@ async function parseCacheEntryCount() {
     try {
       let cursor = '0', n = 0, rounds = 0;
       do {
-        const r = await redisCmd(['SCAN', cursor, 'MATCH', 'mediasaver:parsecache:v7:*', 'COUNT', '500']);
+        const r = await redisCmd(['SCAN', cursor, 'MATCH', 'mediasaver:parsecache:v8:*', 'COUNT', '500']);
         if (!Array.isArray(r)) break;
         cursor = String(r[0]); n += Array.isArray(r[1]) ? r[1].length : 0; rounds++;
       } while (cursor !== '0' && rounds < 40);
@@ -2348,7 +2348,7 @@ function makeText(parts, url) {
   const title = capStr(toPlain(parts.title), 500);
   const body = capStr(parts.bodyIsHtml ? htmlToText(parts.body) : toPlain(parts.body), 50000);
   if (!title && !body) return null;
-  return { title, body, author: capStr(toPlain(parts.author), 200), url: String(url || ''), platform: platformOf(url).id };
+  return { title, body, author: capStr(toPlain(parts.author), 200), url: String(url || ''), platform: platformOf(url).id, platformCn: platformOf(url).name };
 }
 
 // 在详情数据里按候选字段名找第一个非空字符串（复用 deepFind 的递归查找）
@@ -4980,6 +4980,40 @@ function deepFindUrl(node, depth) {
   return fb;
 }
 
+
+// ytfix62: TikTok封面大图——TikHub/Saver载荷封面常是shrink-aq:360签名小图(实测360x640 HEIC,改档403签名绑定);
+// 网页HTML内嵌JSON的video.cover/originCover是origin.image大图(3样本实测1080x1920/1186x1701/608x1080)。免费抓页,失败保留原封面。
+async function tiktokPageCover(url) {
+  try {
+    const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 8000);
+    const r = await fetch(url, { redirect: 'follow', signal: ctl.signal, headers: { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36', 'Accept-Language': 'en-US,en;q=0.9' } });
+    clearTimeout(to);
+    if (!r.ok) return '';
+    const html = await r.text();
+    const field = k => { const m = html.match(new RegExp('"' + k + '":"([^"]+)"')); if (!m) return ''; try { return JSON.parse('"' + m[1] + '"'); } catch { return m[1].replace(/\\u002F/g, '/'); } };
+    const cover = field('cover'), dyn = field('dynamicCover'), origin = field('originCover');
+    // cover带dmt-logo水印档时改用dynamicCover的origin档(实测同尺寸无logo);dynamic可能是动图webp,仅在cover带logo时用
+    if (cover && /dmt-logo/i.test(cover) && dyn && /origin\.image/i.test(dyn)) return dyn;
+    if (cover && /origin\.image/i.test(cover)) return cover;
+    return origin || cover || '';
+  } catch { return ''; }
+}
+async function upgradeTikTokCover(result, url) {
+  try {
+    if (!result || !Array.isArray(result.media) || !result.media.some(x => x.type === 'video')) return result;
+    const idx = result.media.findIndex(x => x.role === 'cover');
+    const cur = idx >= 0 ? result.media[idx].url : '';
+    if (cur && /origin\.image/i.test(cur)) return result; // 已是大图档
+    const big = await tiktokPageCover(url);
+    if (big && big !== cur) {
+      if (idx >= 0) result.media[idx] = { ...result.media[idx], url: big };
+      else result.media.push({ url: big, type: 'image', role: 'cover' });
+      console.log('[parse] tiktok cover upgraded via page');
+    }
+  } catch {}
+  return result;
+}
+
 // ---- TikTok（备用）：app v3 按分享链接取作品详情（aweme 结构，与抖音同系）----
 async function parseTikTokViaTikHub(url) {
   const data = await tikhub('/api/v1/tiktok/app/v3/fetch_one_video_by_share_url?share_url=' + encodeURIComponent(url));
@@ -6423,11 +6457,11 @@ async function parseMediaCore(url, farmat) {
           const r2 = await tryBig3();
           if (mediaHasLadder(r2.media) || mediaTopShort(r2.media) > mediaTopShort(r.media)) {
             console.log('[parse] tiktok tikhub ladder wins top=' + mediaTopShort(r2.media));
-            return r2;
+            return await upgradeTikTokCover(r2, url);
           }
         } catch (e) { big3Msg = e.message || ''; console.log('[parse] tiktok tikhub gate FAIL, keep saver', big3Msg); }
       }
-      return r;
+      return /tiktok\.com/i.test(url) ? await upgradeTikTokCover(r, url) : r;
     }
     catch (e) { recordFail(e); console.log('[parse] via=' + via + ' FAIL', e.message || ''); }
   }
@@ -8134,6 +8168,7 @@ const server = http.createServer(async (req, res) => {
       // ytfix52：一卡一设备——设备号由 App 提供（稳定不变），服务器不再生成/轮换设备码
       const reqDeviceId = String(b.deviceId || '').trim().slice(0, 128);
       if (!reqDeviceId) return json(res, 400, { ok: false, error: '设备信息不完整，请重新打开指令再试' });
+      const firstActivation = !card.activatedAt;
       if (!card.activatedAt) {
         card.activatedAt = new Date().toISOString();
         card.expiresAt = new Date(Date.now() + 365 * 86400000).toISOString();
@@ -8150,7 +8185,7 @@ const server = http.createServer(async (req, res) => {
       const v = validateCard(b, cIp); if (v.error) return json(res, v.code, { ok: false, error: v.error, expiresAt: v.expiresAt, daysLeft: v.daysLeft });
       saveData(data);
       recordUsage({ kind: 'activate', card: card.key, deviceId: card.deviceId, ok: true, ip: cIp, model: cModel, os: cOs });
-      return json(res, 200, { ok: true, deviceId: card.deviceId, activatedAt: card.activatedAt, expiresAt: card.expiresAt, daysLeft: daysLeftOf(card), message: `激活成功，年卡剩余 ${daysLeftOf(card)} 天` });
+      return json(res, 200, { ok: true, deviceId: card.deviceId, activatedAt: card.activatedAt, expiresAt: card.expiresAt, daysLeft: daysLeftOf(card), firstActivation, message: `激活成功，年卡剩余 ${daysLeftOf(card)} 天` });
     }
     if (req.method === 'POST' && u.pathname === '/api/check') {
       const b = await readBody(req);
