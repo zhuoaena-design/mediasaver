@@ -8185,7 +8185,7 @@ const server = http.createServer(async (req, res) => {
       const v = validateCard(b, cIp); if (v.error) return json(res, v.code, { ok: false, error: v.error, expiresAt: v.expiresAt, daysLeft: v.daysLeft });
       saveData(data);
       recordUsage({ kind: 'activate', card: card.key, deviceId: card.deviceId, ok: true, ip: cIp, model: cModel, os: cOs });
-      return json(res, 200, { ok: true, deviceId: card.deviceId, activatedAt: card.activatedAt, expiresAt: card.expiresAt, daysLeft: daysLeftOf(card), firstActivation, message: `激活成功，年卡剩余 ${daysLeftOf(card)} 天` });
+      return json(res, 200, { ok: true, deviceId: card.deviceId, activatedAt: card.activatedAt, expiresAt: card.expiresAt, daysLeft: daysLeftOf(card), firstActivation: firstActivation ? 1 : 0, message: `激活成功，年卡剩余 ${daysLeftOf(card)} 天` });
     }
     if (req.method === 'POST' && u.pathname === '/api/check') {
       const b = await readBody(req);
