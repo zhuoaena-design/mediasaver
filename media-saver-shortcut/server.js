@@ -108,7 +108,7 @@ function parseCacheKey(rawUrl, farmat, platId) {
   // farmat 归一：YouTube 与 parseMediaCore 的 fNorm 同名单；其他平台小写原文
   let f = String(farmat || '').toLowerCase().trim();
   if (platId === 'youtube') f = ['144', '240', '360', '480', '720', '1080', '1440', '2160', 'mp3'].includes(f) ? f : '1080';
-  return 'mediasaver:parsecache:v4:' + crypto.createHash('sha256').update(u + '|' + f).digest('hex');
+  return 'mediasaver:parsecache:v7:' + crypto.createHash('sha256').update(u + '|' + f).digest('hex');
 }
 
 // 从一条媒体地址抽过期信息：{ exp: epoch 秒 | null, signed: 是否带签名/会过期 }
@@ -1167,7 +1167,7 @@ async function parseCacheEntryCount() {
     try {
       let cursor = '0', n = 0, rounds = 0;
       do {
-        const r = await redisCmd(['SCAN', cursor, 'MATCH', 'mediasaver:parsecache:v4:*', 'COUNT', '500']);
+        const r = await redisCmd(['SCAN', cursor, 'MATCH', 'mediasaver:parsecache:v7:*', 'COUNT', '500']);
         if (!Array.isArray(r)) break;
         cursor = String(r[0]); n += Array.isArray(r[1]) ? r[1].length : 0; rounds++;
       } while (cursor !== '0' && rounds < 40);
@@ -1502,15 +1502,7 @@ async function youtubeAllInOneFallback(url, f) {
     let cover = null;
     const vid = (String(url).match(/(?:v=|youtu\.be\/|shorts\/|embed\/|live\/)([\w-]{6,})/) || [])[1];
     if (vid) {
-      for (const q of ['maxresdefault', 'hqdefault']) {
-        try {
-          const cu = `https://i.ytimg.com/vi/${vid}/${q}.jpg`;
-          const cr = await fetch(cu, { headers: { 'User-Agent': 'Mozilla/5.0' } });
-          if (!cr.ok) continue;
-          const buf = Buffer.from(await cr.arrayBuffer());
-          if (buf.length > 8000) { cover = cu; break; }
-        } catch {}
-      }
+      cover = await ytBestCover(vid);
     }
     const th = cover || (typeof d.thumb === 'string' ? d.thumb : null);
     if (th && /^https?:\/\//i.test(th) && !out.find(m => m.url === th)) out.push({ url: th, type: 'image', role: 'cover' });
@@ -1706,15 +1698,7 @@ async function parseYouTubeViaInnertube(url, tier) {
   const t = ytProxySign({ videoId: vid, vItag: pick.video.itag, aItag: pick.audio.itag, v: pick.video.url, a: pick.audio.url });
   const out = [{ url: SITE_BASE + '/api/yt-proxy?t=' + t, type: 'video' }];
   // 封面与既有 YouTube 通道同规则：官方最高清封面优先（maxresdefault），占位小图按大小排除，再退 hqdefault
-  for (const q of ['maxresdefault', 'hqdefault']) {
-    try {
-      const cu = `https://i.ytimg.com/vi/${vid}/${q}.jpg`;
-      const cr = await fetch(cu, { headers: { 'User-Agent': 'Mozilla/5.0' } });
-      if (!cr.ok) continue;
-      const buf = Buffer.from(await cr.arrayBuffer());
-      if (buf.length > 8000) { out.push({ url: cu, type: 'image', role: 'cover' }); break; }
-    } catch {}
-  }
+  { const cu = await ytBestCover(vid); if (cu) out.push({ url: cu, type: 'image', role: 'cover' }); }
   console.log('[yt] innertube tier=' + tier + ' pick v=itag' + pick.video.itag + ' ' + pick.video.width + 'x' + pick.video.height + ' a=itag' + pick.audio.itag);
   const vd = d.videoDetails || {};
   return { media: out, text: makeText({ title: typeof vd.title === 'string' ? vd.title : '', author: typeof vd.author === 'string' ? vd.author : '' }, url) };
@@ -1986,15 +1970,7 @@ async function parseYouTubeViaTikHubAdaptive(url, tier) {
   const t = ytProxySign({ videoId: vid, vItag: resolved.v.src.itag, aItag: resolved.a.src.itag, v: resolved.v.url, a: resolved.a.url, src: 'tikhub' });
   const out = [{ url: SITE_BASE + '/api/yt-proxy?t=' + t, type: 'video' }];
   // 封面与 Innertube 入口同规则：官方最高清封面优先（maxresdefault），占位小图按大小排除，再退 hqdefault
-  for (const q of ['maxresdefault', 'hqdefault']) {
-    try {
-      const cu = `https://i.ytimg.com/vi/${vid}/${q}.jpg`;
-      const cr = await fetch(cu, { headers: { 'User-Agent': 'Mozilla/5.0' } });
-      if (!cr.ok) continue;
-      const buf = Buffer.from(await cr.arrayBuffer());
-      if (buf.length > 8000) { out.push({ url: cu, type: 'image', role: 'cover' }); break; }
-    } catch {}
-  }
+  { const cu = await ytBestCover(vid); if (cu) out.push({ url: cu, type: 'image', role: 'cover' }); }
   console.log('[yt-tikhub] tier=' + tier + ' pick v=itag' + resolved.v.src.itag + ' ' + resolved.v.src.width + 'x' + resolved.v.src.height + ' a=itag' + resolved.a.src.itag);
   const text = makeText({ title: strFieldDeep(usable.data, ['title']), author: strFieldDeep(usable.data, ['author', 'channel_name', 'ownerChannelName']) }, url);
   return { media: out, text };
@@ -2134,16 +2110,7 @@ async function parseViaSaver(url, farmat) {
       let cover = null;
       const vid = (String(url).match(/(?:v=|youtu\.be\/|shorts\/|embed\/|live\/)([\w-]{6,})/) || [])[1];
       if (vid) {
-        for (const q of ['maxresdefault', 'hqdefault']) {
-          try {
-            const cu = `https://i.ytimg.com/vi/${vid}/${q}.jpg`;
-            const cr = await fetch(cu, { headers: { 'User-Agent': 'Mozilla/5.0' } });
-            if (!cr.ok) continue;
-            const buf = Buffer.from(await cr.arrayBuffer());
-            // 无高清封面时官方会返回 120×90 的占位小图（约 1-2KB），用大小排除
-            if (buf.length > 8000) { cover = cu; break; }
-          } catch {}
-        }
+        cover = await ytBestCover(vid);
       }
       const th = cover || d.thumb || d.thumbnail || (Array.isArray(d.thumbnails) ? (d.thumbnails[0] && (d.thumbnails[0].url || d.thumbnails[0])) : null);
       if (typeof th === 'string' && /^https?:\/\//i.test(th) && !out.find(m => m.url === th)) out.push({ url: th, type: 'image', role: 'cover' });
@@ -2219,6 +2186,21 @@ async function parseViaSaver(url, farmat) {
     }
   }
   if (!media.length || isCoverOnly(media)) throw new Error('付费解析通道没有返回媒体');
+  // ytfix60: Saver通用通道补封面（Pinterest/Snapchat实测无cover项，保存封面菜单无图可存）
+  if (media.some(m => m.type === 'video') && !media.some(m => m.role === 'cover')) {
+    let th = null;
+    for (const src of [d, d.data, d.result]) {
+      if (!src || typeof src !== 'object' || th) continue;
+      if (typeof src.thumb === 'string') th = src.thumb;
+      else if (typeof src.thumbnail === 'string') th = src.thumbnail;
+      else if (typeof src.cover === 'string') th = src.cover;
+      else if (Array.isArray(src.thumbnails) && src.thumbnails.length) {
+        const ts = src.thumbnails.map(t => (t && typeof t === 'object') ? { u: t.url, a: (Number(t.width)||0)*(Number(t.height)||0) } : { u: t, a: 0 }).filter(t => typeof t.u === 'string');
+        ts.sort((a,b) => b.a - a.a); if (ts.length) th = ts[0].u;
+      }
+    }
+    if (th && /^https?:\/\//i.test(th) && !media.find(m => m.url === th)) media.push({ url: th, type: 'image', role: 'cover' });
+  }
   // 正文（尽力而为）：all-in-one 顶层或 data/result 里的标题/描述/文案/作者字段，带了就一并返回
   // 覆盖 Instagram/TikTok/Facebook/X/Threads 与新增的 Pinterest（title+description）/Vimeo（title+description）/Twitch（title）/Likee（desc）/Snapchat（title）
   let st = null;
@@ -2350,6 +2332,17 @@ function capStr(s, n) {
 
 // 组装 text 字段：title/body 都为空（纯媒体帖）时返回 null，调用方就不带 text。
 // parts.bodyIsHtml 为真时 body 按 HTML 转纯文本处理（微博/知乎/公众号/头条文章的正文）。
+// ytfix61: YT封面实测(4样本) maxres/hq720同为1280x720上限,无更大档;hq720偶有更大字节(aqz 179KB vs108KB)
+// 两档都探取字节大者,占位小图<=8KB排除,无720档退hqdefault
+async function ytBestCover(vid){
+  let best=null,bestLen=8000;
+  for(const q of ['maxresdefault','hq720']){
+    try{const cu=`https://i.ytimg.com/vi/${vid}/${q}.jpg`;const cr=await fetch(cu,{headers:{'User-Agent':'Mozilla/5.0'}});if(!cr.ok)continue;const buf=Buffer.from(await cr.arrayBuffer());if(buf.length>bestLen){best=cu;bestLen=buf.length;}}catch{}
+  }
+  if(best)return best;
+  try{const cu=`https://i.ytimg.com/vi/${vid}/hqdefault.jpg`;const cr=await fetch(cu,{headers:{'User-Agent':'Mozilla/5.0'}});if(cr.ok){const buf=Buffer.from(await cr.arrayBuffer());if(buf.length>8000)return cu;}}catch{}
+  return null;
+}
 function makeText(parts, url) {
   if (!parts) return null;
   const title = capStr(toPlain(parts.title), 500);
@@ -3522,7 +3515,9 @@ async function parseBilibili(url) {
   // 封面：有视频时作封面附带；没有视频时也要单独返回——旧版"没视频就整条扔掉"会连带把
   // TikHub 的标题/简介/作者一起丢了（上层改走网页 OG 兜底，作者永远是空的，2026-12-07 实测确认）
   if (dd.pic || dd.cover) {
-    const cov = dd.pic || dd.cover;
+    // ytfix61: B站封面实测(2样本)无后缀即原图1200x675;@1920w等后缀同尺寸重压缩更小(150->99KB),@.webp更小
+    // 去掉@规格后缀取原图字节,http升https;作者原图更大时原图自动更大(曾测4065x2541)
+    const cov = String(dd.pic || dd.cover).replace(/^http:/i,'https:').split('@')[0];
     if (!out.find(x => x.url === cov)) out.push({ url: cov, type: 'image', role: 'cover' });
   }
   // 作者：v3 载荷的 owner 嵌套位置不稳定（实测 dd.owner.name 取不到、作者为空），多条路径防御式取
@@ -3578,7 +3573,7 @@ function weiboPlaybackRends(mediaInfo) {
 //（2026-12-11 复盘实测：白鹿 18 图帖服务器给 1080×1440 HEIC 91KB，真原图 /large/ 为
 // 3000×4000 JPEG 1.9MB）。已知规格段一律改写到 /large/；万一某图 /large/ 不存在，
 // img-proxy 上游失败时自动降级 mw1024→orh1080 兜底（见 handleImgProxy），不会存到坏图。
-const SINAIMG_SPEC_RE = /\/(orh1080|orj1080|orj480|mw\d+|bmiddle|thumbnail|small|square)\//i;
+const SINAIMG_SPEC_RE = /\/(or[hj]?\d+|mw\d+|osize|bmiddle|thumbnail|thumb\d*|small|square|crop\.[^/]+)\//i; // ytfix59: 补 or360/or180 等漏网规格（diag 实测载荷形态）
 function weiboLargestUrl(u) {
   if (typeof u !== 'string' || !/(^|\.)sinaimg\.cn/i.test(u)) return u;
   return u.replace(SINAIMG_SPEC_RE, '/large/');
@@ -3651,10 +3646,30 @@ function extractWeibo(data, out) {
       }
       out.unshift(item);
       // 视频封面（page_pic）：有视频时附带并标 role=cover
+      // ytfix59 封面候选全扫：page_pic 首处可能是小规格；同 pic_id 的
+      // pic_info.pic_big / big_pic_info.pic_big 一并收集，按规格档评分取最大，
+      // 再统一升 /large/（img-proxy 降级链兜底）。非 sinaimg 形态原样保留。
+      const covCands = [];
       const pp = deepFind(data, 'page_pic');
-      // 封面升规格（ytfix29 orj480→mw1024；ytfix35 一步到真原图 /large/，与正文图同规则，
-      // img-proxy 降级链兜底）。非 sinaimg 规格形态原样保留。
-      const ppBig = (typeof pp === 'string') ? weiboLargestUrl(pp) : pp;
+      if (typeof pp === 'string') covCands.push(pp);
+      const scanCov = (n, d) => {
+        if (!n || d > 6) return;
+        if (Array.isArray(n)) { n.forEach(x => scanCov(x, d + 1)); return; }
+        if (typeof n === 'object') for (const [k, v] of Object.entries(n)) {
+          if ((k === 'pic_big' || k === 'page_pic') && v && typeof v === 'object' && typeof v.url === 'string') covCands.push(v.url);
+          else scanCov(v, d + 1);
+        }
+      };
+      scanCov(data, 0);
+      const specScore = u => {
+        const m = String(u).match(/\/(large|or[hj]?(\d+)|mw(\d+)|osize|bmiddle|thumbnail|small|square)\//i);
+        if (!m) return 1;
+        if (/large|osize/i.test(m[1])) return 1e9;
+        const n = parseInt(m[2] || m[3] || '0', 10);
+        return n ? n * n : 100;
+      };
+      covCands.sort((a, b) => specScore(b) - specScore(a));
+      const ppBig = covCands.length ? weiboLargestUrl(covCands[0]) : null;
       if (typeof ppBig === 'string' && isImageUrl(ppBig) && !out.find(x => x.url === ppBig)) out.push({ url: ppBig, type: 'image', role: 'cover' });
     }
   }
@@ -3884,12 +3899,19 @@ function extractByteDance(data, out) {
     }
   }
   if (out.some(m => m.type === 'video')) {
-    let cu = null;
-    const poster = deepFind(data, 'poster_url');
-    if (typeof poster === 'string') cu = poster;
-    if (!cu) { const li = deepFind(data, 'detail_video_large_image'); if (li) cu = typeof li === 'string' ? li : (li.url || firstUrlListEntry(li.url_list)); }
-    if (!cu) { const ci = deepFind(data, 'cover_image'); if (ci) cu = typeof ci === 'string' ? ci : (ci.url || firstUrlListEntry(ci.url_list)); }
-    if (!cu) { const cv = deepFind(data, 'cover'); if (typeof cv === 'string') cu = cv; else if (cv && typeof cv === 'object') cu = cv.url || firstUrlListEntry(cv.url_list); }
+    // ytfix60: 西瓜封面全候选按档评分取最大（实测首处648x864）
+    let cu = null, cuSc = -1;
+    const covScoreX = u => /noop/i.test(u) ? 1e9 : (/tplv-[a-z-]*?(\d+)p/i.test(u) ? (+u.match(/tplv-[a-z-]*?(\d+)p/i)[1]) * 1000 : (/resize/i.test(u) ? 1 : 5e5));
+    const considerCov = v => {
+      if (!v) return;
+      if (typeof v === 'string') { const sc = covScoreX(v); if (/^https?:\/\//i.test(v) && sc > cuSc) { cuSc = sc; cu = v; } return; }
+      if (typeof v === 'object') {
+        const area = (Number(v.width) || 0) * (Number(v.height) || 0);
+        const list = Array.isArray(v.url_list) ? v.url_list : (v.url ? [v.url] : []);
+        for (const x of list) { if (typeof x !== 'string' || !/^https?:\/\//i.test(x)) continue; const sc = covScoreX(x) + Math.min(area, 4e6) / 1e4; if (sc > cuSc) { cuSc = sc; cu = x; } }
+      }
+    };
+    for (const k of ['poster_url','detail_video_large_image','cover_image','origin_cover','cover','dynamic_cover','animated_cover','poster']) considerCov(deepFind(data, k));
     if (cu && /^https?:\/\//i.test(cu) && !out.find(m => m.url === cu)) out.push({ url: cu, type: 'image', role: 'cover' });
   }
 }
@@ -4989,7 +5011,14 @@ async function parseTikTokViaTikHub(url) {
           const vars = variantsFromRends(s);
           if (vars) item.variants = vars;
           out.push(item);
-          const cover = firstUrl(v.origin_cover && v.origin_cover.url_list) || firstUrl(v.cover && v.cover.url_list) || firstUrl(v.dynamic_cover && v.dynamic_cover.url_list);
+          // ytfix60: TikTok封面同抖音按档评分取最大（实测首条360x640 HEIC小图）
+          const covScore60 = u => /noop/i.test(u) ? 1e9 : (/tplv-[a-z-]*?(\d+)p/i.test(u) ? (+u.match(/tplv-[a-z-]*?(\d+)p/i)[1]) * 1000 : (/resize/i.test(u) ? 1 : 5e5));
+          let cover = null, coverSc = -1;
+          for (const cov of [v.origin_cover, v.cover, v.dynamic_cover, v.animated_cover]) {
+            const list = cov && Array.isArray(cov.url_list) ? cov.url_list : [];
+            const area = (Number(cov && cov.width) || 0) * (Number(cov && cov.height) || 0);
+            for (const x of list) { if (typeof x !== 'string' || !/^https?:\/\//i.test(x)) continue; const sc = covScore60(x) + Math.min(area, 4e6) / 1e4; if (sc > coverSc) { coverSc = sc; cover = x; } }
+          }
           if (cover && cover !== playUrl) out.push({ url: cover, type: 'image', role: 'cover' });
         }
       }
@@ -5714,15 +5743,7 @@ async function parseYouTubeViaTikHub(url, farmat) {
   const out = [{ url: streamUrl, type: 'video' }];
   // 封面与付费通道同规则：官方最高清封面优先（maxresdefault，占位小图按大小排除），再退 hqdefault
   if (vid) {
-    for (const qq of ['maxresdefault', 'hqdefault']) {
-      try {
-        const cu = `https://i.ytimg.com/vi/${vid}/${qq}.jpg`;
-        const cr = await fetch(cu, { headers: { 'User-Agent': 'Mozilla/5.0' } });
-        if (!cr.ok) continue;
-        const buf = Buffer.from(await cr.arrayBuffer());
-        if (buf.length > 8000) { out.push({ url: cu, type: 'image', role: 'cover' }); break; }
-      } catch {}
-    }
+    { const cu = await ytBestCover(vid); if (cu) out.push({ url: cu, type: 'image', role: 'cover' }); }
   }
   const text = makeText({ title: strFieldDeep(data, ['title']), author: strFieldDeep(data, ['author', 'channel_name', 'ownerChannelName']) }, url);
   return { media: out, text };
