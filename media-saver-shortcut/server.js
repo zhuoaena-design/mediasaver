@@ -108,7 +108,7 @@ function parseCacheKey(rawUrl, farmat, platId) {
   // farmat 归一：YouTube 与 parseMediaCore 的 fNorm 同名单；其他平台小写原文
   let f = String(farmat || '').toLowerCase().trim();
   if (platId === 'youtube') f = ['144', '240', '360', '480', '720', '1080', '1440', '2160', 'mp3'].includes(f) ? f : '1080';
-  return 'mediasaver:parsecache:v3:' + crypto.createHash('sha256').update(u + '|' + f).digest('hex');
+  return 'mediasaver:parsecache:v4:' + crypto.createHash('sha256').update(u + '|' + f).digest('hex');
 }
 
 // 从一条媒体地址抽过期信息：{ exp: epoch 秒 | null, signed: 是否带签名/会过期 }
@@ -1167,7 +1167,7 @@ async function parseCacheEntryCount() {
     try {
       let cursor = '0', n = 0, rounds = 0;
       do {
-        const r = await redisCmd(['SCAN', cursor, 'MATCH', 'mediasaver:parsecache:v3:*', 'COUNT', '500']);
+        const r = await redisCmd(['SCAN', cursor, 'MATCH', 'mediasaver:parsecache:v4:*', 'COUNT', '500']);
         if (!Array.isArray(r)) break;
         cursor = String(r[0]); n += Array.isArray(r[1]) ? r[1].length : 0; rounds++;
       } while (cursor !== '0' && rounds < 40);
@@ -3038,11 +3038,19 @@ function extractDouyin(data) {
     // 视频封面：有视频时附带并标 role=cover（与 B站/西瓜行为一致），供指令单独存封面；图文帖同样取它作封面（即首图）
     // 封面优先 origin_cover 原图（ytfix29）：旧顺序先取 cover 是 440×330 的 resize 裁切图；
     // origin_cover 缺失时回落 cover/dynamic_cover，行为与旧版一致。url_list 里避开带 resize 的裁切档。
-    const cov = aw.video.origin_cover || aw.video.cover || aw.video.dynamic_cover;
-    const cu = cov && Array.isArray(cov.url_list)
-      ? (cov.url_list.find(x => typeof x === 'string' && /^https?:\/\//i.test(x) && !/resize/i.test(x))
-        || cov.url_list.find(x => typeof x === 'string' && /^https?:\/\//i.test(x)))
-      : null;
+    // ytfix58: origin_cover.url_list 首条常是 tplv-dy-360p 签名小图（实测360×639，改后缀403签名失效）；
+    // 扫 origin/cover/dynamic/animated 全部 url_list，按处理档评分取最大（noop>1080p>720p>360p，resize垫底）
+    const covScore = u => /noop/i.test(u) ? 1e9 : (/tplv-dy-(\d+)p/i.test(u) ? (+u.match(/tplv-dy-(\d+)p/i)[1]) * 1000 : (/resize/i.test(u) ? 1 : 5e5));
+    let cu = null, cuScore = -1;
+    for (const cov of [aw.video.origin_cover, aw.video.cover, aw.video.dynamic_cover, aw.video.animated_cover]) {
+      const list = cov && Array.isArray(cov.url_list) ? cov.url_list : [];
+      const area = (Number(cov && cov.width) || 0) * (Number(cov && cov.height) || 0);
+      for (const x of list) {
+        if (typeof x !== 'string' || !/^https?:\/\//i.test(x)) continue;
+        const sc = covScore(x) + Math.min(area, 4e6) / 1e4;
+        if (sc > cuScore) { cuScore = sc; cu = x; }
+      }
+    }
     if (cu && !out.find(x => x.url === cu)) out.push({ url: cu, type: 'image', role: 'cover' });
   }
   if (Array.isArray(aw.images)) {
@@ -3303,16 +3311,30 @@ function extractKuaishou(data) {
     // 地址可能无扩展名），但排除视频文件地址，避免把视频本体误标成封面。
     const covOk = u => typeof u === 'string' && /^https?:\/\//i.test(u) && !isVideoUrl(u);
     // ytfix30：coverUrls 若带尺寸且有大于 360×640 的档，取最大档（旧逻辑恒取首个小图）
-    for (const k of ['coverUrls', 'cover_urls']) {
-      const v = deepFind(data, k);
-      if (!Array.isArray(v)) continue;
-      let best = null, bestArea = 360 * 640;
-      for (const e of v) {
-        if (!e || typeof e !== 'object' || !covOk(e.url)) continue;
-        const area = (Number(e.width) || 0) * (Number(e.height) || 0);
-        if (area > bestArea) { bestArea = area; best = e.url; }
-      }
-      if (best) { cov = best; break; }
+    // ytfix58: 递归扫全部 cover 字段（app载荷 coverUrls/webpCoverUrl/cover_url 等多处并存，
+    // deepFind 只取首处常是360×640小图）；带尺寸取面积最大，无尺寸作兜底候选
+    {
+      let best = null, bestArea = 0, fallback = null;
+      const seen = new Set();
+      const walk = (o, depth) => {
+        if (!o || typeof o !== 'object' || depth > 8 || seen.has(o)) return;
+        seen.add(o);
+        for (const [k, v] of Object.entries(o)) {
+          if (/cover|poster|thumbnail/i.test(k)) {
+            const entries = Array.isArray(v) ? v : [v];
+            for (const e of entries) {
+              const u = typeof e === 'string' ? e : (e && e.url);
+              if (!covOk(u)) continue;
+              const area = e && typeof e === 'object' ? (Number(e.width) || 0) * (Number(e.height) || 0) : 0;
+              if (area > bestArea) { bestArea = area; best = u; }
+              else if (!fallback) fallback = u;
+            }
+          }
+          walk(v, depth + 1);
+        }
+      };
+      walk(data, 0);
+      cov = best || fallback;
     }
     for (const k of cov ? [] : ['coverUrl', 'cover_url', 'coverURL', 'coverUrls', 'cover_urls', 'poster_url', 'poster', 'coverImage', 'cover_image', 'webpCoverUrl', 'thumbnail']) {
       const v = deepFind(data, k);
