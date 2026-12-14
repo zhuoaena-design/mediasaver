@@ -2392,8 +2392,8 @@ const COMMENT_CACHE_OFF = process.env.MS_COMMENTS_CACHE === '0';
 const commentCacheMem = new Map(); // key -> { payload, exp}
 
 function commentCacheKey(platform, identity) {
-// ytfix69: v1 缓存的是加附图之前的结果（6 小时），不换键部署后复测同一帖仍命中无图缓存
-return 'mediasaver:comments:v3:' + crypto.createHash('sha256').update(platform + '|' + identity).digest('hex');
+// ytfix69: v1 缓存的是加附图之前的结果（6 小时），不换键部署后复测同一帖仍命中无图缓存；ytfix71 换 v4 同理（旧缓存无抖音/B站/X 附图）
+return 'mediasaver:comments:v4:' + crypto.createHash('sha256').update(platform + '|' + identity).digest('hex');
 }
 async function commentCacheGet(key) {
 if (COMMENT_CACHE_OFF) return null;
@@ -2493,24 +2493,41 @@ if (typeof name === 'string' && name.trim()) return capStr(toPlain(name), 200);
 }
 return capStr(toPlain(fallback || ''), 200);
 }
+// ytfix71（2026-12-14 评论附图全平台审计）：ytfix67-70 的通用抓取漏了三种真实字段形状——
+// 抖音/TikTok image_list[].origin_url.url_list（origin_url 不含 image 字样、url_list 是多 CDN 镜像只取首条）、
+// B站 content.pictures[].img_src（常为 //i0.hdslb.com 无协议头）、X extended_entities.media[].media_url_https
+// （collectXTweets 此前根本没把附图带出来）。纯图片无文字的评论此前也被 commentItem 直接丢弃，一并修。
+// 快手/IG/YouTube 评论附图形状未实测：通用规则覆盖到哪算哪，不宣称已通。
 function commentImagesOf(c) {
 const out = []; const seen = new Set();
-const push = u => { if (typeof u === 'string' && /^https?:\/\//i.test(u) && !seen.has(u) && out.length < 9) { seen.add(u); out.push(u); } };
-const walk = (node, depth, key) => {
-if (!node || depth > 5 || out.length >= 9) return;
-if (typeof node === 'string') { if (/image|pic|photo|media|cover|thumb(?!.*avatar)/i.test(key || '') && /\.(jpe?g|png|webp|gif|heic)/i.test(node)) push(node); return; }
-if (Array.isArray(node)) { for (const x of node) walk(x, depth + 1, key); return; }
+const push = u => {
+if (typeof u !== 'string') return;
+let x = u.trim();
+if (x.startsWith('//')) x = 'https:' + x;
+else if (/^http:\/\//i.test(x)) x = 'https://' + x.slice(7);
+if (/^https:\/\//i.test(x) && !/\.(mp4|mov|m3u8)(\?|$)/i.test(x) && !seen.has(x) && out.length < 9) { seen.add(x); out.push(x); }
+};
+const IMG_KEY = /image|pic|photo|media|origin_url/i;
+const walk = (node, depth, key, inImg) => {
+if (!node || depth > 6 || out.length >= 9) return;
+const ctx = inImg || IMG_KEY.test(key || '');
+if (typeof node === 'string') { if (ctx && (/\.(jpe?g|png|webp|gif|heic)/i.test(node) || /^(image_list|images|pics|photos)$/i.test(key || ''))) push(node); return; }
+if (Array.isArray(node)) { for (const x of node) walk(x, depth + 1, key, ctx); return; }
 if (typeof node !== 'object') return;
+const hasOrigin = !!(node.origin_url && typeof node.origin_url === 'object');
 for (const [k, v] of Object.entries(node)) {
-if (/avatar|profile_pic|head|icon|emoji|sticker/i.test(k)) continue;
-if (/^(url_list|url|src|large|original|origin|big|full)$/i.test(k) && /image|pic|photo|media/i.test(key || '')) { if (Array.isArray(v)) v.forEach(push); else push(v); continue; }
-walk(v, depth + 1, k);
+if (/avatar|profile_pic|head|icon|emoji|sticker|video_info/i.test(k)) continue;
+if (hasOrigin && /crop_url|thumb_url/i.test(k)) continue; // 有原图就不带裁剪/缩略档，避免同图重复
+if (/^(img_src|img_url|image_url|pic_url|photo_url|media_url_https|media_url)$/i.test(k)) { push(v); continue; }
+if (/^url_list$/i.test(k) && ctx) { if (Array.isArray(v)) push(v.find(x => typeof x === 'string')); else push(v); continue; }
+if (/^(url|src|large|original|origin|big|full)$/i.test(k) && ctx) { if (Array.isArray(v)) push(v.find(x => typeof x === 'string')); else push(v); continue; }
+walk(v, depth + 1, k, ctx);
 }
 };
 if (c && typeof c === 'object') {
 for (const [k, v] of Object.entries(c)) {
-if (/^(user|author|member|owner|avatar|reply_comment|sub_comment|child_comment)/i.test(k)) continue;
-walk(v, 0, k);
+if (/^(user|author|member|owner|avatar|reply_comment|sub_comment|child_comment)/i.test(k) || /sticker|emoji/i.test(k)) continue;
+walk(v, 0, k, false);
 }
 }
 const txt = c && typeof c === 'object' ? String(c.text_raw || c.text || (c.content && c.content.message) || '') : '';
@@ -2518,14 +2535,14 @@ for (const m of txt.matchAll(/https?:\/\/(?:t\.cn\/[A-Za-z0-9]+|[^\s]*sinaimg\.c
 return out.map(u => u.replace(/(sinaimg\.cn\/)\w+\//, '$1large/'));
 }
 function commentItem(author, text, likes, time, avatar, raw) {
+const imgs = commentImagesOf(raw);
 const clean = capStr(htmlToText(typeof text === 'string'? text: ''), 2000);
-if (!clean) return null;
-const out = { author: capStr(toPlain(author || ''), 200), text: clean, likes: commentLikesOf(likes)};
+if (!clean && !imgs.length) return null;
+const out = { author: capStr(toPlain(author || ''), 200), text: clean || '[图片]', likes: commentLikesOf(likes)};
 const t = commentTimeOf(time);
 if (t) out.time = t;
 const a = commentAvatarOf(avatar);
 if (a) out.avatar = a;
-const imgs = commentImagesOf(raw);
 if (imgs.length) out.images = imgs;
 return out;
 }
@@ -2694,6 +2711,25 @@ c.published_time || c.created_at,
 }));
 }
 // X web：timeline 指令里深挖 tweet 对象（legacy.full_text + core.user_results），排除原帖；
+// ytfix71: X 评论附图在 legacy.extended_entities.media[]（type=photo，media_url_https），
+// entities.media 只有首图作兜底；视频/GIF 的 media_url_https 是封面帧，不当附图带。
+// pbs.twimg 原图档 name=orig（与解析侧 X 取图口径一致）。
+function xCommentImagesOf(src) {
+const out = []; const seen = new Set();
+const lists = [];
+if (src && src.extended_entities && Array.isArray(src.extended_entities.media)) lists.push(src.extended_entities.media);
+if (src && src.entities && Array.isArray(src.entities.media)) lists.push(src.entities.media);
+if (src && Array.isArray(src.media)) lists.push(src.media);
+for (const list of lists) for (const m of list) {
+if (!m || typeof m !== 'object') continue;
+if (m.type && m.type !== 'photo') continue;
+let u = m.media_url_https || m.media_url || '';
+if (typeof u !== 'string' || !u) continue;
+if (/pbs\.twimg\.com\/media\//i.test(u) && !/[?&]name=/i.test(u)) u += (u.includes('?') ? '&' : '?') + 'name=orig';
+if (!seen.has(u) && out.length < 9) { seen.add(u); out.push(u); }
+}
+return out;
+}
 function collectXTweets(node, out, depth) {
 if (!node || (depth || 0) > 12 || out.length >= 200) return;
 if (Array.isArray(node)) { for (const n of node) collectXTweets(n, out, (depth || 0) + 1); return;}
@@ -2708,6 +2744,7 @@ likes: legacy.favorite_count,
 time: legacy.created_at,
 author: userLegacy? (userLegacy.name || userLegacy.screen_name || ''): '',
 avatar: userLegacy? userLegacy.profile_image_url_https: '',
+images: xCommentImagesOf(legacy),
 });
 return; // 不再往推文内部挖，避免引用推文混入
 }
@@ -2720,6 +2757,7 @@ likes: node.favorite_count?? node.like_count?? node.likes,
 time: node.created_at,
 author: commentAuthorOf(user, node.author_name || ''),
 avatar: (user && typeof user === 'object')? (user.profile_image_url_https || user.profile_image_url || user.avatar): node.avatar,
+images: xCommentImagesOf(node),
 });
 return;
 }
@@ -2729,7 +2767,7 @@ function normalizeXComments(data, tweetId) {
 const tweets = [];
 collectXTweets(data, tweets, 0);
 const original = tweets.find(t => t.id && t.id === String(tweetId)) || null;
-const comments = finalizeComments(tweets.filter(t =>!t.id || t.id!== String(tweetId)).map(t => commentItem(t.author, t.text, t.likes, t.time, t.avatar)));
+const comments = finalizeComments(tweets.filter(t =>!t.id || t.id!== String(tweetId)).map(t => commentItem(t.author, t.text, t.likes, t.time, t.avatar, { images: t.images || [] })));
 return { comments, original};
 }
 
