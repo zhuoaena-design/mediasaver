@@ -2492,7 +2492,29 @@ if (typeof name === 'string' && name.trim()) return capStr(toPlain(name), 200);
 }
 return capStr(toPlain(fallback || ''), 200);
 }
-function commentItem(author, text, likes, time, avatar) {
+function commentImagesOf(c) {
+const out = []; const seen = new Set();
+const push = u => { if (typeof u === 'string' && /^https?:\/\//i.test(u) && !seen.has(u) && out.length < 9) { seen.add(u); out.push(u); } };
+const walk = (node, depth, key) => {
+if (!node || depth > 5 || out.length >= 9) return;
+if (typeof node === 'string') { if (/image|pic|photo|media|cover|thumb(?!.*avatar)/i.test(key || '') && /\.(jpe?g|png|webp|gif|heic)/i.test(node)) push(node); return; }
+if (Array.isArray(node)) { for (const x of node) walk(x, depth + 1, key); return; }
+if (typeof node !== 'object') return;
+for (const [k, v] of Object.entries(node)) {
+if (/avatar|profile_pic|head|icon|emoji|sticker/i.test(k)) continue;
+if (/^(url_list|url|src|large|original|origin|big|full)$/i.test(k) && /image|pic|photo|media/i.test(key || '')) { if (Array.isArray(v)) v.forEach(push); else push(v); continue; }
+walk(v, depth + 1, k);
+}
+};
+if (c && typeof c === 'object') {
+for (const k of ['images','image','pics','pic','photos','photo','media','attachments','image_list','pic_list','image_urls','comment_images','reply_images']) {
+if (c[k] !== undefined) walk(c[k], 0, k);
+}
+if (c.content && typeof c.content === 'object') for (const k of ['images','image','pics','photos','media']) if (c.content[k] !== undefined) walk(c.content[k], 0, k);
+}
+return out;
+}
+function commentItem(author, text, likes, time, avatar, raw) {
 const clean = capStr(htmlToText(typeof text === 'string'? text: ''), 2000);
 if (!clean) return null;
 const out = { author: capStr(toPlain(author || ''), 200), text: clean, likes: commentLikesOf(likes)};
@@ -2500,6 +2522,8 @@ const t = commentTimeOf(time);
 if (t) out.time = t;
 const a = commentAvatarOf(avatar);
 if (a) out.avatar = a;
+const imgs = commentImagesOf(raw);
+if (imgs.length) out.images = imgs;
 return out;
 }
 function finalizeComments(list) {
@@ -2535,7 +2559,7 @@ commentAuthorOf(user),
 c.text || c.content || '',
 c.digg_count?? c.like_count?? c.likes,
 c.create_time?? c.created_at,
-user.avatar_thumb || user.avatar_medium || user.avatar_larger || user.avatar || c.avatar
+user.avatar_thumb || user.avatar_medium || user.avatar_larger || user.avatar || c.avatar, c
 );
 }));
 }
@@ -2552,7 +2576,7 @@ commentAuthorOf(member),
 typeof content === 'string'? content: (content.message || c.message || ''),
 c.like?? c.like_count,
 c.ctime?? c.created_at,
-member.avatar || c.avatar
+member.avatar || c.avatar, c
 );
 }));
 }
@@ -2590,7 +2614,7 @@ commentAuthorOf(user),
 cc.text_raw || cc.text || '',
 cc.like_counts ?? cc.like_count ?? cc.likes,
 cc.created_at,
-user.profile_image_url || user.avatar_hd || user.avatar_large || user.avatar || cc.avatar
+user.profile_image_url || user.avatar_hd || user.avatar_large || user.avatar || cc.avatar, cc
 );
 }));
 if (!out.length) {
@@ -2615,7 +2639,7 @@ commentAuthorOf(user, c.authorName || c.author_name || c.userName || c.user_name
 c.content || c.text || c.comment || '',
 c.likeCount?? c.likedCount?? c.like_count?? c.likes?? c.digg_count,
 c.timestamp?? c.time?? c.createTime?? c.created_at?? c.create_time,
-c.authorHeadUrl || c.headUrl || c.avatar || c.authorAvatar || user.headUrl || user.avatar || user.profile_pic_url
+c.authorHeadUrl || c.headUrl || c.avatar || c.authorAvatar || user.headUrl || user.avatar || user.profile_pic_url, c
 );
 }));
 }
@@ -2640,7 +2664,7 @@ commentAuthorOf(user),
 text,
 cc.comment_like_count ?? cc.like_count ?? cc.likes,
 cc.created_at_utc ?? cc.created_at,
-user.profile_pic_url || user.avatar || cc.avatar
+user.profile_pic_url || user.avatar || cc.avatar, cc
 );
 };
 let out = finalizeComments(list.map(mapOne));
@@ -2662,7 +2686,7 @@ typeof author === 'string'? author: (author.display_name || author.name || autho
 c.content || c.text || '',
 c.like_count?? c.likes,
 c.published_time || c.created_at,
-(author && typeof author === 'object')? (author.avatar_url || author.avatar_thumbnails): c.avatar
+(author && typeof author === 'object')? (author.avatar_url || author.avatar_thumbnails): c.avatar, c
 );
 }));
 }
