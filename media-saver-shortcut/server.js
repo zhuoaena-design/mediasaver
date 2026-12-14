@@ -268,6 +268,25 @@ function rewriteImgProxyMedia(result) {
   });
   return changed ? { ...result, media } : result;
 }
+// ytfix73: 评论附图同样走防盗链代理。此前 rewriteImgProxyMedia 只改 result.media，
+// 评论 images 下发的是裸 sinaimg large 地址，快捷指令无 Referer 裸下载拿到 403 HTML，
+// 附到备忘录静默失败——服务器抓到图（正文短链已去掉）但手机端就是没图。
+// 下发时改写（缓存存原始地址，命中/未命中一致），浅拷贝不动缓存对象。
+function rewriteCommentImgProxy(result) {
+  if (!result || !Array.isArray(result.comments)) return result;
+  let changed = false;
+  const rw = (u) => {
+    if (typeof u === 'string' && imgProxyRuleFor(u)) { changed = true; return imgProxyUrl(weiboLargestUrl(u)); }
+    return u;
+  };
+  const comments = result.comments.map(c => {
+    if (!c || typeof c !== 'object') return c;
+    const out = { ...c };
+    if (Array.isArray(c.images)) out.images = c.images.map(rw);
+    return out;
+  });
+  return changed ? { ...result, comments } : result;
+}
 async function handleImgProxy(req, res, uParam, sParam) {
   const notFound = () => { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('not found'); };
   let target = '';
@@ -2393,7 +2412,7 @@ const commentCacheMem = new Map(); // key -> { payload, exp}
 
 function commentCacheKey(platform, identity) {
 // ytfix69: v1 缓存的是加附图之前的结果（6 小时），不换键部署后复测同一帖仍命中无图缓存；ytfix71 换 v4 同理（旧缓存无抖音/B站/X 附图）
-return 'mediasaver:comments:v4:' + crypto.createHash('sha256').update(platform + '|' + identity).digest('hex');
+return 'mediasaver:comments:v6:' + crypto.createHash('sha256').update(platform + '|' + identity).digest('hex');
 }
 async function commentCacheGet(key) {
 if (COMMENT_CACHE_OFF) return null;
@@ -2891,6 +2910,7 @@ return null;
 // 服务器先跟随跳转、换 large 大图档再回给指令，否则指令直下短链只能拿到小图。
 // 跳转到非图片（文章等普通链接）就剔除，不让指令把网页当图片下；跟随失败保留原短链，手机端仍可直下。
 async function resolveCommentImageLinks(comments) {
+let incomplete = false;
 const jobs = [];
 for (const c of comments || []) {
 if (!c || !Array.isArray(c.images) || !c.images.length) continue;
@@ -2899,15 +2919,19 @@ c.images.forEach((u, i) => {
 if (!/^https?:\/\/t\.cn\//i.test(u)) return;
 jobs.push((async () => {
 const final = await commentResolveUrl(u);
-if (!final || final === u) return; // 跟随失败：保留原短链
+if (!final || final === u) { incomplete = true; return; } // 跟随失败：保留原短链，且不缓存，下次重试
 if (/photo\.weibo\.com\//i.test(final)) {
 try {
-const r = await fetch(final, { headers: { 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)' } });
-const html = await r.text();
-const m = html.match(/https?:\/\/[^"'\s]*sinaimg\.cn\/[^"'\s]+/i);
-if (m) { c.images[i] = m[0].replace(/(sinaimg\.cn\/)\w+\//, '$1large/'); imgLinks.push(u); }
-else c.images[i] = '';
-} catch { c.images[i] = ''; }
+let html = '';
+for (let attempt = 0; attempt < 3 && !html.includes('sinaimg'); attempt++) {
+const r = await fetch(final, { headers: { 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15', 'Referer': 'https://m.weibo.cn/' } });
+html = await r.text();
+}
+console.log('[comment-img]', final.slice(0, 80), html.includes('sinaimg') ? 'ok' : 'no-sinaimg ' + html.slice(0, 120));
+const m = html.replace(/\\\//g, '/').match(/https?:\/\/[^"'\s<>]*sinaimg\.cn\/[^"'\s<>]+/i);
+if (m) { c.images[i] = m[0].replace(/&(quot|amp);.*$/, '').replace(/[),.;]+$/, '').replace(/(sinaimg\.cn\/)\w+\//, '$1large/'); imgLinks.push(u); }
+else { c.images[i] = ''; incomplete = true; }
+} catch { c.images[i] = ''; incomplete = true; }
 }
 else if (/sinaimg\.cn\//i.test(final)) { c.images[i] = final.replace(/(sinaimg\.cn\/)\w+\//, '$1large/'); imgLinks.push(u); }
 else if (/\.(jpe?g|png|webp|gif|heic)(\?|$)/i.test(final)) { c.images[i] = final; imgLinks.push(u); }
@@ -2929,6 +2953,7 @@ c.text = c.text.replace(/\s+/g, ' ').trim() || '[图片]';
 }
 delete c._imgLinks;
 }
+return incomplete;
 }
 
 async function fetchHotComments(platform, rawUrl) {
@@ -2954,7 +2979,7 @@ let idKey = postRef? commentCacheKey(platform, postRef.kind + ':' + postRef.id):
 for (const key of [idKey, urlKey]) {
 if (!key) continue;
 const hit = await commentCacheGet(key);
-if (hit) { ledgerMarkCacheHit(); return hit;}
+if (hit) { ledgerMarkCacheHit(); return rewriteCommentImgProxy(hit);}
 }
 
 let detailMeta = { title: '', author: ''};
@@ -2967,7 +2992,7 @@ postRef = { id: d.id, kind: platform === 'bilibili'? 'bv': platform === 'kuaisho
 detailMeta = { title: d.title || '', author: d.author || ''};
 idKey = commentCacheKey(platform, postRef.kind + ':' + postRef.id);
 const hit = await commentCacheGet(idKey);
-if (hit) { ledgerMarkCacheHit(); commentCacheSet(urlKey, hit); return hit;}
+if (hit) { ledgerMarkCacheHit(); commentCacheSet(urlKey, hit); return rewriteCommentImgProxy(hit);}
 } else {
 const e = new Error('链接里没找到帖子ID: ' + platform); e.buyer = '链接格式不对，请粘贴完整的分享链接'; throw e;
 }
@@ -3061,17 +3086,18 @@ if (!author) author = r.original.author || '';
 }
 
 if (!author) author = commentAuthorFromUrl(platform, url) || '';
-await resolveCommentImageLinks(comments);
+const imgIncomplete = await resolveCommentImageLinks(comments);
 const result = {
 platform,
 post: { title: capStr(toPlain(title), 500), author: capStr(toPlain(author), 200), url: inputUrl},
 comments,
 };
-if (comments.length) {
+// ytfix73: 附图没解析全（图片页抓取失败）不缓存，否则无图结果被锁 6 小时、复测永远没图
+if (comments.length && !imgIncomplete) {
 if (idKey) commentCacheSet(idKey, result);
 if (urlKey!== idKey) commentCacheSet(urlKey, result);
 }
-return result;
+return rewriteCommentImgProxy(result);
 }
 
 
