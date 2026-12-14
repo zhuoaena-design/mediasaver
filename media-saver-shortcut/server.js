@@ -2412,7 +2412,7 @@ const commentCacheMem = new Map(); // key -> { payload, exp}
 
 function commentCacheKey(platform, identity) {
 // ytfix69: v1 缓存的是加附图之前的结果（6 小时），不换键部署后复测同一帖仍命中无图缓存；ytfix71 换 v4 同理（旧缓存无抖音/B站/X 附图）
-return 'mediasaver:comments:v6:' + crypto.createHash('sha256').update(platform + '|' + identity).digest('hex');
+return 'mediasaver:comments:v7:' + crypto.createHash('sha256').update(platform + '|' + identity).digest('hex');
 }
 async function commentCacheGet(key) {
 if (COMMENT_CACHE_OFF) return null;
@@ -2465,7 +2465,10 @@ redirect: 'follow',
 headers: { 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1'},
 signal: ctl.signal,
 });
-return r.url || url;
+if (r.url && r.url !== url) return r.url;
+const body = await r.text().catch(() => '');
+const m = body.match(/HREF="([^"]+)"/i) || body.match(/url=([^"'\s>]+)/i);
+return m ? m[1] : url;
 } catch { return url;}
 finally { clearTimeout(to);}
 }
