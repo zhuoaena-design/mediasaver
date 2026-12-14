@@ -2507,10 +2507,10 @@ walk(v, depth + 1, k);
 }
 };
 if (c && typeof c === 'object') {
-for (const k of ['images','image','pics','pic','photos','photo','media','attachments','image_list','pic_list','image_urls','comment_images','reply_images']) {
-if (c[k] !== undefined) walk(c[k], 0, k);
+for (const [k, v] of Object.entries(c)) {
+if (/^(user|author|member|owner|avatar|reply_comment|sub_comment|child_comment)/i.test(k)) continue;
+walk(v, 0, k);
 }
-if (c.content && typeof c.content === 'object') for (const k of ['images','image','pics','photos','media']) if (c.content[k] !== undefined) walk(c.content[k], 0, k);
 }
 return out;
 }
