@@ -8014,6 +8014,42 @@ function handleYtProxy(req, res, t) {
   })().catch(e => { try { fail('internal error: ' + emsg(e)); } catch {} });
 }
 
+
+// ===== 灵动岛 push-to-start（Jn 2026-12-14）=====
+const http2 = require('http2');
+function apnsJWT() {
+  const key = (process.env.APNS_KEY || '').replace(/\\n/g, '\n');
+  const kid = process.env.APNS_KEY_ID || '', iss = process.env.APNS_TEAM_ID || '';
+  if (!key || !kid || !iss) return null;
+  const b64 = o => Buffer.from(JSON.stringify(o)).toString('base64url');
+  const head = b64({ alg: 'ES256', kid }), body = b64({ iss, iat: Math.floor(Date.now() / 1000) });
+  const sig = crypto.sign('sha256', Buffer.from(head + '.' + body),
+    { key, dsaEncoding: 'ieee-p1363' }).toString('base64url');
+  return head + '.' + body + '.' + sig;
+}
+function apnsStartActivity(token) {
+  return new Promise(resolve => {
+    const jwt = apnsJWT(); if (!jwt) return resolve({ ok: false, error: 'apns-not-configured' });
+    const payload = JSON.stringify({ aps: {
+      timestamp: Math.floor(Date.now() / 1000), event: 'start',
+      'content-state': { percent: 0, detail: '准备中' },
+      'attributes-type': 'DownloadActivityAttributes',
+      attributes: { title: '🎬 YouTube 高清下载中' },
+      alert: { title: '🎬 YouTube 高清下载中', body: '正在下载，完成后会通知你' } } });
+    const client = http2.connect('https://api.push.apple.com');
+    client.on('error', e => resolve({ ok: false, error: String(e.message || e) }));
+    const req = client.request({ ':method': 'POST', ':path': '/3/device/' + token,
+      authorization: 'bearer ' + jwt, 'apns-push-type': 'liveactivity',
+      'apns-topic': 'com.yelan.lulive.push-type.liveactivity', 'apns-priority': '10' });
+    let status = 0, resp = '';
+    req.on('response', h => { status = h[':status']; });
+    req.on('data', c => resp += c);
+    req.on('end', () => { client.close(); resolve({ ok: status === 200, status, resp }); });
+    req.on('error', e => { client.close(); resolve({ ok: false, error: String(e.message || e) }); });
+    req.end(payload);
+  });
+}
+
 const server = http.createServer(async (req, res) => {
   const u = new URL(req.url, 'http://x');
   try {
@@ -8068,6 +8104,21 @@ const server = http.createServer(async (req, res) => {
       const o = findOrder(decodeURIComponent(buyM[1]));
       if (!o) { res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(orderNotFoundHtml(buyLangOf(req))); }
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(orderPageHtml(o, buyLangOf(req)));
+    }
+
+    if (req.method === 'POST' && u.pathname === '/api/activity/token') {
+      const b = await readBody(req);
+      if (b.deviceId && b.token) { normalizeData(); data.pushTokens = data.pushTokens || {};
+        data.pushTokens[String(b.deviceId)] = String(b.token); saveData(data); }
+      return json(res, 200, { ok: true });
+    }
+    if (req.method === 'POST' && u.pathname === '/api/activity/start') {
+      const b = await readBody(req); normalizeData();
+      const token = data.pushTokens && data.pushTokens[String(b.deviceId || '')];
+      if (!token) return json(res, 200, { ok: false, error: 'no-token' });
+      const r = await apnsStartActivity(token);
+      console.log('[activity-start]', JSON.stringify(r));
+      return json(res, 200, r);
     }
     if (req.method === 'POST' && u.pathname === '/api/buy/create') {
       const ip = (req.socket && req.socket.remoteAddress) || '';
