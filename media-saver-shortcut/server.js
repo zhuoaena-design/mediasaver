@@ -2392,7 +2392,8 @@ const COMMENT_CACHE_OFF = process.env.MS_COMMENTS_CACHE === '0';
 const commentCacheMem = new Map(); // key -> { payload, exp}
 
 function commentCacheKey(platform, identity) {
-return 'mediasaver:comments:v1:' + crypto.createHash('sha256').update(platform + '|' + identity).digest('hex');
+// ytfix69: v1 缓存的是加附图之前的结果（6 小时），不换键部署后复测同一帖仍命中无图缓存
+return 'mediasaver:comments:v2:' + crypto.createHash('sha256').update(platform + '|' + identity).digest('hex');
 }
 async function commentCacheGet(key) {
 if (COMMENT_CACHE_OFF) return null;
@@ -2512,7 +2513,9 @@ if (/^(user|author|member|owner|avatar|reply_comment|sub_comment|child_comment)/
 walk(v, 0, k);
 }
 }
-return out;
+const txt = c && typeof c === 'object' ? String(c.text_raw || c.text || (c.content && c.content.message) || '') : '';
+for (const m of txt.matchAll(/https?:\/\/(?:t\.cn\/[A-Za-z0-9]+|[^\s]*sinaimg\.cn\/[^\s]+)/g)) push(m[0]);
+return out.map(u => u.replace(/(sinaimg\.cn\/)\w+\//, '$1large/'));
 }
 function commentItem(author, text, likes, time, avatar, raw) {
 const clean = capStr(htmlToText(typeof text === 'string'? text: ''), 2000);
@@ -2622,7 +2625,7 @@ const deep = [];
 collectCommentLike(data, deep, 0);
 out = finalizeComments(deep.map(c => {
 const user = c.user || {};
-return commentItem(commentAuthorOf(user), c.text_raw || c.text || '', c.like_counts ?? c.like_count ?? c.likes, c.created_at, user.profile_image_url || user.avatar_hd || user.avatar_large || user.avatar || c.avatar);
+return commentItem(commentAuthorOf(user), c.text_raw || c.text || '', c.like_counts ?? c.like_count ?? c.likes, c.created_at, user.profile_image_url || user.avatar_hd || user.avatar_large || user.avatar || c.avatar, c);
 }));
 }
 return out;
@@ -2846,6 +2849,41 @@ return m? { id: m[1], kind: 'tweet'}: null;
 return null;
 }
 
+// ytfix69: 微博评论附图在正文里是 t.cn 短链，跳转目标才是 sinaimg 小图档（实测 440×587）；
+// 服务器先跟随跳转、换 large 大图档再回给指令，否则指令直下短链只能拿到小图。
+// 跳转到非图片（文章等普通链接）就剔除，不让指令把网页当图片下；跟随失败保留原短链，手机端仍可直下。
+async function resolveCommentImageLinks(comments) {
+const jobs = [];
+for (const c of comments || []) {
+if (!c || !Array.isArray(c.images) || !c.images.length) continue;
+const imgLinks = [];
+c.images.forEach((u, i) => {
+if (!/^https?:\/\/t\.cn\//i.test(u)) return;
+jobs.push((async () => {
+const final = await commentResolveUrl(u);
+if (!final || final === u) return; // 跟随失败：保留原短链
+if (/sinaimg\.cn\//i.test(final)) { c.images[i] = final.replace(/(sinaimg\.cn\/)\w+\//, '$1large/'); imgLinks.push(u); }
+else if (/\.(jpe?g|png|webp|gif|heic)(\?|$)/i.test(final)) { c.images[i] = final; imgLinks.push(u); }
+else c.images[i] = ''; // 普通链接，不是附图
+})());
+});
+c._imgLinks = imgLinks;
+}
+if (jobs.length) await Promise.all(jobs);
+for (const c of comments || []) {
+if (!c) continue;
+if (Array.isArray(c.images)) {
+c.images = [...new Set(c.images.filter(Boolean))];
+if (!c.images.length) delete c.images;
+}
+if (c._imgLinks && c._imgLinks.length && typeof c.text === 'string') {
+for (const u of c._imgLinks) c.text = c.text.split(u).join('');
+c.text = c.text.replace(/\s+/g, ' ').trim() || '[图片]';
+}
+delete c._imgLinks;
+}
+}
+
 async function fetchHotComments(platform, rawUrl) {
 const inputUrl = commentUrlOf(rawUrl);
 if (!inputUrl) { const e = new Error('链接格式不对'); e.buyer = '链接格式不对，请粘贴完整的分享链接'; throw e;}
@@ -2976,6 +3014,7 @@ if (!author) author = r.original.author || '';
 }
 
 if (!author) author = commentAuthorFromUrl(platform, url) || '';
+await resolveCommentImageLinks(comments);
 const result = {
 platform,
 post: { title: capStr(toPlain(title), 500), author: capStr(toPlain(author), 200), url: inputUrl},
