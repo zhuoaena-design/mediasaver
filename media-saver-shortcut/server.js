@@ -2393,7 +2393,7 @@ const commentCacheMem = new Map(); // key -> { payload, exp}
 
 function commentCacheKey(platform, identity) {
 // ytfix69: v1 缓存的是加附图之前的结果（6 小时），不换键部署后复测同一帖仍命中无图缓存
-return 'mediasaver:comments:v2:' + crypto.createHash('sha256').update(platform + '|' + identity).digest('hex');
+return 'mediasaver:comments:v3:' + crypto.createHash('sha256').update(platform + '|' + identity).digest('hex');
 }
 async function commentCacheGet(key) {
 if (COMMENT_CACHE_OFF) return null;
@@ -2862,7 +2862,16 @@ if (!/^https?:\/\/t\.cn\//i.test(u)) return;
 jobs.push((async () => {
 const final = await commentResolveUrl(u);
 if (!final || final === u) return; // 跟随失败：保留原短链
-if (/sinaimg\.cn\//i.test(final)) { c.images[i] = final.replace(/(sinaimg\.cn\/)\w+\//, '$1large/'); imgLinks.push(u); }
+if (/photo\.weibo\.com\//i.test(final)) {
+try {
+const r = await fetch(final, { headers: { 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)' } });
+const html = await r.text();
+const m = html.match(/https?:\/\/[^"'\s]*sinaimg\.cn\/[^"'\s]+/i);
+if (m) { c.images[i] = m[0].replace(/(sinaimg\.cn\/)\w+\//, '$1large/'); imgLinks.push(u); }
+else c.images[i] = '';
+} catch { c.images[i] = ''; }
+}
+else if (/sinaimg\.cn\//i.test(final)) { c.images[i] = final.replace(/(sinaimg\.cn\/)\w+\//, '$1large/'); imgLinks.push(u); }
 else if (/\.(jpe?g|png|webp|gif|heic)(\?|$)/i.test(final)) { c.images[i] = final; imgLinks.push(u); }
 else c.images[i] = ''; // 普通链接，不是附图
 })());
