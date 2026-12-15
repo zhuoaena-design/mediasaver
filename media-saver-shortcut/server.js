@@ -246,7 +246,7 @@ function imgProxySign(rawUrl) {
   return crypto.createHmac('sha256', proxySecret()).update('img-proxy:' + rawUrl).digest('hex');
 }
 function imgProxyUrl(rawUrl) {
-  return SITE_BASE + '/api/img-proxy?u=' + Buffer.from(String(rawUrl), 'utf8').toString('base64url') + '&s=' + imgProxySign(String(rawUrl));
+  return SITE_BASE + '/api/img-proxy/' + Buffer.from(String(rawUrl), 'utf8').toString('base64url') + '.' + imgProxySign(String(rawUrl));
 }
 // 下发前改写：media[].url、variants[].url、urls[] 里命中白名单图床的地址换成代理地址。
 // 返回浅拷贝，不动缓存里存的原始结果对象。
@@ -2412,7 +2412,7 @@ const commentCacheMem = new Map(); // key -> { payload, exp}
 
 function commentCacheKey(platform, identity) {
 // ytfix69: v1 缓存的是加附图之前的结果（6 小时），不换键部署后复测同一帖仍命中无图缓存；ytfix71 换 v4 同理（旧缓存无抖音/B站/X 附图）
-return 'mediasaver:comments:v10:' + crypto.createHash('sha256').update(platform + '|' + identity).digest('hex');
+return 'mediasaver:comments:v11:' + crypto.createHash('sha256').update(platform + '|' + identity).digest('hex');
 }
 async function commentCacheGet(key) {
 if (COMMENT_CACHE_OFF) return null;
@@ -8237,6 +8237,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && u.pathname === '/api/ig-file') { const p = await igFileResolve(u.searchParams.get('id')); if (!p) { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('gone'); } return handleIgProxy(req, res, p); }
     // 图片防盗链代理（ytfix34）：签名即凭证，无需卡密；签名/白名单不过一律 404
     if (req.method === 'GET' && u.pathname === '/api/img-proxy') return handleImgProxy(req, res, u.searchParams.get('u'), u.searchParams.get('s'));
+    if (req.method === 'GET' && u.pathname.startsWith('/api/img-proxy/')) { const parts = u.pathname.slice('/api/img-proxy/'.length).split('.'); return handleImgProxy(req, res, parts[0], parts.slice(1).join('.')); }
     const buyM = u.pathname.match(/^\/buy\/([A-Za-z0-9-]+)$/);
     if (req.method === 'GET' && buyM) {
       normalizeData();
