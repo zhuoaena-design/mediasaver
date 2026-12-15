@@ -2421,7 +2421,7 @@ const commentCacheMem = new Map(); // key -> { payload, exp}
 
 function commentCacheKey(platform, identity) {
 // ytfix69: v1 缓存的是加附图之前的结果（6 小时），不换键部署后复测同一帖仍命中无图缓存；ytfix71 换 v4 同理（旧缓存无抖音/B站/X 附图）
-return 'mediasaver:comments:v26:' + crypto.createHash('sha256').update(platform + '|' + identity).digest('hex');
+return 'mediasaver:comments:v27:' + crypto.createHash('sha256').update(platform + '|' + identity).digest('hex');
 }
 async function commentCacheGet(key) {
 if (COMMENT_CACHE_OFF) return null;
@@ -2638,7 +2638,7 @@ commentAuthorOf(member),
 typeof content === 'string'? content: (content.message || c.message || ''),
 c.like?? c.like_count,
 c.ctime?? c.created_at,
-member.avatar || c.avatar, c
+member.avatar || c.avatar, { pictures: content.pictures || [] }
 );
 }));
 }
