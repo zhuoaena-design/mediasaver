@@ -302,7 +302,7 @@ async function handleImgProxy(req, res, uParam, sParam) {
   const rule = imgProxyRuleFor(target);
   // ytfix93: 不再按图床白名单拒发——签名(HMAC)才是门, 只有服务器签过的地址能过,
   // 不是开放代理; 评论附图全走本站后, 白名单外图床(快手/YouTube 等)也不会被拒成文稿占位。
-  const proxyReferer = rule ? rule.referer : (/douyin|toutiao|byteimg|pstatp/i.test(target) ? 'https://www.douyin.com/' : /hdslb|bilibili/i.test(target) ? 'https://www.bilibili.com/' : /twimg/i.test(target) ? 'https://x.com/' : /kuaishou|kwai|yximgs/i.test(target) ? 'https://www.kuaishou.com/' : 'https://www.google.com/');
+  const proxyReferer = /tiktokcdn/i.test(target) ? 'https://www.tiktok.com/' : rule ? rule.referer : (/douyin|toutiao|byteimg|pstatp/i.test(target) ? 'https://www.douyin.com/' : /hdslb|bilibili/i.test(target) ? 'https://www.bilibili.com/' : /twimg/i.test(target) ? 'https://x.com/' : /kuaishou|kwai|yximgs/i.test(target) ? 'https://www.kuaishou.com/' : 'https://www.google.com/');
   const expect = imgProxySign(target);
   const got = Buffer.from(String(sParam || ''), 'utf8');
   const want = Buffer.from(expect, 'utf8');
@@ -2421,7 +2421,7 @@ const commentCacheMem = new Map(); // key -> { payload, exp}
 
 function commentCacheKey(platform, identity) {
 // ytfix69: v1 缓存的是加附图之前的结果（6 小时），不换键部署后复测同一帖仍命中无图缓存；ytfix71 换 v4 同理（旧缓存无抖音/B站/X 附图）
-return 'mediasaver:comments:v29:' + crypto.createHash('sha256').update(platform + '|' + identity).digest('hex');
+return 'mediasaver:comments:v30:' + crypto.createHash('sha256').update(platform + '|' + identity).digest('hex');
 }
 async function commentCacheGet(key) {
 if (COMMENT_CACHE_OFF) return null;
@@ -2588,7 +2588,7 @@ if (a) out.avatar = a;
 if (imgs.length) out.images = imgs;
 return out;
 }
-function finalizeComments(list) {
+function finalizeComments(list, limit) {
 const seen = new Set();
 const out = [];
 for (const c of list || []) {
@@ -2599,7 +2599,7 @@ seen.add(k);
 out.push(c);
 }
 // 稳定排序：点赞降序，同赞保持上游热度顺序
-return out.map((c, i) => [c, i]).sort((a, b) => (b[0].likes - a[0].likes) || (a[1] - b[1])).map(x => x[0]).slice(0, 20);
+return out.map((c, i) => [c, i]).sort((a, b) => (b[0].likes - a[0].likes) || (a[1] - b[1])).map(x => x[0]).slice(0, limit || 20);
 }
 function asArray(v) { return Array.isArray(v)? v: [];}
 function firstArrayOf(data, keys, depth) {
@@ -2613,7 +2613,8 @@ return [];
 // 抖音/TikTok 同系：data.comments[]，user.nickname / avatar_thumb.url_list / digg_count / create_time
 function normalizeAwemeComments(data) {
 const list = firstArrayOf(data, ['comments']);
-return finalizeComments(list.map(c => {
+// ytfix98: TikTok附图评论点赞常0/1, 按点赞截前20会截掉带图评论; count50同调用不加成本, 20名外带图补最多10条
+const all = finalizeComments(list.map(c => {
 if (!c || typeof c!== 'object') return null;
 const user = c.user || {};
 return commentItem(
@@ -2623,7 +2624,8 @@ c.digg_count?? c.like_count?? c.likes,
 c.create_time?? c.created_at,
 user.avatar_thumb || user.avatar_medium || user.avatar_larger || user.avatar || c.avatar, c
 );
-}));
+}), 50);
+return [...all.slice(0,20), ...all.slice(20).filter(c=>c.images&&c.images.length).slice(0,10)];
 }
 // B站：data.replies[]（+ top_replies 置顶），member.uname/avatar，content.message，like，ctime
 function normalizeBilibiliComments(data) {
@@ -3030,7 +3032,7 @@ if (platform === 'douyin') {
 const data = await tikhub('/api/v1/douyin/app/v3/fetch_video_comments?aweme_id=' + encodeURIComponent(postRef.id) + '&cursor=0&count=20');
 comments = normalizeAwemeComments(data);
 } else if (platform === 'tiktok') {
-const data = await tikhub('/api/v1/tiktok/app/v3/fetch_video_comments?aweme_id=' + encodeURIComponent(postRef.id) + '&cursor=0&count=20');
+const data = await tikhub('/api/v1/tiktok/app/v3/fetch_video_comments?aweme_id=' + encodeURIComponent(postRef.id) + '&cursor=0&count=50');
 comments = normalizeAwemeComments(data);
 } else if (platform === 'bilibili') {
 const q = postRef.kind === 'av'? 'av_id=' + encodeURIComponent(postRef.id): 'bv_id=' + encodeURIComponent(postRef.id);
@@ -3114,7 +3116,7 @@ const imgIncomplete = await resolveCommentImageLinks(comments);
 let verifyDropped = false;
 await Promise.all((comments||[]).map(async c=>{ if(c&&Array.isArray(c.images)){ const checks=await Promise.all(c.images.map(async u=>{
   const rule = imgProxyRuleFor(u);
-  const referer = rule ? rule.referer : (/douyin|toutiao|byteimg|pstatp/i.test(u) ? 'https://www.douyin.com/' : /hdslb|bilibili/i.test(u) ? 'https://www.bilibili.com/' : /twimg/i.test(u) ? 'https://x.com/' : /kuaishou|kwai|yximgs/i.test(u) ? 'https://www.kuaishou.com/' : 'https://www.google.com/');
+  const referer = /tiktokcdn/i.test(u) ? 'https://www.tiktok.com/' : rule ? rule.referer : (/douyin|toutiao|byteimg|pstatp/i.test(u) ? 'https://www.douyin.com/' : /hdslb|bilibili/i.test(u) ? 'https://www.bilibili.com/' : /twimg/i.test(u) ? 'https://x.com/' : /kuaishou|kwai|yximgs/i.test(u) ? 'https://www.kuaishou.com/' : 'https://www.google.com/');
   const cands = [u];
   if (rule) { const lg = weiboLargestUrl(u); if (lg !== u) cands.unshift(lg); if (/\/large\//i.test(cands[0])) { cands.push(cands[0].replace(/\/large\//i,'/mw1024/')); cands.push(cands[0].replace(/\/large\//i,'/orh1080/')); } }
   for (const cand of [...new Set(cands)]) {
