@@ -2413,7 +2413,7 @@ const commentCacheMem = new Map(); // key -> { payload, exp}
 
 function commentCacheKey(platform, identity) {
 // ytfix69: v1 缓存的是加附图之前的结果（6 小时），不换键部署后复测同一帖仍命中无图缓存；ytfix71 换 v4 同理（旧缓存无抖音/B站/X 附图）
-return 'mediasaver:comments:v18:' + crypto.createHash('sha256').update(platform + '|' + identity).digest('hex');
+return 'mediasaver:comments:v19:' + crypto.createHash('sha256').update(platform + '|' + identity).digest('hex');
 }
 async function commentCacheGet(key) {
 if (COMMENT_CACHE_OFF) return null;
@@ -3091,6 +3091,7 @@ if (!author) author = r.original.author || '';
 
 if (!author) author = commentAuthorFromUrl(platform, url) || '';
 const imgIncomplete = await resolveCommentImageLinks(comments);
+for (const c of comments || []) { if (c && Array.isArray(c.images)) { const ok=[]; for (const u of c.images) { try { const r=await fetch(u,{headers:{Referer:'https://weibo.com/',Range:'bytes=0-0'}}); const ct=r.headers.get('content-type')||''; if (ct.startsWith('image/')) ok.push(u); } catch {} } c.images=ok; } }
 const result = {
 platform,
 post: { title: capStr(toPlain(title), 500), author: capStr(toPlain(author), 200), url: inputUrl},
