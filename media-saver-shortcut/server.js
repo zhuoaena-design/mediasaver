@@ -1471,7 +1471,7 @@ function coverEstArea(u, w, h) {
   const aspect = (Number(w) > 0 && Number(h) > 0) ? Math.max(Number(w), Number(h)) / Math.min(Number(w), Number(h)) : 16 / 9;
   let m = x.match(/resize[:/](\d+)[:x](\d+)/i) || x.match(/crop[^/]*?(\d+)x(\d+)/i) || x.match(/crop[a-z]*:(\d+):(\d+)/i) || x.match(/tplv-[^/]*:(\d{2,4}):(\d{2,4})/i);
   if (m) return (+m[1]) * (+m[2]);
-  m = x.match(/tplv-[a-z0-9-]*?(\d{3,4})p/i) || x.match(/shrink-aq:(\d{3,4})/i) || x.match(/dy-(\d{3,4})p/i);
+  m = x.match(/tplv-[a-z0-9-]*?(\d{3,4})p/i) || x.match(/(?:shrink|adapt)-aq:(\d{3,4})/i) || x.match(/dy-(\d{3,4})p/i); // ytfix107 resize-walign-adapt-aq:540:q75 的540是宽,旧版不认估成360x640
   if (m) { const n = +m[1]; return n * n * aspect; }
   m = x.match(/[_/-](\d{3,4})x(\d{3,4})(?=[._/?&-]|$)/) || x.match(/[?&](?:w|width)=(\d{3,4})[^#]*[?&](?:h|height)=(\d{3,4})/i);
   if (m) return (+m[1]) * (+m[2]);
@@ -1487,8 +1487,14 @@ function coverEstArea(u, w, h) {
 const SPRITE_GRID_RE = /(sprite|storyboard|big[_-]?thumbs?|thumb[_-]?grid|grid[_-]?thumb|seek[_-]?thumb|scrub[_-]?thumb|tos-[a-z]{2}-p-\d+)/i;
 function isSpriteGridUrl(u) { return typeof u === 'string' && SPRITE_GRID_RE.test(u); }
 function pickBestCover(cands) {
+  // ytfix107: 有静态jpg/png候选时,webp/heic/avif/动态封面一律不入围——抖音横屏视频
+  // (lQuCqC--w3U)封面只有签名webp档+同尺寸jpeg档,webp/动图存相册失败(成功0失败1),
+  // 旧版仅降权,面积估算大时仍能胜出。无静态候选时行为与旧版一致。
+  const valid = (cands || []).filter(c => c && typeof c.url === 'string' && /^https?:\/\//i.test(c.url));
+  const hasStatic = valid.some(c => /\.(jpe?g|png)(\?|&|$)/i.test(c.url) && !/dynamic|animated/i.test(c.url));
   let best = null, bestScore = -1;
-  for (const c of cands || []) {
+  for (const c of valid) {
+    if (hasStatic && (/\.(webp|heic|avif)(\?|&|$)/i.test(c.url) || /dynamic|animated/i.test(c.url))) continue;
     if (!c || typeof c.url !== 'string' || !/^https?:\/\//i.test(c.url)) continue;
     if (/watermark|dmt-logo/i.test(c.url) || isSpriteGridUrl(c.url)) continue;
     let sc = coverEstArea(c.url, c.width, c.height);
@@ -1536,8 +1542,9 @@ function coverUpgradeCands(u) {
   if (/i\.ytimg\.com\/vi\/[^/]+\/(hqdefault|mqdefault|sddefault|default)\.jpg/i.test(x)) { add(x.replace(/\/(hqdefault|mqdefault|sddefault|default)\.jpg/i, '/maxresdefault.jpg')); add(x.replace(/\/(hqdefault|mqdefault|sddefault|default)\.jpg/i, '/hq720.jpg')); }
   if (/(googleusercontent\.com|ggpht\.com)/i.test(x)) add(x.replace(/=[swh]\d+[^/?#]*$/i, '=s0'));
   if (/mmbiz\.qpic\.cn/i.test(x)) add(x.replace(/\/(\d+)(\?.*)?$/i, '/0$2'));
-  if (/(douyinpic|byteimg|pstatp)/i.test(x)) {
-    // ytfix106: 抖音封面594x792多为cropcenter/resize小档;试大档与去处理后缀原图,探活不过自动保留原封面(签名档改后缀403会被探活挡下)
+  if (/(douyinpic|byteimg|pstatp)/i.test(x) && !/x-signature=/i.test(x)) {
+    // ytfix106: 抖音封面594x792多为cropcenter/resize小档;试大档与去处理后缀原图,探活不过自动保留原封面
+    // ytfix107: 签名档(x-signature)改任何后缀必403(本链接实测全灭),不再生成注定失败的探活候选
     add(x.replace(/crop[a-z]*:(\d+):(\d+)/i, 'cropcenter:1080:1440'));
     add(x.replace(/resize:(\d+):(\d+)/i, 'resize:1080:1440'));
     add(x.replace(/\/(\d{2,4})x(\d{2,4})\//, '/1080x1440/'));
@@ -5491,7 +5498,7 @@ async function upgradeDouyinCover(media, url) {
     if (!Array.isArray(media) || !media.length) return media;
     const idx = media.findIndex(x => x && x.role === 'cover');
     const cur = idx >= 0 ? media[idx].url : '';
-    if (cur && coverEstArea(cur) >= 1080 * 1440) return media;
+    if (cur && coverEstArea(cur) >= 1080 * 1440 && !/\.(webp|heic|avif)(\?|&|$)/i.test(cur) && !/dynamic|animated/i.test(cur)) return media; // ytfix107 大webp/动态封面也要走格式救援
     const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 8000);
     let html = '';
     try {
@@ -5513,8 +5520,11 @@ async function upgradeDouyinCover(media, url) {
     if (!bigSize) return media;
     if (cur) {
       const curSize = await probeImageSize(cur);
-      if (coverEstArea(big) <= coverEstArea(cur)) return media;
-      if (curSize > 1 && bigSize > 1 && bigSize <= curSize && coverEstArea(big) <= coverEstArea(cur) * 1.5) return media;
+      // ytfix107 格式救援:现封面是webp/heic/avif/动态(存相册失败)而分享页有静态jpg/png时,
+      // 不看面积直接换——旧版面积门把同尺寸jpeg挡在外面,webp封面永远换不掉。
+      const formatRescue = /\.(webp|heic|avif)(\?|&|$)/i.test(cur) || /dynamic|animated/i.test(cur);
+      if (!formatRescue && coverEstArea(big) <= coverEstArea(cur)) return media;
+      if (!formatRescue && curSize > 1 && bigSize > 1 && bigSize <= curSize && coverEstArea(big) <= coverEstArea(cur) * 1.5) return media;
     }
     if (idx >= 0) media[idx] = { ...media[idx], url: big };
     else media.push({ url: big, type: 'image', role: 'cover' });
