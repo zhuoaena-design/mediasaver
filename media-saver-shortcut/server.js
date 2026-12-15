@@ -276,18 +276,23 @@ function rewriteImgProxyMedia(result) {
 // 下发时改写（缓存存原始地址，命中/未命中一致），浅拷贝不动缓存对象。
 function rewriteCommentImgProxy(result) {
   if (!result || !Array.isArray(result.comments)) return result;
-  let changed = false;
-  const rw = (u) => {
-    if (typeof u === 'string' && imgProxyRuleFor(u)) { changed = true; return imgProxyUrl(weiboLargestUrl(u)); }
-    return u;
-  };
+  // ytfix93: 评论附图全部走本站代理(不只白名单图床), 手机只对本站一个域名授权一次,
+  // 不再每张图/每个图床弹权限; 跨评论去重改在代理改写前按原图核心 id 做(改写后是
+  // base64 令牌, 同图多档/多 CDN 的令牌各不相同, 旧去重在 ytfix92 下失效), 同 id 留最高档。
+  const rw = (u) => imgProxyUrl(weiboLargestUrl(u));
+  const rawAll = [];
   const comments = result.comments.map(c => {
     if (!c || typeof c !== 'object') return c;
     const out = { ...c, imagesText: 'none' };
-    if (Array.isArray(c.images)) { out.images = c.images.flat(Infinity).filter(u => typeof u === 'string' && /^https?:\/\//i.test(u) && !/^https?:\/\/t\.cn\//i.test(u) && !/tvax\d*\.sinaimg\.cn/i.test(u)).map(rw); out.imagesText = out.images.length ? out.images.join('\n') : 'none'; if (!out.images.length) delete out.images; }
+    if (Array.isArray(c.images)) { const raw = c.images.flat(Infinity).filter(u => typeof u === 'string' && /^https?:\/\//i.test(u) && !/^https?:\/\/t\.cn\//i.test(u) && !/tvax\d*\.sinaimg\.cn/i.test(u)); rawAll.push(...raw); out.images = raw.map(rw); out.imagesText = out.images.length ? out.images.join('\n') : 'none'; if (!out.images.length) delete out.images; }
     return out;
   });
-  const all = comments.flatMap(c => (c.imagesText && c.imagesText !== 'none') ? c.imagesText.split('\n') : []); return { ...result, comments, commentImagesText: all.length ? [...new Map(all.map(u=>[ (u.split('?')[0].split('/').pop()||u).split('~')[0], u])).values()].slice(0,20).join('\n') : 'none' };
+  const coreId = x => (x.split('?')[0].split('/').pop() || x).split('~')[0];
+  const urlScore = x => { let sc = 0; const m = x.match(/(\d{3,4})p|resize:(\d+)|crop[^/]*:(\d+)/i); if (m) sc += Math.max(+(m[1]||0), +(m[2]||0), +(m[3]||0)); if (!/resize|crop|thumb|360p|480p/i.test(x)) sc += 5000; if (/origin|large|original/i.test(x)) sc += 3000; return sc; };
+  const best = new Map();
+  for (const u of rawAll) { const id = coreId(u); if (!best.has(id) || urlScore(u) > urlScore(best.get(id))) best.set(id, u); }
+  const all = [...best.values()].slice(0, 20).map(rw);
+  return { ...result, comments, commentImagesText: all.length ? all.join('\n') : 'none' };
 }
 async function handleImgProxy(req, res, uParam, sParam) {
   const notFound = () => { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('not found'); };
@@ -295,7 +300,9 @@ async function handleImgProxy(req, res, uParam, sParam) {
   try { target = Buffer.from(String(uParam || ''), 'base64url').toString('utf8'); } catch { return notFound(); }
   if (!/^https?:\/\//i.test(target)) return notFound();
   const rule = imgProxyRuleFor(target);
-  if (!rule) return notFound();
+  // ytfix93: 不再按图床白名单拒发——签名(HMAC)才是门, 只有服务器签过的地址能过,
+  // 不是开放代理; 评论附图全走本站后, 白名单外图床(快手/YouTube 等)也不会被拒成文稿占位。
+  const proxyReferer = rule ? rule.referer : (/douyin|toutiao|byteimg|pstatp/i.test(target) ? 'https://www.douyin.com/' : /hdslb|bilibili/i.test(target) ? 'https://www.bilibili.com/' : /twimg/i.test(target) ? 'https://x.com/' : /kuaishou|kwai|yximgs/i.test(target) ? 'https://www.kuaishou.com/' : 'https://www.google.com/');
   const expect = imgProxySign(target);
   const got = Buffer.from(String(sParam || ''), 'utf8');
   const want = Buffer.from(expect, 'utf8');
@@ -319,7 +326,7 @@ async function handleImgProxy(req, res, uParam, sParam) {
           signal: ctl.signal,
           headers: {
             'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-            'Referer': rule.referer,
+            'Referer': proxyReferer,
             'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
           },
         });
@@ -2414,7 +2421,7 @@ const commentCacheMem = new Map(); // key -> { payload, exp}
 
 function commentCacheKey(platform, identity) {
 // ytfix69: v1 缓存的是加附图之前的结果（6 小时），不换键部署后复测同一帖仍命中无图缓存；ytfix71 换 v4 同理（旧缓存无抖音/B站/X 附图）
-return 'mediasaver:comments:v24:' + crypto.createHash('sha256').update(platform + '|' + identity).digest('hex');
+return 'mediasaver:comments:v25:' + crypto.createHash('sha256').update(platform + '|' + identity).digest('hex');
 }
 async function commentCacheGet(key) {
 if (COMMENT_CACHE_OFF) return null;
