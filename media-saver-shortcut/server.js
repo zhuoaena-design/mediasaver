@@ -345,7 +345,7 @@ async function handleImgProxy(req, res, uParam, sParam) {
   const rule = imgProxyRuleFor(target);
   // ytfix93: 不再按图床白名单拒发——签名(HMAC)才是门, 只有服务器签过的地址能过,
   // 不是开放代理; 评论附图全走本站后, 白名单外图床(快手/YouTube 等)也不会被拒成文稿占位。
-  const proxyReferer = /tiktokcdn/i.test(target) ? 'https://www.tiktok.com/' : rule ? rule.referer : (/douyin|toutiao|byteimg|pstatp/i.test(target) ? 'https://www.douyin.com/' : /hdslb|bilibili/i.test(target) ? 'https://www.bilibili.com/' : /twimg/i.test(target) ? 'https://x.com/' : /kuaishou|kwai|yximgs/i.test(target) ? 'https://www.kuaishou.com/' : 'https://www.google.com/');
+  const proxyReferer = /tiktokcdn/i.test(target) ? 'https://www.tiktok.com/' : (rule && rule.referer) ? rule.referer : (/douyin|toutiao|byteimg|pstatp/i.test(target) ? 'https://www.douyin.com/' : /hdslb|bilibili/i.test(target) ? 'https://www.bilibili.com/' : /twimg/i.test(target) ? 'https://x.com/' : /kuaishou|kwai|yximgs/i.test(target) ? 'https://www.kuaishou.com/' : 'https://www.google.com/');
   const expect = imgProxySign(target);
   const got = Buffer.from(String(sParam || ''), 'utf8');
   const want = Buffer.from(expect, 'utf8');
@@ -455,7 +455,10 @@ async function parseMediaCached(rawUrl, farmat, platId) {
       console.log('[parse-cache] hit plat=' + platId, String(rawUrl).slice(0, 80));
       ledgerMarkCacheHit();
       postMetaSet(rawUrl, platId, hit.text);
-      return rewriteImgProxyMedia(await upgradeCoverInResult(hit));
+      // ytfix106: 缓存命中也要升抖音封面——旧缓存封面594x792,upgradeDouyinCover此前只在未命中解析时跑,
+      // 命中永远小图。免费抓分享页,只在封面偏小/缺失时抓(函数内门控),不花付费调用。
+      const hit2 = platId === 'douyin' ? { ...hit, media: await upgradeDouyinCover([...hit.media], rawUrl) } : hit;
+      return rewriteImgProxyMedia(await upgradeCoverInResult(hit2));
     }
     console.log('[parse-cache] youtube hit expired, reparse', String(rawUrl).slice(0, 80));
     parseCacheMem.delete(key);
@@ -1466,7 +1469,7 @@ function coverEstArea(u, w, h) {
   const x = String(u || '');
   const area = (Number(w) || 0) * (Number(h) || 0);
   const aspect = (Number(w) > 0 && Number(h) > 0) ? Math.max(Number(w), Number(h)) / Math.min(Number(w), Number(h)) : 16 / 9;
-  let m = x.match(/resize[:/](\d+)[:x](\d+)/i) || x.match(/crop[^/]*?(\d+)x(\d+)/i);
+  let m = x.match(/resize[:/](\d+)[:x](\d+)/i) || x.match(/crop[^/]*?(\d+)x(\d+)/i) || x.match(/crop[a-z]*:(\d+):(\d+)/i) || x.match(/tplv-[^/]*:(\d{2,4}):(\d{2,4})/i);
   if (m) return (+m[1]) * (+m[2]);
   m = x.match(/tplv-[a-z0-9-]*?(\d{3,4})p/i) || x.match(/shrink-aq:(\d{3,4})/i) || x.match(/dy-(\d{3,4})p/i);
   if (m) { const n = +m[1]; return n * n * aspect; }
@@ -1491,25 +1494,27 @@ function pickBestCover(cands) {
     let sc = coverEstArea(c.url, c.width, c.height);
     if (/noop|origin|original/i.test(c.url)) sc *= 1.15;
     if (/\.jpe?g(\?|&|$)/i.test(c.url)) sc *= 1.05;
-    if (/dynamic|animated/i.test(c.url)) sc *= 0.9;
+    if (/\.(webp|heic|avif)(\?|&|$)/i.test(c.url)) sc *= 0.45; // ytfix106 动图/新格式封面存相册易失败,静态jpg优先
+    if (/dynamic|animated/i.test(c.url)) sc *= 0.5;
+    if (Number(c.weight) > 0) sc *= Number(c.weight);
     sc += Number(c.bonus) || 0;
     if (sc > bestScore) { bestScore = sc; best = c.url; }
   }
   return best;
 }
-function coverCandsFrom(node, bonus) {
+function coverCandsFrom(node, bonus, weight) {
   const out = [];
   if (!node) return out;
-  if (typeof node === 'string') { out.push({ url: node, bonus }); return out; }
-  if (Array.isArray(node)) { for (const e of node) out.push(...coverCandsFrom(e, bonus)); return out; }
+  if (typeof node === 'string') { out.push({ url: node, bonus, weight }); return out; }
+  if (Array.isArray(node)) { for (const e of node) out.push(...coverCandsFrom(e, bonus, weight)); return out; }
   if (typeof node === 'object') {
     if (node.img_x_len != null || node.img_y_len != null || node.img_num != null) return out; // ytfix103 雪碧图条目
     const w = Number(node.width) || 0, h = Number(node.height) || 0;
     if (Array.isArray(node.url_list)) for (const e of node.url_list) {
-      if (typeof e === 'string') out.push({ url: e, width: w, height: h, bonus });
-      else if (e && typeof e.url === 'string') out.push({ url: e.url, width: Number(e.width) || w, height: Number(e.height) || h, bonus });
+      if (typeof e === 'string') out.push({ url: e, width: w, height: h, bonus, weight });
+      else if (e && typeof e.url === 'string') out.push({ url: e.url, width: Number(e.width) || w, height: Number(e.height) || h, bonus, weight });
     }
-    for (const k of ['url', 'src', 'img_url', 'image_url', 'cover_url']) if (typeof node[k] === 'string') out.push({ url: node[k], width: w, height: h, bonus });
+    for (const k of ['url', 'src', 'img_url', 'image_url', 'cover_url']) if (typeof node[k] === 'string') out.push({ url: node[k], width: w, height: h, bonus, weight });
   }
   return out;
 }
@@ -1531,13 +1536,20 @@ function coverUpgradeCands(u) {
   if (/i\.ytimg\.com\/vi\/[^/]+\/(hqdefault|mqdefault|sddefault|default)\.jpg/i.test(x)) { add(x.replace(/\/(hqdefault|mqdefault|sddefault|default)\.jpg/i, '/maxresdefault.jpg')); add(x.replace(/\/(hqdefault|mqdefault|sddefault|default)\.jpg/i, '/hq720.jpg')); }
   if (/(googleusercontent\.com|ggpht\.com)/i.test(x)) add(x.replace(/=[swh]\d+[^/?#]*$/i, '=s0'));
   if (/mmbiz\.qpic\.cn/i.test(x)) add(x.replace(/\/(\d+)(\?.*)?$/i, '/0$2'));
+  if (/(douyinpic|byteimg|pstatp)/i.test(x)) {
+    // ytfix106: 抖音封面594x792多为cropcenter/resize小档;试大档与去处理后缀原图,探活不过自动保留原封面(签名档改后缀403会被探活挡下)
+    add(x.replace(/crop[a-z]*:(\d+):(\d+)/i, 'cropcenter:1080:1440'));
+    add(x.replace(/resize:(\d+):(\d+)/i, 'resize:1080:1440'));
+    add(x.replace(/\/(\d{2,4})x(\d{2,4})\//, '/1080x1440/'));
+    add(x.replace(/~tplv-[^/?#]*/i, ''));
+  }
   return out;
 }
 async function probeImageSize(u) {
   try {
     const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 3000);
     let r;
-    try { r = await fetch(u, { signal: ctl.signal, redirect: 'follow', headers: { 'User-Agent': 'Mozilla/5.0', Range: 'bytes=0-0' } }); }
+    try { r = await fetch(u, { signal: ctl.signal, redirect: 'follow', headers: { 'User-Agent': 'Mozilla/5.0', Range: 'bytes=0-0', Referer: /douyin|byteimg|pstatp/i.test(u) ? 'https://www.douyin.com/' : /tiktokcdn/i.test(u) ? 'https://www.tiktok.com/' : /hdslb|bilibili/i.test(u) ? 'https://www.bilibili.com/' : /sinaimg|weibo/i.test(u) ? 'https://weibo.com/' : 'https://www.google.com/' } }); }
     finally { clearTimeout(to); }
     const ct = (r.headers.get('content-type') || '').toLowerCase();
     const cr = r.headers.get('content-range') || '';
@@ -1552,8 +1564,16 @@ async function upgradeCoverInResult(result) {
   try {
     if (!result || !Array.isArray(result.media)) return result;
     result.media = result.media.filter(x => !(x && x.role === 'cover' && isSpriteGridUrl(x.url))); // ytfix103 旧缓存里的雪碧图封面直接剔除
-    const coverIdxs = result.media.map((x, i) => (x && x.role === 'cover' && typeof x.url === 'string') ? i : -1).filter(i => i >= 0);
-    if (!coverIdxs.length) return result;
+    let coverIdxs = result.media.map((x, i) => (x && x.role === 'cover' && typeof x.url === 'string') ? i : -1).filter(i => i >= 0);
+    if (!coverIdxs.length) {
+      // ytfix106: 无cover项时指令保存封面必失败(成功0失败1)——用正文最佳图补一条cover(与图文帖封面=首图行为一致)
+      const imgs = result.media.filter(x => x && x.type === 'image' && typeof x.url === 'string' && !isSpriteGridUrl(x.url));
+      if (imgs.length) {
+        const best = pickBestCover(imgs.map(x => ({ url: x.url, width: x.width, height: x.height }))) || imgs[0].url;
+        result.media = [...result.media, { url: best, type: 'image', role: 'cover' }];
+        coverIdxs = [result.media.length - 1];
+      } else return result;
+    }
     if (coverIdxs.length > 1) {
       let bestI = coverIdxs[0];
       for (const i of coverIdxs) if (coverEstArea(result.media[i].url, result.media[i].width, result.media[i].height) > coverEstArea(result.media[bestI].url, result.media[bestI].width, result.media[bestI].height)) bestI = i;
@@ -1569,7 +1589,7 @@ async function upgradeCoverInResult(result) {
       const sz = await probeImageSize(cand);
       if (!sz) continue;
       if (/i\.ytimg\.com/i.test(cand) && sz <= 8000) continue;
-      if (curSize > 1 && sz > 1 && sz <= curSize) continue;
+      if (curSize > 1 && sz > 1 && sz <= curSize && coverEstArea(cand) <= coverEstArea(cur) * 1.5) continue; // ytfix106 大图压缩后字节可更小,面积明显更大不因字节否决
       result.media[idx] = { ...result.media[idx], url: cand };
       if (coverUpgradeMemo.size > 1000) coverUpgradeMemo.clear();
       coverUpgradeMemo.set(cur, cand);
@@ -3448,8 +3468,8 @@ function extractDouyin(data) {
     const cu = pickBestCover([
       ...coverCandsFrom(aw.video.origin_cover, 10),
       ...coverCandsFrom(aw.video.cover),
-      ...coverCandsFrom(aw.video.dynamic_cover),
-      ...coverCandsFrom(aw.video.animated_cover),
+      ...coverCandsFrom(aw.video.dynamic_cover, 0, 0.4),
+      ...coverCandsFrom(aw.video.animated_cover, 0, 0.4),
       ...coverCandsFrom(firstImg, 5),
       ...(ipiFirst ? [...coverCandsFrom(ipiFirst.origin_image, 10), ...coverCandsFrom(ipiFirst.display_image)] : []),
     ]);
@@ -4661,8 +4681,8 @@ async function parsePipixia(url) {
     }
     const cu = pickBestCover([
       ...coverCandsFrom(video.origin_cover, 10), ...coverCandsFrom(video.cover_image),
-      ...coverCandsFrom(video.cover), ...coverCandsFrom(video.dynamic_cover),
-      ...coverCandsFrom(video.animated_cover),
+      ...coverCandsFrom(video.cover), ...coverCandsFrom(video.dynamic_cover, 0, 0.4),
+      ...coverCandsFrom(video.animated_cover, 0, 0.4),
       ...coverCandsFrom(item.cover), ...coverCandsFrom(item.poster),
     ].filter(c => !isVideoUrl(c.url)));
     if (cu && /^https?:\/\//i.test(cu) && !out.find(x => x.url === cu)) out.push({ url: cu, type: 'image', role: 'cover' });
@@ -5493,8 +5513,8 @@ async function upgradeDouyinCover(media, url) {
     if (!bigSize) return media;
     if (cur) {
       const curSize = await probeImageSize(cur);
-      if (curSize > 1 && bigSize > 1 && bigSize <= curSize) return media;
-      if ((!curSize || curSize <= 1) && coverEstArea(big) <= coverEstArea(cur)) return media;
+      if (coverEstArea(big) <= coverEstArea(cur)) return media;
+      if (curSize > 1 && bigSize > 1 && bigSize <= curSize && coverEstArea(big) <= coverEstArea(cur) * 1.5) return media;
     }
     if (idx >= 0) media[idx] = { ...media[idx], url: big };
     else media.push({ url: big, type: 'image', role: 'cover' });
@@ -5535,7 +5555,7 @@ async function parseTikTokViaTikHub(url) {
           // ytfix60: TikTok封面同抖音按档评分取最大（实测首条360x640 HEIC小图）
           const cover = pickBestCover([
             ...coverCandsFrom(v.origin_cover, 10), ...coverCandsFrom(v.cover),
-            ...coverCandsFrom(v.dynamic_cover), ...coverCandsFrom(v.animated_cover),
+            ...coverCandsFrom(v.dynamic_cover, 0, 0.4), ...coverCandsFrom(v.animated_cover, 0, 0.4),
             ...coverCandsFrom(v.cover_large),
           ]);
           if (cover && cover !== playUrl) out.push({ url: cover, type: 'image', role: 'cover' });
