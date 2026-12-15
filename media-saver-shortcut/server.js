@@ -281,8 +281,8 @@ function rewriteCommentImgProxy(result) {
   };
   const comments = result.comments.map(c => {
     if (!c || typeof c !== 'object') return c;
-    const out = { ...c, imagesText: '' };
-    if (Array.isArray(c.images)) { out.images = c.images.flat(Infinity).filter(u => typeof u === 'string' && /^https?:\/\//i.test(u) && !/^https?:\/\/t\.cn\//i.test(u) && !/tvax\d*\.sinaimg\.cn/i.test(u)).map(rw); out.imagesText = out.images.join('\n'); if (!out.images.length) delete out.images; }
+    const out = { ...c, imagesText: 'none' };
+    if (Array.isArray(c.images)) { out.images = c.images.flat(Infinity).filter(u => typeof u === 'string' && /^https?:\/\//i.test(u) && !/^https?:\/\/t\.cn\//i.test(u) && !/tvax\d*\.sinaimg\.cn/i.test(u)).map(rw); out.imagesText = out.images.length ? out.images.join('\n') : 'none'; if (!out.images.length) delete out.images; }
     return out;
   });
   return { ...result, comments };
@@ -2412,7 +2412,7 @@ const commentCacheMem = new Map(); // key -> { payload, exp}
 
 function commentCacheKey(platform, identity) {
 // ytfix69: v1 缓存的是加附图之前的结果（6 小时），不换键部署后复测同一帖仍命中无图缓存；ytfix71 换 v4 同理（旧缓存无抖音/B站/X 附图）
-return 'mediasaver:comments:v13:' + crypto.createHash('sha256').update(platform + '|' + identity).digest('hex');
+return 'mediasaver:comments:v14:' + crypto.createHash('sha256').update(platform + '|' + identity).digest('hex');
 }
 async function commentCacheGet(key) {
 if (COMMENT_CACHE_OFF) return null;
