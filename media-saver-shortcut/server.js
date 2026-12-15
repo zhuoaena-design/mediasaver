@@ -7519,9 +7519,25 @@ function langToggleHtml(lang) {
   return '<div class="langrow"><span class="langsw"><button data-l="zh"' + (lang === 'zh' ? ' class="on"' : '') + ' onclick="setLang(\'zh\')">中</button><button data-l="en"' + (lang === 'en' ? ' class="on"' : '') + ' onclick="setLang(\'en\')">EN</button></span></div>';
 }
 const LANG_JS = 'function setLang(l){try{document.cookie="lu_lang="+l+"; Path=/; Max-Age=31536000; SameSite=Lax"}catch(e){}location.reload()}';
-// WhatsApp 可见性与语言共用一个判定：显式选了英文 ⇒ 按海外处理（显示）；否则回到环境猜测（中国时区+中文系统 ⇒ 国内 ⇒ 隐藏）
+// WhatsApp 只给海外买家看（2026-12-16 Jn）：中国时区（上海/重庆）⇒ 国内 ⇒ 一律隐藏，不看页面语言；
+// 非中国时区 ⇒ 海外 ⇒ 显示（海外华人中文页也显示）；时区拿不到才退回语言判定（英文页 ⇒ 海外）。
 function waGateJs(lang) {
-  return 'var LU_LANG="' + lang + '";function waGate(){try{var overseas=(LU_LANG==="en");if(!overseas){var tz=Intl.DateTimeFormat().resolvedOptions().timeZone||"";var lg=(navigator.language||"").toLowerCase();var dom=(tz==="Asia/Shanghai"||tz==="Asia/Chongqing")&&lg.indexOf("zh")===0;overseas=!dom}var els=document.querySelectorAll(".waGate");for(var i=0;i<els.length;i++)els[i].style.display=overseas?"":"none"}catch(e){}}';
+  return 'var LU_LANG="' + lang + '";function waGate(){try{var tz="";try{tz=Intl.DateTimeFormat().resolvedOptions().timeZone||""}catch(e){}var overseas;if(tz==="Asia/Shanghai"||tz==="Asia/Chongqing")overseas=false;else if(tz)overseas=true;else overseas=(LU_LANG==="en");var els=document.querySelectorAll(".waGate");for(var i=0;i<els.length;i++)els[i].style.display=overseas?"":"none"}catch(e){}}';
+}
+// 服务端 geo 判定（/contact 用）：反代/CDN 国家头能确认时直接决定下不下发 WhatsApp 卡；
+// 确认不了返回 null，页面带 waGate 客户端判定（时区）兜底，默认隐藏、判定为海外才显示。
+function overseasOf(req) {
+  try {
+    const h = (req && req.headers) || {};
+    const keys = ['cf-ipcountry', 'x-vercel-ip-country', 'cloudfront-viewer-country', 'x-country-code', 'x-country', 'x-geo-country', 'x-appengine-country'];
+    for (const k of keys) {
+      const v = String(h[k] || '').trim().toUpperCase();
+      if (!v || v === 'XX' || v === 'T1') continue;
+      if (v === 'CN' || v === 'CHN') return false;
+      if (/^[A-Z]{2,3}$/.test(v)) return true;
+    }
+  } catch (e) {}
+  return null;
 }
 function wxModalHtml(lang) {
   const S = BUY_STR[lang];
@@ -7950,17 +7966,17 @@ function guidePageHtml(lang) {
     + '</div><script>' + LANG_JS + '</' + 'script></body></html>';
 }
 
-function contactPageHtml(lang) {
+function contactPageHtml(lang, overseas) {
   const L = lang === 'en' ? 'en' : 'zh';
   const T = L === 'en' ? {
     title: 'Contact · LU Saver', h1: 'Contact us',
-    sub: 'Add us on WeChat, or message us on WhatsApp.',
+    sub: overseas === true ? 'Add us on WeChat, or message us on WhatsApp.' : 'Add us on WeChat.',
     wxT: 'WeChat', copy: 'Copy WeChat ID',
     waT: 'WhatsApp', waSub: 'For buyers outside China.', waBtn: 'Message on WhatsApp',
     foot: 'LU Saver · Original design'
   } : {
     title: '联系卖家 · LU 保存助手', h1: '联系卖家',
-    sub: '加微信联系，海外买家可用 WhatsApp。',
+    sub: overseas === true ? '加微信联系，海外买家可用 WhatsApp。' : '加微信联系。',
     wxT: '微信', copy: '复制微信号',
     waT: 'WhatsApp', waSub: '海外买家联系方式。', waBtn: '用 WhatsApp 联系',
     foot: 'LU 保存助手 · 原创设计'
@@ -7973,11 +7989,11 @@ function contactPageHtml(lang) {
     + '<div class="card"><div class="sect">' + T.wxT + LU_MARK_SM + '</div>'
     + '<div class="keybox" style="cursor:pointer" onclick="luContactCopy()" title="' + T.copy + '">Yelan516_</div>'
     + '<button class="btn blk" onclick="luContactCopy()">' + T.copy + '</button></div>'
-    + '<div class="card"><div class="sect">' + T.waT + LU_MARK_SM + '</div>'
+    + (overseas === false ? '' : '<div class="card' + (overseas === true ? '' : ' waGate') + '"' + (overseas === true ? '' : ' style="display:none"') + '><div class="sect">' + T.waT + LU_MARK_SM + '</div>'
     + '<div class="tip">' + T.waSub + '</div>'
-    + '<a class="btn blk" href="https://wa.me/qr/EFJ3YOGDCS3YI1" target="_blank" rel="noopener">' + T.waBtn + '</a></div>'
+    + '<a class="btn blk" href="https://wa.me/qr/EFJ3YOGDCS3YI1" target="_blank" rel="noopener">' + T.waBtn + '</a></div>')
     + '<div class="foot">' + T.foot + '</div>'
-    + '</div><div id="luToast"></div><script>function luContactCopy(){var t="Yelan516_";function show(){var el=document.getElementById("luToast");el.textContent="已复制微信号 Yelan516_";el.className="show";setTimeout(function(){el.className=""},2600)}function fb(){var ta=document.createElement("textarea");ta.value=t;ta.style.position="fixed";ta.style.opacity="0";document.body.appendChild(ta);ta.select();try{document.execCommand("copy")}catch(e){}document.body.removeChild(ta);show()}if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t).then(show).catch(fb)}else fb()}</' + 'script><script>' + LANG_JS + '</' + 'script></body></html>';
+    + '</div><div id="luToast"></div><script>function luContactCopy(){var t="Yelan516_";function show(){var el=document.getElementById("luToast");el.textContent="已复制微信号 Yelan516_";el.className="show";setTimeout(function(){el.className=""},2600)}function fb(){var ta=document.createElement("textarea");ta.value=t;ta.style.position="fixed";ta.style.opacity="0";document.body.appendChild(ta);ta.select();try{document.execCommand("copy")}catch(e){}document.body.removeChild(ta);show()}if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t).then(show).catch(fb)}else fb()}</' + 'script><script>' + (overseas === null || overseas === undefined ? waGateJs(L) + 'waGate();' : '') + LANG_JS + '</' + 'script></body></html>';
 }
 
 function claimPageHtml(lang) {
@@ -8635,7 +8651,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && u.pathname === '/guide') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(guidePageHtml(buyLangOf(req))); }
     // 跳转路由：指令里「去购买/联系卖家」只打开本站 /shop、/contact，真实地址在后台 linkCfg 里改
     if (req.method === 'GET' && u.pathname === '/shop') { normalizeData(); res.writeHead(302, { 'Location': data.linkCfg.shop, 'Cache-Control': 'no-store' }); return res.end(); }
-    if (req.method === 'GET' && u.pathname === '/contact') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }); return res.end(contactPageHtml(buyLangOf(req))); }
+    if (req.method === 'GET' && u.pathname === '/contact') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }); return res.end(contactPageHtml(buyLangOf(req), overseasOf(req))); }
     // B站 DASH 合流代理（签名令牌校验在 handleBiliProxy 内，无需卡密——令牌本身就是凭证）
     if (req.method === 'GET' && u.pathname === '/api/bili-proxy') return handleBiliProxy(req, res, u.searchParams.get('t'));
     // YouTube 分离流合流代理（同款：签名令牌即凭证，无需卡密）
