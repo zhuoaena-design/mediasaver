@@ -285,7 +285,7 @@ function rewriteCommentImgProxy(result) {
     if (Array.isArray(c.images)) { out.images = c.images.flat(Infinity).filter(u => typeof u === 'string' && /^https?:\/\//i.test(u) && !/^https?:\/\/t\.cn\//i.test(u) && !/tvax\d*\.sinaimg\.cn/i.test(u)).map(rw); out.imagesText = out.images.length ? out.images.join('\n') : 'none'; if (!out.images.length) delete out.images; }
     return out;
   });
-  return { ...result, comments };
+  const all = comments.flatMap(c => (c.imagesText && c.imagesText !== 'none') ? c.imagesText.split('\n') : []); return { ...result, comments, commentImagesText: all.length ? all.join('\n') : 'none' };
 }
 async function handleImgProxy(req, res, uParam, sParam) {
   const notFound = () => { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('not found'); };
@@ -2412,7 +2412,7 @@ const commentCacheMem = new Map(); // key -> { payload, exp}
 
 function commentCacheKey(platform, identity) {
 // ytfix69: v1 缓存的是加附图之前的结果（6 小时），不换键部署后复测同一帖仍命中无图缓存；ytfix71 换 v4 同理（旧缓存无抖音/B站/X 附图）
-return 'mediasaver:comments:v14:' + crypto.createHash('sha256').update(platform + '|' + identity).digest('hex');
+return 'mediasaver:comments:v15:' + crypto.createHash('sha256').update(platform + '|' + identity).digest('hex');
 }
 async function commentCacheGet(key) {
 if (COMMENT_CACHE_OFF) return null;
