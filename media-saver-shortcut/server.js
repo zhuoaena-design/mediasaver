@@ -214,6 +214,49 @@ async function parseCacheGet(key) {
   } catch { return null; }
 }
 
+// ytfix100: 帖子标题/作者备忘(30天)——热门评论分支在解析之前跑,解析缓存常未命中导致备忘录头空;
+// 解析成功时顺手存一份轻量meta(按链接+帖子ID双键),评论侧零成本读;不存媒体直链,不受签名过期影响。
+const postMetaMem = new Map();
+function postMetaKeys(rawUrl, platId) {
+  const keys = [];
+  try {
+    let u = String(rawUrl || '');
+    const m = u.match(/https?:\/\/[^\s]+/);
+    if (m) u = m[0].replace(/[。，！？、；：""''（）《》.,!?;:'")\]]+$/, '');
+    let identity = 'url:' + u;
+    try { const x = new URL(u); x.hash = ''; x.hostname = x.hostname.toLowerCase(); identity = 'url:' + x.toString(); } catch {}
+    keys.push('mediasaver:postmeta:v1:' + crypto.createHash('sha256').update(String(platId || '') + '|' + identity).digest('hex'));
+    const ref = (typeof commentPostIdOf === 'function') ? commentPostIdOf(platId, u) : null;
+    if (ref && ref.kind && ref.kind !== 'url' && ref.id) keys.push('mediasaver:postmeta:v1:' + crypto.createHash('sha256').update(String(platId || '') + '|' + ref.kind + ':' + ref.id).digest('hex'));
+  } catch {}
+  return keys;
+}
+function postMetaSet(rawUrl, platId, text) {
+  try {
+    if (!text || !(text.title || text.body || text.author)) return;
+    const payload = JSON.stringify({ t: Date.now(), title: String(text.title || text.body || '').slice(0, 500), author: String(text.author || '').slice(0, 200) });
+    for (const key of postMetaKeys(rawUrl, platId)) {
+      if (USE_REDIS && redisReady) redisCmd(['SET', key, payload, 'EX', String(30 * 24 * 3600)]).catch(() => {});
+      else { if (postMetaMem.size > 1000) postMetaMem.clear(); postMetaMem.set(key, { payload, exp: Date.now() + 30 * 24 * 3600 * 1000 }); }
+    }
+  } catch {}
+}
+async function postMetaGet(rawUrl, platId, postRef) {
+  try {
+    const keys = postMetaKeys(rawUrl, platId);
+    if (postRef && postRef.kind && postRef.kind !== 'url' && postRef.id) keys.push('mediasaver:postmeta:v1:' + crypto.createHash('sha256').update(String(platId || '') + '|' + postRef.kind + ':' + postRef.id).digest('hex'));
+    for (const key of [...new Set(keys)]) {
+      let raw = null;
+      if (USE_REDIS && redisReady) { try { raw = await redisCmd(['GET', key]); } catch {} }
+      if (!raw) { const e = postMetaMem.get(key); if (e && e.exp > Date.now()) raw = e.payload; }
+      if (!raw) continue;
+      const w = JSON.parse(raw);
+      if (w && (w.title || w.author)) return { title: String(w.title || ''), author: String(w.author || '') };
+    }
+  } catch {}
+  return { title: '', author: '' };
+}
+
 function parseCacheSet(key, payload, ttlSec) {
   // ttlSec 为 null = 永久档：Redis 不带 EX；内存兜底给 30 天 exp 防无限滞留（读侧仍按包内 t 判刷新）
   if (USE_REDIS && redisReady) {
@@ -403,7 +446,7 @@ async function parseMediaYtRetry(rawUrl, farmat, platId) {
 // 只缓存 parseMedia 的成功返回值 {media, text}；抛错/空结果天然不进缓存
 // （异常从 parseMedia 直接冒泡，走到处理器既有 catch，失败记录逻辑不变）。
 async function parseMediaCached(rawUrl, farmat, platId) {
-  if (PARSE_CACHE_OFF) return rewriteImgProxyMedia(await parseMediaYtRetry(rawUrl, farmat, platId));
+  if (PARSE_CACHE_OFF) return rewriteImgProxyMedia(await upgradeCoverInResult(await parseMediaYtRetry(rawUrl, farmat, platId)));
   const key = parseCacheKey(rawUrl, farmat, platId);
   const hit = await parseCacheGet(key).catch(() => null);
   if (hit && Array.isArray(hit.media) && hit.media.length) {
@@ -411,12 +454,13 @@ async function parseMediaCached(rawUrl, farmat, platId) {
     if (platId !== 'youtube' || await ytCachedMediaAlive(hit.media)) {
       console.log('[parse-cache] hit plat=' + platId, String(rawUrl).slice(0, 80));
       ledgerMarkCacheHit();
-      return rewriteImgProxyMedia(hit);
+      postMetaSet(rawUrl, platId, hit.text);
+      return rewriteImgProxyMedia(await upgradeCoverInResult(hit));
     }
     console.log('[parse-cache] youtube hit expired, reparse', String(rawUrl).slice(0, 80));
     parseCacheMem.delete(key);
   }
-  const r = await parseMediaYtRetry(rawUrl, farmat, platId);
+  const r = await upgradeCoverInResult(await parseMediaYtRetry(rawUrl, farmat, platId));
   // ytfix40: 完整性校验不过的结果（r.noCache，如公众号残缺）只下发不缓存，下次重解析
   if (r && r.noCache) console.log('[parse-cache] skip incomplete plat=' + platId);
   else if (r && Array.isArray(r.media) && r.media.length) {
@@ -439,6 +483,7 @@ async function parseMediaCached(rawUrl, farmat, platId) {
     } catch {}
   }
   console.log('[parse-cache] miss plat=' + platId, String(rawUrl).slice(0, 80));
+  if (r) postMetaSet(rawUrl, platId, r.text);
   return rewriteImgProxyMedia(r);
 }
 
@@ -1414,6 +1459,122 @@ const SAVER_HOSTS = /(youtube\.com|youtu\.be|instagram\.com|tiktok\.com|facebook
 const isVideoUrl = u => /\.(mp4|mov|m4v|webm|mkv)(\?|&|$)/i.test(u);
 const isImageUrl = u => /\.(jpe?g|png|webp|gif|heic|avif)(\?|&|$)/i.test(u);
 
+// ===== ytfix100 全平台封面最高档 =====
+// 旧评分 noop=1e9 一票否决:594x792的noop小图能压过1080p档(抖音实测594x792)。
+// 改按估算面积选:URL里tplv-Np/resize/shrink-aq/NxN是真实档位,cov宽高是原图尺寸只作noop/未知档估算。
+function coverEstArea(u, w, h) {
+  const x = String(u || '');
+  const area = (Number(w) || 0) * (Number(h) || 0);
+  const aspect = (Number(w) > 0 && Number(h) > 0) ? Math.max(Number(w), Number(h)) / Math.min(Number(w), Number(h)) : 16 / 9;
+  let m = x.match(/resize[:/](\d+)[:x](\d+)/i) || x.match(/crop[^/]*?(\d+)x(\d+)/i);
+  if (m) return (+m[1]) * (+m[2]);
+  m = x.match(/tplv-[a-z0-9-]*?(\d{3,4})p/i) || x.match(/shrink-aq:(\d{3,4})/i) || x.match(/dy-(\d{3,4})p/i);
+  if (m) { const n = +m[1]; return n * n * aspect; }
+  m = x.match(/[_/-](\d{3,4})x(\d{3,4})(?=[._/?&-]|$)/) || x.match(/[?&](?:w|width)=(\d{3,4})[^#]*[?&](?:h|height)=(\d{3,4})/i);
+  if (m) return (+m[1]) * (+m[2]);
+  m = x.match(/[_/-]s(\d{3,4})x(\d{3,4})/i);
+  if (m) return (+m[1]) * (+m[2]);
+  if (/noop|origin|original|large/i.test(x)) return area || 4e6;
+  if (/shrink|resize|thumb|small|360p|480p/i.test(x)) return area ? Math.min(area, 360 * 640) : 360 * 640;
+  return area || 1.2e6;
+}
+function pickBestCover(cands) {
+  let best = null, bestScore = -1;
+  for (const c of cands || []) {
+    if (!c || typeof c.url !== 'string' || !/^https?:\/\//i.test(c.url)) continue;
+    if (/watermark|dmt-logo/i.test(c.url)) continue;
+    let sc = coverEstArea(c.url, c.width, c.height);
+    if (/noop|origin|original/i.test(c.url)) sc *= 1.15;
+    if (/\.jpe?g(\?|&|$)/i.test(c.url)) sc *= 1.05;
+    if (/dynamic|animated/i.test(c.url)) sc *= 0.9;
+    sc += Number(c.bonus) || 0;
+    if (sc > bestScore) { bestScore = sc; best = c.url; }
+  }
+  return best;
+}
+function coverCandsFrom(node, bonus) {
+  const out = [];
+  if (!node) return out;
+  if (typeof node === 'string') { out.push({ url: node, bonus }); return out; }
+  if (Array.isArray(node)) { for (const e of node) out.push(...coverCandsFrom(e, bonus)); return out; }
+  if (typeof node === 'object') {
+    const w = Number(node.width) || 0, h = Number(node.height) || 0;
+    if (Array.isArray(node.url_list)) for (const e of node.url_list) {
+      if (typeof e === 'string') out.push({ url: e, width: w, height: h, bonus });
+      else if (e && typeof e.url === 'string') out.push({ url: e.url, width: Number(e.width) || w, height: Number(e.height) || h, bonus });
+    }
+    for (const k of ['url', 'src', 'img_url', 'image_url', 'cover_url']) if (typeof node[k] === 'string') out.push({ url: node[k], width: w, height: h, bonus });
+  }
+  return out;
+}
+// 已知CDN尺寸档改写候选(全部探活验证后才替换,失败保留原封面;签名档字节系不改后缀)
+function coverUpgradeCands(u) {
+  const x = String(u || ''); const out = [];
+  const add = v => { if (v && v !== x && !out.includes(v)) out.push(v); };
+  if (/pbs\.twimg\.com\/media\//i.test(x)) add(x.replace(/([?&]name=)[^&]+/i, '$1orig') + (/[?&]name=/i.test(x) ? '' : (x.includes('?') ? '&' : '?') + 'name=orig'));
+  if (/i\.pinimg\.com\/(236x|474x|564x|736x)\//i.test(x)) add(x.replace(/i\.pinimg\.com\/(236x|474x|564x|736x)\//i, 'i.pinimg.com/originals/'));
+  if (/(fbcdn\.net|cdninstagram\.com)/i.test(x)) {
+    add(x.replace(/_s\d+x\d+/gi, '').replace(/_p\d+x\d+/gi, '').replace(/stp=dst-jpg_[^&]*/i, 'stp=dst-jpg'));
+    add(x.replace(/stp=[^&]*/i, 'stp=dst-jpg'));
+  }
+  if (/i\.vimeocdn\.com/i.test(x)) { add(x.replace(/_d_\d+x\d+/i, '_d_1920x1080').replace(/_(\d{2,4})(?=\.(jpe?g|png|webp))/i, '_1920')); add(x.replace(/_d_\d+x\d+/i, '_d_1280x720').replace(/_(\d{2,4})(?=\.(jpe?g|png|webp))/i, '_1280')); }
+  if (/static-cdn\.jtvnw\.net/i.test(x)) add(x.replace(/-\d+x\d+(?=\.(jpe?g|png|webp))/i, '-1920x1080'));
+  if (/preview\.redd\.it/i.test(x)) add(x.replace(/preview\.redd\.it/i, 'i.redd.it').split('?')[0]);
+  if (/picx\.zhimg\.com/i.test(x)) add(x.replace(/_(\d+w|b|hd|720w|1440w)(?=\.(jpe?g|png|webp))/i, '_r'));
+  if (/(hdslb\.com|biliimg\.com)/i.test(x) && x.includes('@')) add(x.split('@')[0]);
+  if (/i\.ytimg\.com\/vi\/[^/]+\/(hqdefault|mqdefault|sddefault|default)\.jpg/i.test(x)) { add(x.replace(/\/(hqdefault|mqdefault|sddefault|default)\.jpg/i, '/maxresdefault.jpg')); add(x.replace(/\/(hqdefault|mqdefault|sddefault|default)\.jpg/i, '/hq720.jpg')); }
+  if (/(googleusercontent\.com|ggpht\.com)/i.test(x)) add(x.replace(/=[swh]\d+[^/?#]*$/i, '=s0'));
+  if (/mmbiz\.qpic\.cn/i.test(x)) add(x.replace(/\/(\d+)(\?.*)?$/i, '/0$2'));
+  return out;
+}
+async function probeImageSize(u) {
+  try {
+    const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 3000);
+    let r;
+    try { r = await fetch(u, { signal: ctl.signal, redirect: 'follow', headers: { 'User-Agent': 'Mozilla/5.0', Range: 'bytes=0-0' } }); }
+    finally { clearTimeout(to); }
+    const ct = (r.headers.get('content-type') || '').toLowerCase();
+    const cr = r.headers.get('content-range') || '';
+    const total = Number((cr.match(/\/(\d+)$/) || [])[1]) || Number(r.headers.get('content-length')) || 0;
+    try { if (r.body) await r.body.cancel(); } catch {}
+    if ((r.ok || r.status === 206) && ct.startsWith('image/')) return total || 1;
+  } catch {}
+  return 0;
+}
+const coverUpgradeMemo = new Map();
+async function upgradeCoverInResult(result) {
+  try {
+    if (!result || !Array.isArray(result.media)) return result;
+    const coverIdxs = result.media.map((x, i) => (x && x.role === 'cover' && typeof x.url === 'string') ? i : -1).filter(i => i >= 0);
+    if (!coverIdxs.length) return result;
+    if (coverIdxs.length > 1) {
+      let bestI = coverIdxs[0];
+      for (const i of coverIdxs) if (coverEstArea(result.media[i].url, result.media[i].width, result.media[i].height) > coverEstArea(result.media[bestI].url, result.media[bestI].width, result.media[bestI].height)) bestI = i;
+      result.media = result.media.filter((x, i) => !(x && x.role === 'cover') || i === bestI);
+    }
+    const idx = result.media.findIndex(x => x && x.role === 'cover' && typeof x.url === 'string');
+    const cur = result.media[idx].url;
+    if (coverUpgradeMemo.has(cur)) { const v = coverUpgradeMemo.get(cur); if (v && v !== cur) result.media[idx] = { ...result.media[idx], url: v }; return result; }
+    const cands = coverUpgradeCands(cur);
+    if (!cands.length) return result;
+    const curSize = await probeImageSize(cur);
+    for (const cand of cands) {
+      const sz = await probeImageSize(cand);
+      if (!sz) continue;
+      if (/i\.ytimg\.com/i.test(cand) && sz <= 8000) continue;
+      if (curSize > 1 && sz > 1 && sz <= curSize) continue;
+      result.media[idx] = { ...result.media[idx], url: cand };
+      if (coverUpgradeMemo.size > 1000) coverUpgradeMemo.clear();
+      coverUpgradeMemo.set(cur, cand);
+      console.log('[parse] cover upgraded', cur.slice(0, 60), '->', cand.slice(0, 60));
+      return result;
+    }
+    if (coverUpgradeMemo.size > 1000) coverUpgradeMemo.clear();
+    coverUpgradeMemo.set(cur, cur);
+  } catch {}
+  return result;
+}
+
 // 通用媒体收集器：递归扫解析服务的返回 JSON，把视频/图片直链都收齐（图文、轮播一张不漏）
 // 注意：不要按域名/缩略图字样排除 scontent 等 CDN 链接——Instagram 的帖子原图本身就托管在 scontent 上，排掉等于把正文图片排没了
 // ytfix40: 占位图过滤——app_logo/图标/头像类不是帖子媒体，头条视频曾把 app_logo 当媒体假成功
@@ -1463,7 +1624,7 @@ function collectMedia(node, out) {
     for (const vl of versionLists) {
       if (Array.isArray(vl.arr) && vl.arr.length) {
         const sorted = vl.arr.filter(c => c && typeof (c.url || c.src) === 'string')
-          .sort((a, b) => (Number(b.width) || 0) * (Number(b.height) || 0) - (Number(a.width) || 0) * (Number(a.height) || 0));
+          .sort((a, b) => (((Number(b.width) || 0) * (Number(b.height) || 0)) || coverEstArea(b.url || b.src, b.width, b.height)) - (((Number(a.width) || 0) * (Number(a.height) || 0)) || coverEstArea(a.url || a.src, a.width, a.height)));
         if (sorted.length && !isPlaceholderImg(sorted[0].url || sorted[0].src)) {
           const it = { url: sorted[0].url || sorted[0].src, type: vl.kind };
           if (Number(sorted[0].width)) it.width = Number(sorted[0].width);
@@ -2140,7 +2301,7 @@ async function parseViaSaver(url, farmat) {
       if (vid) {
         cover = await ytBestCover(vid);
       }
-      const th = cover || d.thumb || d.thumbnail || (Array.isArray(d.thumbnails) ? (d.thumbnails[0] && (d.thumbnails[0].url || d.thumbnails[0])) : null);
+      const th = cover || pickBestCover([...coverCandsFrom(d.thumb), ...coverCandsFrom(d.thumbnail), ...(Array.isArray(d.thumbnails) ? d.thumbnails.flatMap(t => coverCandsFrom(t)) : [])]);
       if (typeof th === 'string' && /^https?:\/\//i.test(th) && !out.find(m => m.url === th)) out.push({ url: th, type: 'image', role: 'cover' });
     }
     if (!out.length || isCoverOnly(out)) throw new Error('付费解析通道没有返回媒体');
@@ -2180,9 +2341,7 @@ async function parseViaSaver(url, farmat) {
     const ipi = deepFindWhere(d, o => o && typeof o === 'object' && o.image_post_info && Array.isArray(o.image_post_info.images));
     if (ipi) {
       for (const im of ipi.image_post_info.images) {
-        const u = firstUrl(im && im.display_image && im.display_image.url_list)
-          || firstUrl(im && im.origin_image && im.origin_image.url_list)
-          || firstUrl(im && im.url_list);
+        const u = pickBestCover([...coverCandsFrom(im && im.origin_image, 10), ...coverCandsFrom(im && im.display_image), ...coverCandsFrom(im && im.url_list)]);
         if (u && !media.find(x => x.url === u)) media.push({ url: u, type: 'image' });
       }
     }
@@ -2214,20 +2373,27 @@ async function parseViaSaver(url, farmat) {
     }
   }
   if (!media.length || isCoverOnly(media)) throw new Error('付费解析通道没有返回媒体');
-  // ytfix60: Saver通用通道补封面（Pinterest/Snapchat实测无cover项，保存封面菜单无图可存）
+  // ytfix60/100: Saver通用通道补封面——深扫全部cover类字段按估算面积取最高档
+  // (旧版首字段首来源胜出,小thumb压过大thumbnails;重复URL时给已有条目标role,不再丢封面角色)
   if (media.some(m => m.type === 'video') && !media.some(m => m.role === 'cover')) {
-    let th = null;
-    for (const src of [d, d.data, d.result]) {
-      if (!src || typeof src !== 'object' || th) continue;
-      if (typeof src.thumb === 'string') th = src.thumb;
-      else if (typeof src.thumbnail === 'string') th = src.thumbnail;
-      else if (typeof src.cover === 'string') th = src.cover;
-      else if (Array.isArray(src.thumbnails) && src.thumbnails.length) {
-        const ts = src.thumbnails.map(t => (t && typeof t === 'object') ? { u: t.url, a: (Number(t.width)||0)*(Number(t.height)||0) } : { u: t, a: 0 }).filter(t => typeof t.u === 'string');
-        ts.sort((a,b) => b.a - a.a); if (ts.length) th = ts[0].u;
+    const cands = [];
+    const seenObj = new Set();
+    const walkCov = (o, depth) => {
+      if (!o || typeof o !== 'object' || depth > 8 || seenObj.has(o)) return;
+      seenObj.add(o);
+      for (const [k, v] of Object.entries(o)) {
+        if (/^(thumb|thumbnail|cover|poster|preview|display_url|thumbnail_src|cover_url|poster_url|thumbnail_url|image_url)$/i.test(k)) cands.push(...coverCandsFrom(v));
+        else if (/^thumbnails$/i.test(k) && Array.isArray(v)) for (const t of v) cands.push(...coverCandsFrom(t));
+        else walkCov(v, depth + 1);
       }
+    };
+    walkCov(d, 0);
+    const th = pickBestCover(cands.filter(c => !isPlaceholderImg(c.url) && !isVideoUrl(c.url)));
+    if (th && /^https?:\/\//i.test(th)) {
+      const ex = media.find(m => m.url === th);
+      if (ex) { if (ex.type === 'image') ex.role = 'cover'; }
+      else media.push({ url: th, type: 'image', role: 'cover' });
     }
-    if (th && /^https?:\/\//i.test(th) && !media.find(m => m.url === th)) media.push({ url: th, type: 'image', role: 'cover' });
   }
   // 正文（尽力而为）：all-in-one 顶层或 data/result 里的标题/描述/文案/作者字段，带了就一并返回
   // 覆盖 Instagram/TikTok/Facebook/X/Threads 与新增的 Pinterest（title+description）/Vimeo（title+description）/Twitch（title）/Likee（desc）/Snapchat（title）
@@ -2363,13 +2529,20 @@ function capStr(s, n) {
 // ytfix61: YT封面实测(4样本) maxres/hq720同为1280x720上限,无更大档;hq720偶有更大字节(aqz 179KB vs108KB)
 // 两档都探取字节大者,占位小图<=8KB排除,无720档退hqdefault
 async function ytBestCover(vid){
-  let best=null,bestLen=8000;
-  for(const q of ['maxresdefault','hq720']){
-    try{const cu=`https://i.ytimg.com/vi/${vid}/${q}.jpg`;const cr=await fetch(cu,{headers:{'User-Agent':'Mozilla/5.0'}});if(!cr.ok)continue;const buf=Buffer.from(await cr.arrayBuffer());if(buf.length>bestLen){best=cu;bestLen=buf.length;}}catch{}
-  }
-  if(best)return best;
-  try{const cu=`https://i.ytimg.com/vi/${vid}/hqdefault.jpg`;const cr=await fetch(cu,{headers:{'User-Agent':'Mozilla/5.0'}});if(cr.ok){const buf=Buffer.from(await cr.arrayBuffer());if(buf.length>8000)return cu;}}catch{}
-  return null;
+  const probe = async (q) => {
+    try {
+      const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 4000);
+      const cu = `https://i.ytimg.com/vi/${vid}/${q}.jpg`;
+      let cr; try { cr = await fetch(cu, { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: ctl.signal }); } finally { clearTimeout(to); }
+      if (!cr.ok) return null;
+      const buf = Buffer.from(await cr.arrayBuffer());
+      return buf.length > 8000 ? { cu, len: buf.length } : null;
+    } catch { return null; }
+  };
+  const top = (await Promise.all([probe('maxresdefault'), probe('hq720')])).filter(Boolean).sort((a, b) => b.len - a.len)[0];
+  if (top) return top.cu;
+  const sd = await probe('sddefault'); if (sd) return sd.cu;
+  const hq = await probe('hqdefault'); return hq ? hq.cu : null;
 }
 function makeText(parts, url) {
   if (!parts) return null;
@@ -2421,7 +2594,7 @@ const commentCacheMem = new Map(); // key -> { payload, exp}
 
 function commentCacheKey(platform, identity) {
 // ytfix69: v1 缓存的是加附图之前的结果（6 小时），不换键部署后复测同一帖仍命中无图缓存；ytfix71 换 v4 同理（旧缓存无抖音/B站/X 附图）
-return 'mediasaver:comments:v30:' + crypto.createHash('sha256').update(platform + '|' + identity).digest('hex');
+return 'mediasaver:comments:v31:' // ytfix100: v30缓存了标题/作者为空的备忘录头,换键作废 + crypto.createHash('sha256').update(platform + '|' + identity).digest('hex');
 }
 async function commentCacheGet(key) {
 if (COMMENT_CACHE_OFF) return null;
@@ -2613,7 +2786,7 @@ return [];
 // 抖音/TikTok 同系：data.comments[]，user.nickname / avatar_thumb.url_list / digg_count / create_time
 function normalizeAwemeComments(data) {
 const list = firstArrayOf(data, ['comments']);
-// ytfix98: TikTok附图评论点赞常0/1, 按点赞截前20会截掉带图评论; count50同调用不加成本, 20名外带图补最多10条
+// ytfix99: 抖音同系同坑 count20->50(补图逻辑共用normalizeAwemeComments); ytfix98: TikTok附图评论点赞常0/1, 按点赞截前20会截掉带图评论; count50同调用不加成本, 20名外带图补最多10条
 const all = finalizeComments(list.map(c => {
 if (!c || typeof c!== 'object') return null;
 const user = c.user || {};
@@ -2816,18 +2989,59 @@ return { comments, original};
 }
 
 // 解析缓存里现成的帖子文案（买家刚存过媒体时命中，零成本补标题/作者）
-async function commentPostFromParseCache(url, platform) {
+// ytfix100: 旧版只试 farmat='' 一把键,指令解析带档位(如1080)时键对不上必空;改试全部档位键
+// + postMeta备忘(解析时存的标题/作者,30天)。仍零付费调用。
+async function commentPostFromParseCache(url, platform, postRef, altUrl) {
 try {
-const keys = [parseCacheKey(url, '', platform)];
-if (platform === 'youtube') keys.push(parseCacheKey(url, '1080', platform));
-for (const k of keys) {
-const hit = await parseCacheGet(k).catch(() => null);
+const meta = await postMetaGet(url, platform, postRef);
+if (meta.title || meta.author) return meta;
+if (altUrl && altUrl !== url) { const m2 = await postMetaGet(altUrl, platform, postRef); if (m2.title || m2.author) return m2; }
+const farmats = ['', '1080', '720', '2160', '1440', '480', '360', '240', '144', 'mp3'];
+for (const u of [...new Set([url, altUrl].filter(Boolean))]) {
+for (const f of farmats) {
+const hit = await parseCacheGet(parseCacheKey(u, f, platform)).catch(() => null);
 if (hit && hit.text && (hit.text.title || hit.text.body || hit.text.author)) {
 return { title: capStr(toPlain(hit.text.title || hit.text.body || ''), 500), author: capStr(toPlain(hit.text.author || ''), 200)};
 }
 }
+}
 } catch {}
 return { title: '', author: ''};
+}
+// ytfix100: 免费OG兜底补备忘录头——评论分支在解析前跑,缓存/meta都没有时抓帖子页og:title/author;
+// 只在标题或作者缺失时抓一次(4s超时,失败静默留空),不花付费调用、不动成本。通用站名不冒充标题。
+async function commentPostFromOg(platform, url) {
+try {
+if (!/^https?:\/\//i.test(url)) return { title: '', author: '' };
+const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 4000);
+let html = '';
+try {
+const r = await fetch(url, { redirect: 'follow', signal: ctl.signal, headers: { 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1', 'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8' } });
+if (!r.ok) return { title: '', author: '' };
+html = (await r.text()).slice(0, 600000);
+} finally { clearTimeout(to); }
+const metaOf = (names) => {
+for (const n of names) {
+const re1 = new RegExp('<meta[^>]+(?:property|name)=["\']' + n.replace(/[:]/g, '\\:') + '["\'][^>]*content=["\']([^"\']+)["\']', 'i');
+const re2 = new RegExp('<meta[^>]+content=["\']([^"\']+)["\'][^>]*(?:property|name)=["\']' + n.replace(/[:]/g, '\\:') + '["\']', 'i');
+const m = html.match(re1) || html.match(re2);
+if (m && m[1].trim()) return capStr(htmlToText(m[1]), 500);
+}
+return '';
+};
+let title = metaOf(['og:title', 'twitter:title']);
+if (!title) { const tm = html.match(/<title[^>]*>([^<]+)<\/title>/i); if (tm) title = capStr(htmlToText(tm[1]), 500); }
+title = title.replace(/\s*[-_|]\s*(抖音|哔哩哔哩|bilibili|微博|快手|TikTok|Instagram|YouTube|X|哔哩哔哩弹幕视频网).*$/i, '').trim();
+if (/^(抖音|哔哩哔哩|bilibili|微博|快手|tiktok|instagram|youtube|x|登录|验证码|安全验证)$/i.test(title)) title = '';
+let author = metaOf(['author', 'og:video:actor', 'twitter:creator']);
+author = author.replace(/^@/, '').trim();
+if (/^(抖音|哔哩哔哩|bilibili|微博|快手|tiktok|instagram|youtube)$/i.test(author)) author = '';
+// B站页内嵌JSON的owner.name / 抖音desc+nickname(免费页里现成,OG缺失时补)
+if (!author) { const m = html.match(/"owner"\s*:\s*\{[^}]*?"name"\s*:\s*"([^"]{1,60})"/); if (m) author = capStr(htmlToText(m[1]), 200); }
+if (!title && platform === 'douyin') { const m = html.match(/"desc"\s*:\s*"([^"]{2,200})"/); if (m) { try { title = capStr(toPlain(JSON.parse('"' + m[1] + '"')), 500); } catch {} } }
+if (!author && platform === 'douyin') { const m = html.match(/"nickname"\s*:\s*"([^"]{1,60})"/); if (m) { try { author = capStr(toPlain(JSON.parse('"' + m[1] + '"')), 200); } catch {} } }
+return { title, author: capStr(author, 200) };
+} catch { return { title: '', author: '' }; }
 }
 function commentAuthorFromUrl(platform, url) {
 let m = null;
@@ -3023,13 +3237,13 @@ const e = new Error('链接里没找到帖子ID: ' + platform); e.buyer = '链�
 }
 }
 
-const cachedPost = await commentPostFromParseCache(inputUrl, platform);
+const cachedPost = await commentPostFromParseCache(inputUrl, platform, postRef, url);
 let title = detailMeta.title || cachedPost.title || '';
 let author = detailMeta.author || cachedPost.author || '';
 let comments = [];
 
 if (platform === 'douyin') {
-const data = await tikhub('/api/v1/douyin/app/v3/fetch_video_comments?aweme_id=' + encodeURIComponent(postRef.id) + '&cursor=0&count=20');
+const data = await tikhub('/api/v1/douyin/app/v3/fetch_video_comments?aweme_id=' + encodeURIComponent(postRef.id) + '&cursor=0&count=50');
 comments = normalizeAwemeComments(data);
 } else if (platform === 'tiktok') {
 const data = await tikhub('/api/v1/tiktok/app/v3/fetch_video_comments?aweme_id=' + encodeURIComponent(postRef.id) + '&cursor=0&count=50');
@@ -3111,6 +3325,13 @@ if (!author) author = r.original.author || '';
 }
 
 if (!author) author = commentAuthorFromUrl(platform, url) || '';
+// ytfix100: 头仍缺时免费OG兜底(一次抓页);拿到就存meta,同帖下次零抓取
+if (!title || !author) {
+const og = await commentPostFromOg(platform, url);
+if (!title && og.title) title = og.title;
+if (!author && og.author) author = og.author;
+if (title || author) postMetaSet(inputUrl, platform, { title, author });
+}
 const imgIncomplete = await resolveCommentImageLinks(comments);
 // ytfix90: 验图与 img-proxy 同一套判定(占位图剔除)+Referer 按图床选(旧版写死微博, B站/X 附图可能被误杀); 验图剔掉任何一张不缓存
 let verifyDropped = false;
@@ -3213,17 +3434,19 @@ function extractDouyin(data) {
     // origin_cover 缺失时回落 cover/dynamic_cover，行为与旧版一致。url_list 里避开带 resize 的裁切档。
     // ytfix58: origin_cover.url_list 首条常是 tplv-dy-360p 签名小图（实测360×639，改后缀403签名失效）；
     // 扫 origin/cover/dynamic/animated 全部 url_list，按处理档评分取最大（noop>1080p>720p>360p，resize垫底）
-    const covScore = u => /noop/i.test(u) ? 1e9 : (/tplv-dy-(\d+)p/i.test(u) ? (+u.match(/tplv-dy-(\d+)p/i)[1]) * 1000 : (/resize/i.test(u) ? 1 : 5e5));
-    let cu = null, cuScore = -1;
-    for (const cov of [aw.video.origin_cover, aw.video.cover, aw.video.dynamic_cover, aw.video.animated_cover]) {
-      const list = cov && Array.isArray(cov.url_list) ? cov.url_list : [];
-      const area = (Number(cov && cov.width) || 0) * (Number(cov && cov.height) || 0);
-      for (const x of list) {
-        if (typeof x !== 'string' || !/^https?:\/\//i.test(x)) continue;
-        const sc = covScore(x) + Math.min(area, 4e6) / 1e4;
-        if (sc > cuScore) { cuScore = sc; cu = x; }
-      }
-    }
+    // ytfix100: 按估算面积取最高档(旧noop一票否决,594x792小图压过1080p档);
+    // 图文帖首图原图/image_post_info/big_thumbs一并入围——封面就是首图时原图档最大
+    const firstImg = Array.isArray(aw.images) && aw.images.length ? aw.images[0] : null;
+    const ipiFirst = aw.image_post_info && Array.isArray(aw.image_post_info.images) && aw.image_post_info.images.length ? aw.image_post_info.images[0] : null;
+    const cu = pickBestCover([
+      ...coverCandsFrom(aw.video.origin_cover, 10),
+      ...coverCandsFrom(aw.video.cover),
+      ...coverCandsFrom(aw.video.dynamic_cover),
+      ...coverCandsFrom(aw.video.animated_cover),
+      ...coverCandsFrom(aw.video.big_thumbs),
+      ...coverCandsFrom(firstImg, 5),
+      ...(ipiFirst ? [...coverCandsFrom(ipiFirst.origin_image, 10), ...coverCandsFrom(ipiFirst.display_image)] : []),
+    ]);
     if (cu && !out.find(x => x.url === cu)) out.push({ url: cu, type: 'image', role: 'cover' });
   }
   if (Array.isArray(aw.images)) {
@@ -3239,8 +3462,8 @@ function extractDouyin(data) {
     };
     for (const img of aw.images) {
       const list = (img && img.url_list) || [];
-      // 同一张图有多个档位：优先 jpeg（url_list[0] 常是最压缩的 webp）；不要用 download_url_list，那是带官方水印的版本
-      const u = list.find(x => /\.jpe?g(\?|&|$)/i.test(x)) || list[0];
+      // 同一张图多档按估算面积取最高(jpeg小幅加分);不要用 download_url_list，那是带官方水印的版本
+      const u = pickBestCover(coverCandsFrom(img)) || list[0];
       if (u) {
         const k = imgKey(u);
         const prev = seenImg.get(k);
@@ -3487,20 +3710,18 @@ function extractKuaishou(data) {
     // ytfix58: 递归扫全部 cover 字段（app载荷 coverUrls/webpCoverUrl/cover_url 等多处并存，
     // deepFind 只取首处常是360×640小图）；带尺寸取面积最大，无尺寸作兜底候选
     {
-      let best = null, bestArea = 0, fallback = null;
+      let best = null, bestArea = -1, fallback = null;
       const seen = new Set();
       const walk = (o, depth) => {
         if (!o || typeof o !== 'object' || depth > 8 || seen.has(o)) return;
         seen.add(o);
         for (const [k, v] of Object.entries(o)) {
           if (/cover|poster|thumbnail/i.test(k)) {
-            const entries = Array.isArray(v) ? v : [v];
-            for (const e of entries) {
-              const u = typeof e === 'string' ? e : (e && e.url);
-              if (!covOk(u)) continue;
-              const area = e && typeof e === 'object' ? (Number(e.width) || 0) * (Number(e.height) || 0) : 0;
-              if (area > bestArea) { bestArea = area; best = u; }
-              else if (!fallback) fallback = u;
+            for (const c of coverCandsFrom(v)) {
+              if (!covOk(c.url)) continue;
+              const area = coverEstArea(c.url, c.width, c.height);
+              if (area > bestArea) { bestArea = area; best = c.url; }
+              if (!fallback) fallback = c.url;
             }
           }
           walk(v, depth + 1);
@@ -3539,7 +3760,7 @@ function extractKuaishou(data) {
   if (!out.length && data && Array.isArray(data.photos)) {
     for (const ph of data.photos) {
       const covs = (ph && Array.isArray(ph.cover_urls)) ? ph.cover_urls : [];
-      const u = covs.map(c => c && c.url).find(x => typeof x === 'string' && /^https?:\/\//i.test(x));
+      const u = pickBestCover(covs.flatMap(c => coverCandsFrom(c))) || covs.map(c => c && c.url).find(x => typeof x === 'string' && /^https?:\/\//i.test(x));
       if (u && !out.find(x => x.url === u)) out.push({ url: u, type: 'image' });
       const ep = ph && ph.ext_params;
       if (ep) {
@@ -3549,6 +3770,7 @@ function extractKuaishou(data) {
       }
     }
   }
+  if (!out.some(x => x.role === 'cover')) { const fi = out.find(x => x.type === 'image'); if (fi && !out.some(x => x.type === 'video')) fi.role = 'cover'; }
   return out;
 }
 
@@ -3842,15 +4064,19 @@ function extractWeibo(data, out) {
       };
       scanCov(data, 0);
       const specScore = u => {
-        const m = String(u).match(/\/(large|or[hj]?(\d+)|mw(\d+)|osize|bmiddle|thumbnail|small|square)\//i);
+        const m = String(u).match(/\/(large|or[hj]?(\d+)|mw(\d+)|osize|bmiddle|thumbnail|small|square|crop\.[^/]+)\//i);
         if (!m) return 1;
         if (/large|osize/i.test(m[1])) return 1e9;
         const n = parseInt(m[2] || m[3] || '0', 10);
         return n ? n * n : 100;
       };
-      covCands.sort((a, b) => specScore(b) - specScore(a));
-      const ppBig = covCands.length ? weiboLargestUrl(covCands[0]) : null;
-      if (typeof ppBig === 'string' && isImageUrl(ppBig) && !out.find(x => x.url === ppBig)) out.push({ url: ppBig, type: 'image', role: 'cover' });
+      // ytfix100: 以page_pic的pic_id为准(深扫pic_big可能是正文/转发图,规格大却串图);同id才比规格
+      const ppId = typeof pp === 'string' ? (pp.split('?')[0].split('/').pop() || '') : '';
+      const sameId = ppId ? covCands.filter(u => String(u).split('?')[0].split('/').pop() === ppId) : [];
+      const pool = sameId.length ? sameId : covCands;
+      pool.sort((a, b) => specScore(b) - specScore(a));
+      const ppBig = pool.length ? weiboLargestUrl(pool[0]) : null;
+      if (typeof ppBig === 'string' && (isImageUrl(ppBig) || /sinaimg\.cn/i.test(ppBig)) && !out.find(x => x.url === ppBig)) out.push({ url: ppBig, type: 'image', role: 'cover' });
     }
   }
 }
@@ -4079,19 +4305,19 @@ function extractByteDance(data, out) {
     }
   }
   if (out.some(m => m.type === 'video')) {
-    // ytfix60: 西瓜封面全候选按档评分取最大（实测首处648x864）
-    let cu = null, cuSc = -1;
-    const covScoreX = u => /noop/i.test(u) ? 1e9 : (/tplv-[a-z-]*?(\d+)p/i.test(u) ? (+u.match(/tplv-[a-z-]*?(\d+)p/i)[1]) * 1000 : (/resize/i.test(u) ? 1 : 5e5));
-    const considerCov = v => {
-      if (!v) return;
-      if (typeof v === 'string') { const sc = covScoreX(v); if (/^https?:\/\//i.test(v) && sc > cuSc) { cuSc = sc; cu = v; } return; }
-      if (typeof v === 'object') {
-        const area = (Number(v.width) || 0) * (Number(v.height) || 0);
-        const list = Array.isArray(v.url_list) ? v.url_list : (v.url ? [v.url] : []);
-        for (const x of list) { if (typeof x !== 'string' || !/^https?:\/\//i.test(x)) continue; const sc = covScoreX(x) + Math.min(area, 4e6) / 1e4; if (sc > cuSc) { cuSc = sc; cu = x; } }
+    // ytfix60/100: 西瓜/头条封面全字段全部出现处按估算面积取最高档(deepFind只取首处会漏大图)
+    const cands = [];
+    const seenO = new Set();
+    const walkCov = (o, depth) => {
+      if (!o || typeof o !== 'object' || depth > 8 || seenO.has(o)) return;
+      seenO.add(o);
+      for (const [k, v] of Object.entries(o)) {
+        if (/^(poster_url|detail_video_large_image|cover_image|origin_cover|cover|dynamic_cover|animated_cover|poster|thumbnail|big_thumbs)$/i.test(k)) cands.push(...coverCandsFrom(v, /origin|large/i.test(k) ? 10 : 0));
+        else walkCov(v, depth + 1);
       }
     };
-    for (const k of ['poster_url','detail_video_large_image','cover_image','origin_cover','cover','dynamic_cover','animated_cover','poster']) considerCov(deepFind(data, k));
+    walkCov(data, 0);
+    const cu = pickBestCover(cands.filter(c => !isVideoUrl(c.url)));
     if (cu && /^https?:\/\//i.test(cu) && !out.find(m => m.url === cu)) out.push({ url: cu, type: 'image', role: 'cover' });
   }
 }
@@ -4427,8 +4653,12 @@ async function parsePipixia(url) {
         out.push(item);
       }
     }
-    const cov = video.cover_image || video.cover || item.cover;
-    const cu = cov ? (typeof cov === 'string' ? cov : (cov.url || firstUrlListEntry(cov.url_list))) : null;
+    const cu = pickBestCover([
+      ...coverCandsFrom(video.origin_cover, 10), ...coverCandsFrom(video.cover_image),
+      ...coverCandsFrom(video.cover), ...coverCandsFrom(video.dynamic_cover),
+      ...coverCandsFrom(video.animated_cover), ...coverCandsFrom(video.big_thumbs),
+      ...coverCandsFrom(item.cover), ...coverCandsFrom(item.poster),
+    ].filter(c => !isVideoUrl(c.url)));
     if (cu && /^https?:\/\//i.test(cu) && !out.find(x => x.url === cu)) out.push({ url: cu, type: 'image', role: 'cover' });
   }
   // 图文帖：图片列表
@@ -4443,6 +4673,7 @@ async function parsePipixia(url) {
       if (out.length) break;
     }
   }
+  if (!out.some(x => x.role === 'cover') && !out.some(x => x.type === 'video')) { const fi = out.find(x => x.type === 'image'); if (fi) fi.role = 'cover'; }
   if (!out.length) collectMedia(data, out);
   const it = item && typeof item === 'object' ? item : {};
   const authorObj = it.author || it.user;
@@ -4555,8 +4786,12 @@ function extractZhihu(data, out) {
     }
   }
   // 专栏文章封面（title_image / image_url）：没被正文收录时补到图片队首，并标 role=cover
-  const coverRaw = deepFind(data, 'title_image') || deepFind(data, 'image_url');
-  const cover = typeof coverRaw === 'string' ? coverRaw : null;
+  const zhCands = [];
+  for (const [k, bonus] of [['title_image', 20], ['cover', 10], ['image_url', 0], ['thumbnail', -10]]) {
+    const v = deepFind(data, k);
+    if (v) zhCands.push(...coverCandsFrom(v, bonus));
+  }
+  const cover = pickBestCover(zhCands.filter(c => !/avatar|head|face/i.test(c.url)));
   if (cover) {
     const ex = out.find(x => x.url === cover);
     if (ex) { if (ex.type === 'image' && !ex.role) ex.role = 'cover'; }
@@ -4665,11 +4900,13 @@ function extractWechatMp(data, out) {
   // ytfix40: 公众号长文可达 46+ 图，20 上限会截断；放宽到 60
   const push = (url, type) => { if (url && /^https?:\/\//i.test(url) && !out.find(x => x.url === url) && out.length < 60) out.push({ url, type }); };
   // 封面：不同结构里字段名不一（原始结构是 msg_cdn_url），逐个试
-  let cover = null;
-  for (const k of ['msg_cdn_url', 'cdn_url', 'cover_image', 'cover_url', 'cover', 'thumb_url', 'pic_url']) {
+  const wxCands = [];
+  for (const [k, bonus] of [['msg_cdn_url', 30], ['cdn_url', 20], ['cover_image', 10], ['cover_url', 10], ['cover', 0], ['pic_url', 0], ['thumb_url', -20]]) {
     const v = deepFind(data, k);
-    if (typeof v === 'string' && /^https?:\/\//i.test(v)) { cover = upgradeWxImg(v); break; }
+    if (typeof v === 'string' && /^https?:\/\//i.test(v)) wxCands.push({ url: upgradeWxImg(v), bonus });
+    else if (v && typeof v === 'object') for (const c of coverCandsFrom(v, bonus)) wxCands.push({ ...c, url: upgradeWxImg(c.url) });
   }
+  const cover = pickBestCover(wxCands);
   // 文章图片清单（原始结构 data.itemPictureUrls）
   const pics = deepFind(data, 'itemPictureUrls') || deepFind(data, 'pictureUrls');
   if (Array.isArray(pics)) for (const p of pics) {
@@ -4838,11 +5075,14 @@ function extractReddit(post, out) {
     const still = (gm.still && typeof gm.still === 'object') ? gm.still : null;
     if (still) {
       let bestS = null;
-      for (const k of ['source', 'xxxlarge', 'xxlarge', 'xlarge', 'large', 'medium', 'small']) {
+      const tierRank = { source: 7, xxxlarge: 6, xxlarge: 5, xlarge: 4, large: 3, medium: 2, small: 1 };
+      for (const k of Object.keys(tierRank)) {
         const s = still[k];
         if (s && typeof s.url === 'string') {
-          const w = Number((s.dimensions && s.dimensions.width) || 0);
-          if (!bestS || w > bestS.w) bestS = { url: s.url, w };
+          const w = Number((s.dimensions && s.dimensions.width) || s.width || 0);
+          const h = Number((s.dimensions && s.dimensions.height) || s.height || 0);
+          const score = (w * h) || tierRank[k];
+          if (!bestS || score > bestS.score) bestS = { url: s.url.replace(/&amp;/g, '&'), score };
         }
       }
       if (bestS) {
@@ -4927,11 +5167,22 @@ function extractReddit(post, out) {
   // 单图帖：帖子地址本身就是图片直链时收下（视频帖的地址是 v.redd.it 页面，不会命中图片判断）
   const directUrl = (typeof post.url_overridden_by_dest === 'string' && post.url_overridden_by_dest) || (typeof post.url === 'string' ? post.url : '');
   if (directUrl && isImageUrl(directUrl)) push(directUrl, 'image');
-  // 预览图兜底：上面都没拿到时用 preview 的原图
-  if (!out.length) {
+  // 预览图兜底：上面都没拿到时用 preview 的原图;有视频没封面时取preview最大档作封面(ytfix100)
+  {
     const preview = deepFind(post, 'preview');
     const imgs = preview && Array.isArray(preview.images) ? preview.images : [];
-    for (const im of imgs) { const s = im && im.source; if (s && typeof s.url === 'string') push(s.url.replace(/&amp;/g, '&'), 'image'); }
+    if (!out.length) {
+      for (const im of imgs) { const s = im && im.source; if (s && typeof s.url === 'string') push(s.url.replace(/&amp;/g, '&'), 'image'); }
+    } else if (out.some(x => x.type === 'video') && !out.some(x => x.role === 'cover') && imgs.length) {
+      const cands = [];
+      for (const im of imgs) {
+        if (im && im.source) cands.push(...coverCandsFrom({ url: String(im.source.url || '').replace(/&amp;/g, '&'), width: im.source.width, height: im.source.height }, 10));
+        if (im && Array.isArray(im.resolutions)) for (const r of im.resolutions) if (r && typeof r.url === 'string') cands.push({ url: r.url.replace(/&amp;/g, '&'), width: Number(r.width) || 0, height: Number(r.height) || 0 });
+      }
+      const th = pickBestCover(cands);
+      if (th && !out.find(x => x.url === th) && out.length < 20) out.push({ url: th, type: 'image', role: 'cover' });
+      else if (th) { const ex = out.find(x => x.url === th); if (ex && ex.type === 'image') ex.role = 'cover'; }
+    }
   }
 }
 
@@ -5063,25 +5314,27 @@ function extractLemon8(data, out) {
     if (!Array.isArray(list)) continue;
     for (const im of list) {
       if (!im) continue;
-      push(typeof im === 'string' ? im : (firstUrlListEntry(im.url_list) || im.url || im.download_url), 'image');
+      push(typeof im === 'string' ? im : (pickBestCover([...coverCandsFrom(im.origin_image, 10), ...coverCandsFrom(im.display_image), ...coverCandsFrom(im.url_list), ...coverCandsFrom(im.url), ...coverCandsFrom(im.download_url)]) || im.url || im.download_url), 'image');
     }
   }
-  // 视频封面：first_frame_image 优先，其次 cover/poster；有视频才附带并标 role=cover
+  // 视频封面(ytfix100评分取最高档):first_frame/origin/cover/dynamic/poster全候选
   if (out.some(x => x.type === 'video')) {
+    const cands = [];
     const ffi = (videoBox && videoBox.first_frame_image) || deepFind(data, 'first_frame_image');
-    let cu = null;
-    if (ffi && typeof ffi === 'object') {
-      cu = (typeof ffi.url === 'string' && ffi.url) || null;
-      if (!cu && Array.isArray(ffi.url_list)) {
-        const e0 = ffi.url_list.find(e => e && typeof e.url === 'string');
-        cu = e0 ? e0.url : null;
-      }
+    cands.push(...coverCandsFrom(ffi, 10));
+    for (const k of ['origin_cover', 'cover', 'dynamic_cover', 'animated_cover', 'poster', 'thumbnail', 'cover_url']) {
+      const v = deepFind(data, k);
+      if (v) cands.push(...coverCandsFrom(v));
     }
-    if (!cu) {
-      const cov = deepFind(data, 'cover') || deepFind(data, 'poster');
-      cu = typeof cov === 'string' ? cov : (cov && typeof cov === 'object' ? (cov.url || firstUrlListEntry(cov.url_list)) : null);
+    const cu = pickBestCover(cands.filter(c => !isVideoUrl(c.url)));
+    if (cu && /^https?:\/\//i.test(cu)) {
+      const ex = out.find(x => x.url === cu);
+      if (ex) { if (ex.type === 'image') ex.role = 'cover'; }
+      else out.push({ url: cu, type: 'image', role: 'cover' });
     }
-    if (cu && /^https?:\/\//i.test(cu) && !out.find(x => x.url === cu)) out.push({ url: cu, type: 'image', role: 'cover' });
+  } else if (!out.some(x => x.role === 'cover')) {
+    const firstImg = out.find(x => x.type === 'image');
+    if (firstImg) firstImg.role = 'cover';
   }
 }
 
@@ -5170,12 +5423,16 @@ async function tiktokPageCover(url) {
     clearTimeout(to);
     if (!r.ok) return '';
     const html = await r.text();
-    const field = k => { const m = html.match(new RegExp('"' + k + '":"([^"]+)"')); if (!m) return ''; try { return JSON.parse('"' + m[1] + '"'); } catch { return m[1].replace(/\\u002F/g, '/'); } };
-    const cover = field('cover'), dyn = field('dynamicCover'), origin = field('originCover');
-    // cover带dmt-logo水印档时改用dynamicCover的origin档(实测同尺寸无logo);dynamic可能是动图webp,仅在cover带logo时用
-    if (cover && /dmt-logo/i.test(cover) && dyn && /origin\.image/i.test(dyn)) return dyn;
-    if (cover && /origin\.image/i.test(cover)) return cover;
-    return origin || cover || '';
+    // ytfix100: 全页收集cover/dynamicCover/originCover全部出现处按档评分(旧版首处+规则优先,
+    // originCover实测可小于cover却无条件胜出;相关视频封面混入靠档位+探活字节数与现封面比较兜底)
+    const cands = [];
+    for (const k of ['originCover', 'cover', 'dynamicCover']) {
+      for (const m of html.matchAll(new RegExp('"' + k + '":"([^"]+)"', 'g'))) {
+        let u = m[1]; try { u = JSON.parse('"' + m[1] + '"'); } catch { u = m[1].replace(/\\u002F/g, '/'); }
+        if (/^https?:\/\//i.test(u)) cands.push({ url: u, bonus: k === 'originCover' ? 10 : 0 });
+      }
+    }
+    return pickBestCover(cands) || '';
   } catch { return ''; }
 }
 async function upgradeTikTokCover(result, url) {
@@ -5183,15 +5440,61 @@ async function upgradeTikTokCover(result, url) {
     if (!result || !Array.isArray(result.media) || !result.media.some(x => x.type === 'video')) return result;
     const idx = result.media.findIndex(x => x.role === 'cover');
     const cur = idx >= 0 ? result.media[idx].url : '';
-    if (cur && /origin\.image/i.test(cur)) return result; // 已是大图档
     const big = await tiktokPageCover(url);
-    if (big && big !== cur) {
-      if (idx >= 0) result.media[idx] = { ...result.media[idx], url: big };
-      else result.media.push({ url: big, type: 'image', role: 'cover' });
-      console.log('[parse] tiktok cover upgraded via page');
+    if (!big || big === cur) return result;
+    const bigSize = await probeImageSize(big);
+    if (!bigSize) return result;
+    if (cur) {
+      const curSize = await probeImageSize(cur);
+      // 只在确实更大时替换(字节数同口径比较);探不到现封面大小时按档位估算决定
+      if (curSize > 1 && bigSize > 1 && bigSize <= curSize) return result;
+      if ((!curSize || curSize <= 1) && coverEstArea(big) <= coverEstArea(cur)) return result;
     }
+    if (idx >= 0) result.media[idx] = { ...result.media[idx], url: big };
+    else result.media.push({ url: big, type: 'image', role: 'cover' });
+    console.log('[parse] tiktok cover upgraded via page');
   } catch {}
   return result;
+}
+
+// ytfix100 抖音封面大图:载荷封面档常只有594x792一类小图,分享页HTML内嵌JSON的
+// origin_cover/cover url_list常带noop/1080p大档。免费抓页,只在现封面估算面积偏小时抓,
+// 探活字节数确实更大才替换,失败保留原封面,不花付费调用。
+async function upgradeDouyinCover(media, url) {
+  try {
+    if (!Array.isArray(media) || !media.length) return media;
+    const idx = media.findIndex(x => x && x.role === 'cover');
+    const cur = idx >= 0 ? media[idx].url : '';
+    if (cur && coverEstArea(cur) >= 1080 * 1440) return media;
+    const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 8000);
+    let html = '';
+    try {
+      const r = await fetch(url, { redirect: 'follow', signal: ctl.signal, headers: { 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1', 'Accept-Language': 'zh-CN,zh;q=0.9' } });
+      if (!r.ok) return media;
+      html = (await r.text()).slice(0, 1500000);
+    } finally { clearTimeout(to); }
+    const cands = [];
+    const unesc = u => { try { return JSON.parse('"' + u + '"'); } catch { return u.replace(/\\u002F/g, '/').replace(/\\\//g, '/'); } };
+    for (const m of html.matchAll(/https?:\\?\/\\?\/[^"'\s<>]+?(?:douyinpic|byteimg|pstatp)[^"'\s<>]*/gi)) {
+      const u = unesc(m[0]);
+      if (/cover|noop|tplv-dy/i.test(u) && !/avatar|music|emoji/i.test(u)) cands.push({ url: u });
+    }
+    const og = html.match(/property="og:image"[^>]*content="([^"]+)"/i);
+    if (og) cands.push({ url: og[1].replace(/&amp;/g, '&') });
+    const big = pickBestCover(cands);
+    if (!big || big === cur) return media;
+    const bigSize = await probeImageSize(big);
+    if (!bigSize) return media;
+    if (cur) {
+      const curSize = await probeImageSize(cur);
+      if (curSize > 1 && bigSize > 1 && bigSize <= curSize) return media;
+      if ((!curSize || curSize <= 1) && coverEstArea(big) <= coverEstArea(cur)) return media;
+    }
+    if (idx >= 0) media[idx] = { ...media[idx], url: big };
+    else media.push({ url: big, type: 'image', role: 'cover' });
+    console.log('[parse] douyin cover upgraded via page');
+  } catch {}
+  return media;
 }
 
 // ---- TikTok（备用）：app v3 按分享链接取作品详情（aweme 结构，与抖音同系）----
@@ -5204,9 +5507,7 @@ async function parseTikTokViaTikHub(url) {
     // 图文帖：image_post_info.images 逐张取原图（display_image 优先）
     const imgs = aw.image_post_info && Array.isArray(aw.image_post_info.images) ? aw.image_post_info.images : [];
     for (const im of imgs) {
-      const u = firstUrl(im && im.display_image && im.display_image.url_list)
-        || firstUrl(im && im.origin_image && im.origin_image.url_list)
-        || firstUrl(im && im.url_list);
+      const u = pickBestCover([...coverCandsFrom(im && im.origin_image, 10), ...coverCandsFrom(im && im.display_image), ...coverCandsFrom(im && im.url_list)]);
       if (u) out.push({ url: u, type: 'image' });
     }
     if (!out.length) {
@@ -5226,13 +5527,11 @@ async function parseTikTokViaTikHub(url) {
           if (vars) item.variants = vars;
           out.push(item);
           // ytfix60: TikTok封面同抖音按档评分取最大（实测首条360x640 HEIC小图）
-          const covScore60 = u => /noop/i.test(u) ? 1e9 : (/tplv-[a-z-]*?(\d+)p/i.test(u) ? (+u.match(/tplv-[a-z-]*?(\d+)p/i)[1]) * 1000 : (/resize/i.test(u) ? 1 : 5e5));
-          let cover = null, coverSc = -1;
-          for (const cov of [v.origin_cover, v.cover, v.dynamic_cover, v.animated_cover]) {
-            const list = cov && Array.isArray(cov.url_list) ? cov.url_list : [];
-            const area = (Number(cov && cov.width) || 0) * (Number(cov && cov.height) || 0);
-            for (const x of list) { if (typeof x !== 'string' || !/^https?:\/\//i.test(x)) continue; const sc = covScore60(x) + Math.min(area, 4e6) / 1e4; if (sc > coverSc) { coverSc = sc; cover = x; } }
-          }
+          const cover = pickBestCover([
+            ...coverCandsFrom(v.origin_cover, 10), ...coverCandsFrom(v.cover),
+            ...coverCandsFrom(v.dynamic_cover), ...coverCandsFrom(v.animated_cover),
+            ...coverCandsFrom(v.big_thumbs), ...coverCandsFrom(v.cover_large),
+          ]);
           if (cover && cover !== playUrl) out.push({ url: cover, type: 'image', role: 'cover' });
         }
       }
@@ -5264,13 +5563,20 @@ function extractIgNode(node, out, st) {
   st = st || { coverUsed: false };
   // GraphQL 形态（shortcode_media）：display_url / video_url / 轮播子节点
   if (typeof node.display_url === 'string' || typeof node.video_url === 'string') {
+    // ytfix100: display_url常是中档,display_resources/image_versions2里可能有更大档,一并评分取最大
+    const dispBest = pickBestCover([
+      ...coverCandsFrom(node.display_url),
+      ...(Array.isArray(node.display_resources) ? node.display_resources.flatMap(t => coverCandsFrom(t)) : []),
+      ...(node.image_versions2 && Array.isArray(node.image_versions2.candidates) ? node.image_versions2.candidates.flatMap(t => coverCandsFrom(t)) : []),
+      ...coverCandsFrom(node.thumbnail_src),
+    ]);
     if (node.is_video && typeof node.video_url === 'string' && /^https?:\/\//i.test(node.video_url)) {
       out.push({ url: node.video_url, type: 'video' });
-      if (typeof node.display_url === 'string' && /^https?:\/\//i.test(node.display_url)) {
-        if (!st.coverUsed) { out.push({ url: node.display_url, type: 'image', role: 'cover' }); st.coverUsed = true; }
-        else out.push({ url: node.display_url, type: 'image' });
+      if (dispBest) {
+        if (!st.coverUsed) { out.push({ url: dispBest, type: 'image', role: 'cover' }); st.coverUsed = true; }
+        else out.push({ url: dispBest, type: 'image' });
       }
-    } else if (typeof node.display_url === 'string' && /^https?:\/\//i.test(node.display_url)) out.push({ url: node.display_url, type: 'image' });
+    } else if (dispBest) out.push({ url: dispBest, type: 'image' });
     const edges = node.edge_sidecar_to_children && Array.isArray(node.edge_sidecar_to_children.edges) ? node.edge_sidecar_to_children.edges : [];
     for (const e of edges) extractIgNode(e && e.node, out, st);
     return;
@@ -6042,12 +6348,26 @@ function extractTelegram(data, postId, out) {
   }
   if (!out.length && node) collectMedia(node, out);
   if (!out.length) collectMedia(data, out);
-  // 有视频时把海报/缩略图标记为封面（与 B站/西瓜的附带封面行为一致）
+  // 有视频时把海报/缩略图标记为封面(ytfix100:全部缩略图候选按尺寸评分取最大,不再首处/首图)
   if (out.some(x => x.type === 'video') && !out.some(x => x.role === 'cover')) {
-    const poster = node ? (deepFind(node, 'thumbnail') || deepFind(node, 'thumb') || deepFind(node, 'poster')) : null;
-    const pu = typeof poster === 'string' ? poster : (poster && typeof poster === 'object' ? (poster.url || poster.src || '') : '');
-    const img = (pu && out.find(x => x.url === pu)) || out.find(x => x.type === 'image');
-    if (img) img.role = 'cover';
+    const cands = [];
+    const seenO = new Set();
+    const walkT = (o, depth) => {
+      if (!o || typeof o !== 'object' || depth > 8 || seenO.has(o)) return;
+      seenO.add(o);
+      for (const [k, v] of Object.entries(o)) {
+        if (/^(thumbnail|thumb|poster|preview|cover)$/i.test(k)) cands.push(...coverCandsFrom(v));
+        else if (/^(thumbnails|thumbs|sizes)$/i.test(k) && Array.isArray(v)) for (const t of v) cands.push(...coverCandsFrom(t));
+        else walkT(v, depth + 1);
+      }
+    };
+    if (node) walkT(node, 0);
+    const pu = pickBestCover(cands.filter(c => !isVideoUrl(c.url)));
+    if (pu) {
+      const ex = out.find(x => x.url === pu);
+      if (ex) { if (ex.type === 'image') ex.role = 'cover'; }
+      else if (out.length < 20) out.push({ url: pu, type: 'image', role: 'cover' });
+    }
   }
   return node;
 }
@@ -6129,7 +6449,17 @@ async function parseTelegram(url) {
         const meta = extractTelegramEmbed(await er.text(), em);
         if (meta.body && !embedBody) embedBody = meta.body;
         if (meta.author && !embedAuthor) embedAuthor = meta.author;
-        if (em.some(x => x.type === 'video')) { out.length = 0; for (const it of em) out.push(it); break; }
+        if (em.some(x => x.type === 'video')) {
+          const oldCover = out.find(x => x.role === 'cover');
+          out.length = 0; for (const it of em) out.push(it);
+          const newCover = out.find(x => x.role === 'cover');
+          if (oldCover && (!newCover || coverEstArea(oldCover.url) > coverEstArea(newCover.url))) {
+            if (newCover) delete newCover.role;
+            if (!out.find(x => x.url === oldCover.url)) out.push(oldCover);
+            else { const ex = out.find(x => x.url === oldCover.url); if (ex) ex.role = 'cover'; }
+          }
+          break;
+        }
         if (!out.length && em.length) { for (const it of em) out.push(it); }
       } catch (e) { if (!firstErr) firstErr = e; }
     }
@@ -6151,11 +6481,12 @@ async function parseTelegram(url) {
 function extractBilibiliDynamic(data, out) {
   const push = (u, type) => { if (u && /^https?:\/\//i.test(u) && !out.find(x => x.url === u) && out.length < 20) out.push({ url: u, type }); };
   const opus = deepFindWhere(data, o => o && typeof o === 'object' && Array.isArray(o.pics));
-  if (opus) for (const p of opus.pics) { const u = p && (p.url || p.src); if (typeof u === 'string') push(u, 'image'); }
+  if (opus) for (const p of opus.pics) { const u = p && (p.url || p.src); if (typeof u === 'string') push(String(u).replace(/^http:/i, 'https:').split('@')[0], 'image'); }
   const draw = deepFindWhere(data, o => o && typeof o === 'object' && Array.isArray(o.items) && o.items.length > 0 && o.items[0] && typeof o.items[0] === 'object' && typeof o.items[0].src === 'string');
-  if (draw) for (const it of draw.items) { if (it && typeof it.src === 'string') push(it.src, 'image'); }
+  if (draw) for (const it of draw.items) { if (it && typeof it.src === 'string') push(String(it.src).replace(/^http:/i, 'https:').split('@')[0], 'image'); }
   const arch = deepFindWhere(data, o => o && typeof o === 'object' && typeof o.cover === 'string' && (typeof o.bvid === 'string' || typeof o.aid === 'number'));
   if (arch) {
+    arch.cover = String(arch.cover).replace(/^http:/i, 'https:').split('@')[0];
     const ex = out.find(x => x.url === arch.cover);
     if (ex) { if (!ex.role) ex.role = 'cover'; }
     else if (out.length < 20) out.push({ url: arch.cover, type: 'image', role: 'cover' });
@@ -6273,6 +6604,7 @@ async function parseViaTikHub(url) {
     const data = await tikhub('/api/v1/douyin/web/fetch_one_video_by_share_url?share_url=' + encodeURIComponent(url));
     out = extractDouyin(data);
     if (!out.length) collectMedia(data, out);
+    out = await upgradeDouyinCover(out, url);
     text = douyinText(data, url);
   } else if (/(xiaohongshu\.com|xhslink\.com|xhslink\.cn|rednote\.com)/i.test(url)) {
     takeSub(await parseXiaohongshu(url));
@@ -6499,8 +6831,10 @@ async function parseVimeoPlayer(url) {
   prog.sort((a, b) => ((Number(b.width) || 0) * (Number(b.height) || 0)) - ((Number(a.width) || 0) * (Number(a.height) || 0)));
   const out = [{ url: prog[0].url, type: 'video' }];
   const vid = (cfg && cfg.video) || {};
-  let cover = typeof vid.thumbnail_url === 'string' ? vid.thumbnail_url : '';
-  if (!cover && vid.thumbs && typeof vid.thumbs === 'object') { const ks = Object.keys(vid.thumbs).sort((a, b) => Number(b) - Number(a)); if (ks.length) cover = vid.thumbs[ks[0]]; }
+  const vimeoCands = [...coverCandsFrom(vid.thumbnail_url)];
+  if (vid.thumbs && typeof vid.thumbs === 'object') for (const [k, v] of Object.entries(vid.thumbs)) if (typeof v === 'string') vimeoCands.push({ url: v, width: Number(k) || 0, height: Math.round((Number(k) || 0) * 9 / 16) });
+  if (vid.pictures && Array.isArray(vid.pictures.sizes)) for (const sz of vid.pictures.sizes) if (sz && typeof sz.link === 'string') vimeoCands.push({ url: sz.link, width: Number(sz.width) || 0, height: Number(sz.height) || 0 });
+  const cover = pickBestCover(vimeoCands) || '';
   if (cover && /^https?:\/\//i.test(cover) && cover !== prog[0].url) out.push({ url: cover, type: 'image', role: 'cover' });
   return { media: out, text: makeText({ title: typeof vid.title === 'string' ? vid.title : '', author: (vid.owner && typeof vid.owner === 'object' && typeof vid.owner.name === 'string') ? vid.owner.name : '' }, url) };
 }
@@ -6515,7 +6849,7 @@ async function parseTwitchClip(url) {
   const m = String(url).match(/clips\.twitch\.tv\/([A-Za-z0-9_-]+)/i) || String(url).match(/twitch\.tv\/[^/?#]+\/clip\/([A-Za-z0-9_-]+)/i);
   if (!m) return null;
   const slug = m[1];
-  const query = 'query { clip(slug: "' + slug + '") { title durationSeconds thumbnailURL videoQualities { quality sourceURL frameRate } playbackAccessToken(params: {platform: "web", playerBackend: "mediaplayer", playerType: "site"}) { signature value } } }';
+  const query = 'query { clip(slug: "' + slug + '") { title durationSeconds thumbnailURL(width: 1920, height: 1080) videoQualities { quality sourceURL frameRate } playbackAccessToken(params: {platform: "web", playerBackend: "mediaplayer", playerType: "site"}) { signature value } } }';
   const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 12000);
   let d = null;
   try {
@@ -6696,7 +7030,7 @@ async function parseMediaCore(url, farmat) {
     ...[...html.matchAll(/property="og:image(?::url|:secure_url)?"[^>]*content="([^"]+)"/gi)].map(m => m[1].replace(/&amp;/g, '&')),
     ...[...html.matchAll(/content="([^"]+)"[^>]*property="og:image/gi)].map(m => m[1].replace(/&amp;/g, '&')),
   ])].slice(0, 10);
-  if (out.length && ogImages.length) out.push({ url: ogImages[0], type: 'image', role: 'cover' });
+  if (out.length && ogImages.length) out.push({ url: pickBestCover(ogImages.map(u => ({ url: u }))) || ogImages[0], type: 'image', role: 'cover' });
   else ogImages.forEach(u => out.push({ url: u, type: 'image' }));
   let vout = out.length ? await verifyMedia(out) : out;
   vout = vout.filter(x => !isPlaceholderImg(x.url));
@@ -6844,7 +7178,7 @@ ${THEME_CSS}</style></head>
 <pre id="newKeys" style="white-space:pre-wrap"></pre></div>
 <div class="card"><b>卡密列表</b><div id="list"></div></div>
 <div class="card" id="sec-platforms"><b>平台状态</b> <span class="sec-note">每个平台贴一条分享链接点「测试」，服务器会真跑一次解析（会消耗少量解析额度）；结果和备注都存在云端，重启不丢。状态不对时先看详情，再去对应通道处理。</span><div id="plats" style="margin-top:10px"></div></div>
-<div class="card" id="sec-settings"><b>⚙️ 设置</b> <span class="sec-note">发布新版指令后：把版本号改大、填新版 iCloud 链接保存。这个链接只会出现在有效买家从指令打开的更新页里，不会直接下发。买家弹窗只显示「版本几→版本几」和更新教程。旧版买家每次运行时会收到更新提示，直到换上新版为止（新版指令里写死的版本号要和这里一致）。</span><br><br><b style="font-size:14.5px;color:var(--ink)">版本更新弹窗</b><br><br>最新版本号 <input id="cfgVer" type="number" style="width:80px"> 新版 iCloud 链接（仅通过买家指令里的更新页展示） <input id="cfgUrl" placeholder="新版指令的 iCloud 链接" style="width:320px"><br><br><textarea id="cfgNote" rows="4" style="width:100%;box-sizing:border-box" placeholder="内部备注（不显示给买家；买家弹窗只显示版本号和更新教程）"></textarea><br>SaverAPI 包月到期日 <input id="cfgSaverExp" type="date"> <span class="sec-note">经营看板用它算包月剩余天数；留空显示未设置。和更新设置一起保存。</span><br><br><label><input type="checkbox" id="cfgAppGate"> App 门禁验签</label> <span class="sec-note">开启后解析必须带 LU Moment 签名（需先在服务器环境变量设 APP_GATE_SECRET，且指令已插入校验动作；默认关，App 上架前不要开）</span><br><br><button onclick="saveCfg()">保存更新设置</button> <span id="cfgTip" class="sec-note"></span><br><br><b style="font-size:14.5px;color:var(--ink)">购买设置</b> <span class="sec-note">购买页 /buy 的售价、收款方式、教程链接等都在这里，改完点「保存购买设置」。</span><br><br>售价：国内版 ¥ <input id="buyPriceCn" type="number" style="width:70px"> 海外版 ¥ <input id="buyPriceGlobal" type="number" style="width:70px"> 通用版 ¥ <input id="buyPriceAll" type="number" style="width:70px"> <label><input type="checkbox" id="buyEnabled"> 启用购买</label> <label><input type="checkbox" id="muteChk"> 静音</label><br><br>微信收款码 <input type="file" id="buyQrFile" accept="image/*" onchange="qrPick(this)"> <button onclick="qrClear()">清除收款码</button><br><img id="buyQrPrev" style="display:none;width:140px;height:140px;object-fit:contain;border:1px solid #e7e7e2;border-radius:12px;margin-top:8px"><br>支付宝收款码 <input type="file" id="buyAliQrFile" accept="image/*" onchange="aliQrPick(this)"> <button onclick="aliQrClear()">清除收款码</button><br><img id="buyAliQrPrev" style="display:none;width:140px;height:140px;object-fit:contain;border:1px solid #e7e7e2;border-radius:12px;margin-top:8px"><br>PayPal 收款链接 <input id="buyPaypal" placeholder="如 https://www.paypal.com/paypalme/你的名" style="width:320px"><br><br>指令下载链接（iCloud） <input id="buyShortcut" placeholder="如 https://www.icloud.com/shortcuts/…" style="width:320px"> <span class="sec-note">买家付款、你发卡后，订单页会出现「添加快捷指令」按钮，买家点它就能装指令</span><br><br>订单推送 SendKey（Server酱） <input id="buyPushKey" type="password" placeholder="填 Server酱 SendKey，新订单/待发卡推送到你微信" style="width:320px"> <button onclick="pushTest()">发送测试推送</button> <span id="pushTip" class="sec-note"></span><br><span class="sec-note">先填好 SendKey 点「保存购买设置」，再点「发送测试推送」确认微信能收到；不填就不推送（本页响铃提醒照常）。</span><br><br>店铺跳转链接 <input id="buyShopUrl" placeholder="如 https://xhslink.com/m/…" style="width:320px"> <span class="sec-note">指令里「去购买」打开的是本站 /shop，会自动跳转到这个地址；换店铺链接只改这里，不用重发指令</span><br><br>联系卖家跳转链接 <input id="buyContactUrl" placeholder="如 https://vlink.cc/…" style="width:320px"> <span class="sec-note">指令里「联系卖家」打开的是本站 /contact，会自动跳转到这个地址；换联系页只改这里，不用重发指令</span><br><br>B站安装教程链接 <input id="buyVideoInstallBili" placeholder="如 https://www.bilibili.com/video/BV…" style="width:320px"> <span class="sec-note">购买页教程区·中文页用；留空则中文页不显示这条</span><br><br>YouTube 安装教程链接 <input id="buyVideoInstallYt" placeholder="如 https://www.youtube.com/watch?v=…" style="width:320px"> <span class="sec-note">购买页教程区·英文页用；留空则英文页不显示这条</span><br><br>B站使用教程链接 <input id="buyVideoUsageBili" placeholder="如 https://www.bilibili.com/video/BV…" style="width:320px"> <span class="sec-note">购买页教程区·中文页用；留空则中文页不显示这条</span><br><br>YouTube 使用教程链接 <input id="buyVideoUsageYt" placeholder="如 https://www.youtube.com/watch?v=…" style="width:320px"> <span class="sec-note">购买页教程区·英文页用；留空则英文页不显示这条</span><br><br>LU Moment App 链接 <input id="buyAppUrl" placeholder="如 https://apps.apple.com/app/id…" style="width:320px"> <span class="sec-note">快速上手页 /guide 里 LU Moment 那一行的跳转；留空则跳到联系页，App 上架后填 App Store 链接</span><br><br><button onclick="saveBuyCfg()">保存购买设置</button> <span id="buyCfgTip" class="sec-note"></span><br><br></div>
+<div class="card" id="sec-settings"><b>⚙️ 设置</b> <span class="sec-note">发布新版指令后：把版本号改大、填新版 iCloud 链接保存。这个链接只会出现在有效买家从指令打开的更新页里，不会直接下发。买家弹窗只显示「版本几→版本几」和更新教程。旧版买家每次运行时会收到更新提示，直到换上新版为止（新版指令里写死的版本号要和这里一致）。</span><br><br><b style="font-size:14.5px;color:var(--ink)">版本更新弹窗</b><br><br>最新版本号 <input id="cfgVer" type="number" style="width:80px"> 新版 iCloud 链接（仅通过买家指令里的更新页展示） <input id="cfgUrl" placeholder="新版指令的 iCloud 链接" style="width:320px"><br><br><textarea id="cfgNote" rows="4" style="width:100%;box-sizing:border-box" placeholder="内部备注（不显示给买家；买家弹窗只显示版本号和更新教程）"></textarea><br>SaverAPI 包月到期日 <input id="cfgSaverExp" type="date"> <span class="sec-note">经营看板用它算包月剩余天数；留空显示未设置。和更新设置一起保存。</span><br><br><label><input type="checkbox" id="cfgAppGate"> App 门禁验签</label> <span class="sec-note">开启后解析必须带 LU Moment 签名（需先在服务器环境变量设 APP_GATE_SECRET，且指令已插入校验动作；默认关，App 上架前不要开）</span><br><br><button onclick="saveCfg()">保存更新设置</button> <span id="cfgTip" class="sec-note"></span><br><br><b style="font-size:14.5px;color:var(--ink)">购买设置</b> <span class="sec-note">购买页 /buy 的售价、收款方式、教程链接等都在这里，改完点「保存购买设置」。</span><br><br>售价：国内版 ¥ <input id="buyPriceCn" type="number" style="width:70px"> 海外版 ¥ <input id="buyPriceGlobal" type="number" style="width:70px"> 通用版 ¥ <input id="buyPriceAll" type="number" style="width:70px"> <label><input type="checkbox" id="buyEnabled"> 启用购买</label> <label><input type="checkbox" id="muteChk"> 静音</label><br><br>微信收款码 <input type="file" id="buyQrFile" accept="image/*" onchange="qrPick(this)"> <button onclick="qrClear()">清除收款码</button><br><img id="buyQrPrev" style="display:none;width:140px;height:140px;object-fit:contain;border:1px solid #e7e7e2;border-radius:12px;margin-top:8px"><br>支付宝收款码 <input type="file" id="buyAliQrFile" accept="image/*" onchange="aliQrPick(this)"> <button onclick="aliQrClear()">清除收款码</button><br><img id="buyAliQrPrev" style="display:none;width:140px;height:140px;object-fit:contain;border:1px solid #e7e7e2;border-radius:12px;margin-top:8px"><br>PayPal 收款链接 <input id="buyPaypal" placeholder="如 https://www.paypal.com/paypalme/你的名" style="width:320px"><br><br>指令下载链接（iCloud） <input id="buyShortcut" placeholder="如 https://www.icloud.com/shortcuts/…" style="width:320px"> <span class="sec-note">买家付款、你发卡后，订单页会出现「添加快捷指令」按钮，买家点它就能装指令</span><br><br>订单推送 SendKey（Server酱） <input id="buyPushKey" type="password" placeholder="填 Server酱 SendKey，新订单/待发卡推送到你微信" style="width:320px"> <button onclick="pushTest()">发送测试推送</button> <span id="pushTip" class="sec-note"></span><br><span class="sec-note">先填好 SendKey 点「保存购买设置」，再点「发送测试推送」确认微信能收到；不填就不推送（本页响铃提醒照常）。</span><br><br>店铺跳转链接 <input id="buyShopUrl" placeholder="如 https://xhslink.com/m/…" style="width:320px"> <span class="sec-note">指令里「去购买」打开的是本站 /shop，会自动跳转到这个地址；换店铺链接只改这里，不用重发指令</span><br><br>联系卖家跳转链接 <input id="buyContactUrl" placeholder="如 https://vlink.cc/…" style="width:320px"> <span class="sec-note">本站 /contact 已是自有联系页（微信号复制 + 店铺入口），不再跳转第三方；此项保留不生效，无需填写</span><br><br>B站安装教程链接 <input id="buyVideoInstallBili" placeholder="如 https://www.bilibili.com/video/BV…" style="width:320px"> <span class="sec-note">购买页教程区·中文页用；留空则中文页不显示这条</span><br><br>YouTube 安装教程链接 <input id="buyVideoInstallYt" placeholder="如 https://www.youtube.com/watch?v=…" style="width:320px"> <span class="sec-note">购买页教程区·英文页用；留空则英文页不显示这条</span><br><br>B站使用教程链接 <input id="buyVideoUsageBili" placeholder="如 https://www.bilibili.com/video/BV…" style="width:320px"> <span class="sec-note">购买页教程区·中文页用；留空则中文页不显示这条</span><br><br>YouTube 使用教程链接 <input id="buyVideoUsageYt" placeholder="如 https://www.youtube.com/watch?v=…" style="width:320px"> <span class="sec-note">购买页教程区·英文页用；留空则英文页不显示这条</span><br><br>LU Moment App 链接 <input id="buyAppUrl" placeholder="如 https://apps.apple.com/app/id…" style="width:320px"> <span class="sec-note">快速上手页 /guide 里 LU Moment 那一行的跳转；留空则跳到联系页，App 上架后填 App Store 链接</span><br><br><button onclick="saveBuyCfg()">保存购买设置</button> <span id="buyCfgTip" class="sec-note"></span><br><br></div>
 <div class="card" id="sec-orders"><b>🛒 购买订单</b> <span class="sec-note">买家在购买页 /buy 下单、用微信/支付宝扫码或 PayPal 付款并点「我已付款」后（订单上会标出付款方式，去对应渠道核对到账），这个页面开着就会响铃并闪标题提醒；点「发卡」服务器自动生成一张新卡发给买家，你不用复制、不用手打卡密。</span><br><br><input id="ordSearch" placeholder="🔍 搜订单号 / 买家备注 / 状态" style="width:280px" oninput="filterOrders()"><div id="ordersBox" style="margin-top:12px"></div></div>
 <div class="card" id="sec-claims"><b>🎫 小红书取卡申请</b> <span class="sec-note">买家在小红书下单后到本站 /claim 填订单号申请取卡。你先去小红书千帆核对这笔订单真实存在且已付款，再回来点「发卡」——卡密在你点发卡的那一刻才当场生成，服务器里没有预生成卡池；核对不通过的点「驳回」。买家凭订单号 + 申请时的联系方式回 /claim 查看卡密。</span><div id="claimsBox" style="margin-top:12px"></div></div>
 <div class="card"><b>买家问题反馈</b> <button onclick="fbClear()" style="float:right">清空</button><div id="fbs" style="margin-top:10px"></div></div>
@@ -7185,7 +7519,7 @@ function waGateJs(lang) {
 }
 function wxModalHtml(lang) {
   const S = BUY_STR[lang];
-  return '<div class="wxmask" id="wxMask" onclick="if(event.target===this)wxClose()"><div class="wxbox"><div class="wxtitle">' + S.C5 + '</div><div class="wxid" onclick="wxSel(this)">Yelan516_</div><div class="wxsteps">' + S.C6 + '</div><button class="btn" style="margin:16px 0 6px" onclick="wxClose()">' + S.C7 + '</button><div class="tip">' + S.C8.replace('{contact}', '<a href="https://vlink.cc/yelan" target="_blank" rel="noopener">' + S.C8LINK + '</a>') + '</div></div></div>';
+  return '<div class="wxmask" id="wxMask" onclick="if(event.target===this)wxClose()"><div class="wxbox"><div class="wxtitle">' + S.C5 + '</div><div class="wxid" onclick="wxSel(this)">Yelan516_</div><div class="wxsteps">' + S.C6 + '</div><button class="btn" style="margin:16px 0 6px" onclick="wxClose()">' + S.C7 + '</button><div class="tip">' + S.C8.replace('{contact}', '<a href="/contact">' + S.C8LINK + '</a>') + '</div></div></div>';
 }
 const WX_JS = 'function wxCopy(){var t="Yelan516_";function open(){document.getElementById("wxMask").classList.add("open")}function fb(){var ta=document.createElement("textarea");ta.value=t;ta.style.position="fixed";ta.style.opacity="0";document.body.appendChild(ta);ta.select();try{document.execCommand("copy")}catch(e){}document.body.removeChild(ta);open()}if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t).then(open).catch(fb)}else fb()}'
   + 'function wxClose(){document.getElementById("wxMask").classList.remove("open")}'
@@ -7407,9 +7741,7 @@ const SITE_NAV_STR = {
 };
 function siteNavHtml(lang, active) {
   const L = lang === 'en' ? 'en' : 'zh';
-  const links = SITE_NAV_STR[L].map(n => n[0] === 'contact'
-    ? '<a class="nl" href="javascript:void(0)" onclick="luContactCopy()">' + n[2] + '</a>'
-    : '<a class="nl' + (n[0] === active ? ' on' : '') + '"' + (n[0] === active ? ' aria-current="page"' : '') + ' href="' + n[1] + '">' + n[2] + '</a>').join('');
+  const links = SITE_NAV_STR[L].map(n => '<a class="nl' + (n[0] === active ? ' on' : '') + '"' + (n[0] === active ? ' aria-current="page"' : '') + ' href="' + n[1] + '">' + n[2] + '</a>').join('');
   return '<nav class="buy-nav site-nav"><a class="logo" href="/buy" aria-label="LU"><img src="' + APP_ICON_IMG + '" alt="" draggable="false"></a>'
     + '<a class="brand" href="/buy">' + (L === 'en' ? 'LU Saver' : 'LU 保存助手') + '</a>' + links + langToggleHtml(L) + '</nav>'
     + '<div class="lu-toast" id="luToast" role="status"></div>'
@@ -7584,10 +7916,10 @@ function guidePageHtml(lang) {
   normalizeData();
   const G = GUIDE_STR[lang === 'en' ? 'en' : 'zh'];
   const escA = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-  const appUrl = (data.linkCfg && data.linkCfg.appUrl) || 'https://vlink.cc/yelan';
+  const appUrl = (data.linkCfg && data.linkCfg.appUrl) || '/contact';
   const row = (ic, bg, name, sub, href) => {
     const inner = '<span class="gtile"' + (bg ? ' style="background:' + bg + '"' : '') + '>' + (GUIDE_ICONS[ic] ? '<img src="' + GUIDE_ICONS[ic] + '" alt="" draggable="false">' : ic) + '</span><span><span class="gname">' + name + '</span><div class="gsub">' + sub + '</div></span>' + (href ? '<span class="gchev">›</span>' : '');
-    if (href === '/contact') return '<a class="grow" href="javascript:void(0)" onclick="luContactCopy()">' + inner + '</a>';
+    if (href === '/contact') return '<a class="grow" href="/contact">' + inner + '</a>';
     return href ? '<a class="grow" href="' + escA(href) + '" target="_blank" rel="noopener">' + inner + '</a>' : '<div class="grow">' + inner + '</div>';
   };
   const appsHtml = G.apps.map(a => row(a[0], a[1], a[2], a[3], a[4] === 'app' ? appUrl : '')).join('');
@@ -7609,6 +7941,52 @@ function guidePageHtml(lang) {
     + '<div class="tip">' + G.s3note + '</div></div>'
     + '<div class="card"><div class="sect">' + G.s4 + LU_MARK_SM + '</div>' + helpsHtml + '</div>'
     + '<div class="foot"><a href="/buy">' + G.foot1 + '</a> · <a href="javascript:void(0)" onclick="luContactCopy()">' + G.foot2 + '</a></div>'
+    + '</div><script>' + LANG_JS + '</' + 'script></body></html>';
+}
+
+function contactPageHtml(lang) {
+  normalizeData();
+  const L = lang === 'en' ? 'en' : 'zh';
+  const T = L === 'en' ? {
+    title: 'Contact · LU Saver', badge: 'Buyer support', h1: 'Contact the seller',
+    sub: 'Questions about your pass, activation, or saving? Message us on WeChat — please include your order number and a screenshot of the issue so we can help faster.',
+    wxT: 'WeChat support', wxSub: 'Copy the WeChat ID, then search for it in WeChat to add us.',
+    copy: 'Copy WeChat ID', steps: ['Copy the WeChat ID', 'Open WeChat → Add Contacts', 'Paste and search, then send your question'],
+    shopT: 'Xiaohongshu shop', shopSub: 'Buy or renew your annual pass in our Xiaohongshu shop.',
+    shopBtn: 'Open the shop', buyBtn: 'Buy / renew a pass', claimBtn: 'Get my card', guideBtn: 'Quick Start',
+    note: 'Already ordered on Xiaohongshu? Use the card pickup page with your order number — your card is issued automatically after the system checks your order, usually within 5 minutes.',
+    foot: 'LU Saver · Original design'
+  } : {
+    title: '联系卖家 · LU 保存助手', badge: '买家客服', h1: '联系卖家',
+    sub: '年卡、激活、保存遇到问题，都可以加微信联系。发消息时带上订单号和问题截图，处理会更快。',
+    wxT: '微信客服', wxSub: '复制微信号，到微信里搜索添加即可。',
+    copy: '复制微信号', steps: ['复制微信号', '打开微信 → 添加朋友', '粘贴搜索，发送你的问题'],
+    shopT: '小红书店铺', shopSub: '购买或续费年卡，可以到小红书店铺下单。',
+    shopBtn: '打开店铺', buyBtn: '购买 / 续费年卡', claimBtn: '小红书订单取卡', guideBtn: '快速上手',
+    note: '已经在小红书下单？到取卡页填订单号即可，系统核对订单后自动发卡，一般 5 分钟内完成。',
+    foot: 'LU 保存助手 · 原创设计'
+  };
+  const steps = T.steps.map((x, i) => '<div class="flow" style="justify-content:flex-start;margin:10px 0 0"><b>' + (i + 1) + '</b><span>' + x + '</span></div>').join('');
+  return '<!doctype html><html lang="' + L + '"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>' + T.title + '</title><style>' + PAGE_STYLE + SITE_NAV_STYLE + '</style></head><body><div class="wrap nw">'
+    + siteNavHtml(L, 'contact')
+    + '<div class="card" style="margin-top:14px">'
+    + '<img class="mascot" src="/assets/lu-happy.jpg" alt="" onerror="this.remove()">'
+    + '<div class="badge"><i></i>' + T.badge + '</div>'
+    + '<h1 class="heroT">' + T.h1 + LU_MARK + '</h1>'
+    + '<div class="brandsub">' + T.sub + '</div></div>'
+    + '<div class="card"><div class="sect">' + T.wxT + LU_MARK_SM + '</div>'
+    + '<div class="tip">' + T.wxSub + '</div>'
+    + '<div class="keybox" style="cursor:pointer" onclick="luContactCopy()" title="' + T.copy + '">Yelan516_</div>'
+    + '<button class="btn blk" onclick="luContactCopy()">' + T.copy + '</button>' + steps + '</div>'
+    + '<div class="card"><div class="sect">' + T.shopT + LU_MARK_SM + '</div>'
+    + '<div class="tip">' + T.shopSub + '</div>'
+    + '<a class="btn blk" href="/shop" target="_blank" rel="noopener">' + T.shopBtn + '</a>'
+    + '<div class="tip" style="margin-top:12px">' + T.note + '</div></div>'
+    + '<div class="card"><div class="cta" style="display:flex;flex-wrap:wrap;gap:10px">'
+    + '<a class="btn" href="/buy">' + T.buyBtn + '</a>'
+    + '<a class="btn btn-ghost" href="/claim">' + T.claimBtn + '</a>'
+    + '<a class="btn btn-ghost" href="/guide">' + T.guideBtn + '</a></div></div>'
+    + '<div class="foot">' + T.foot + '</div>'
     + '</div><script>' + LANG_JS + '</' + 'script></body></html>';
 }
 
@@ -8267,7 +8645,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && u.pathname === '/guide') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(guidePageHtml(buyLangOf(req))); }
     // 跳转路由：指令里「去购买/联系卖家」只打开本站 /shop、/contact，真实地址在后台 linkCfg 里改
     if (req.method === 'GET' && u.pathname === '/shop') { normalizeData(); res.writeHead(302, { 'Location': data.linkCfg.shop, 'Cache-Control': 'no-store' }); return res.end(); }
-    if (req.method === 'GET' && u.pathname === '/contact') { normalizeData(); res.writeHead(302, { 'Location': data.linkCfg.contact, 'Cache-Control': 'no-store' }); return res.end(); }
+    if (req.method === 'GET' && u.pathname === '/contact') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }); return res.end(contactPageHtml(buyLangOf(req))); }
     // B站 DASH 合流代理（签名令牌校验在 handleBiliProxy 内，无需卡密——令牌本身就是凭证）
     if (req.method === 'GET' && u.pathname === '/api/bili-proxy') return handleBiliProxy(req, res, u.searchParams.get('t'));
     // YouTube 分离流合流代理（同款：签名令牌即凭证，无需卡密）
