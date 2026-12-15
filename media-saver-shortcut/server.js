@@ -2413,7 +2413,7 @@ const commentCacheMem = new Map(); // key -> { payload, exp}
 
 function commentCacheKey(platform, identity) {
 // ytfix69: v1 缓存的是加附图之前的结果（6 小时），不换键部署后复测同一帖仍命中无图缓存；ytfix71 换 v4 同理（旧缓存无抖音/B站/X 附图）
-return 'mediasaver:comments:v20:' + crypto.createHash('sha256').update(platform + '|' + identity).digest('hex');
+return 'mediasaver:comments:v21:' + crypto.createHash('sha256').update(platform + '|' + identity).digest('hex');
 }
 async function commentCacheGet(key) {
 if (COMMENT_CACHE_OFF) return null;
@@ -2528,7 +2528,7 @@ if (typeof u !== 'string') return;
 let x = u.trim();
 if (x.startsWith('//')) x = 'https:' + x;
 else if (/^http:\/\//i.test(x)) x = 'https://' + x.slice(7);
-if (/^https:\/\//i.test(x) && !/\.(mp4|mov|m3u8)(\?|$)/i.test(x) && !seen.has(x) && out.length < 9) { seen.add(x); out.push(x); }
+const id=(x.split('?')[0].split('/').pop()||x); if (/^https:\/\//i.test(x) && !/\.(mp4|mov|m3u8)(\?|$)/i.test(x) && !/watermark/i.test(x) && !seen.has(id) && out.length < 9) { seen.add(id); out.push(x); }
 };
 const IMG_KEY = /image|pic|photo|media|origin_url/i;
 const walk = (node, depth, key, inImg) => {
