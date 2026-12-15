@@ -8492,6 +8492,7 @@ const server = http.createServer(async (req, res) => {
           platform: r.platform,
           post: r.post,
           comments: r.comments,
+          commentImagesText: r.commentImagesText || 'none',
           daysLeft: daysLeftOf(v.card),
           expiresAt: v.card.expiresAt,
           latestVer: (data.appConfig && data.appConfig.latestVer) || 0,
