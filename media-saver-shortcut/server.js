@@ -236,6 +236,7 @@ function parseCacheSet(key, payload, ttlSec) {
 const IMG_PROXY_RULES = [
   { host: /(^|\.)sinaimg\.cn$/i, referer: 'https://weibo.com/' },
   { host: /(^|\.)weibo\.com$/i, referer: 'https://weibo.com/' },
+  { host: /(douyinpic|douyinvod|byteimg|pstatp|snssdk|tiktokcdn|hdslb|biliimg|twimg|fbcdn|cdninstagram)\./i, referer: '' },
 ];
 function imgProxyRuleFor(rawUrl) {
   try {
@@ -286,7 +287,7 @@ function rewriteCommentImgProxy(result) {
     if (Array.isArray(c.images)) { out.images = c.images.flat(Infinity).filter(u => typeof u === 'string' && /^https?:\/\//i.test(u) && !/^https?:\/\/t\.cn\//i.test(u) && !/tvax\d*\.sinaimg\.cn/i.test(u)).map(rw); out.imagesText = out.images.length ? out.images.join('\n') : 'none'; if (!out.images.length) delete out.images; }
     return out;
   });
-  const all = comments.flatMap(c => (c.imagesText && c.imagesText !== 'none') ? c.imagesText.split('\n') : []); return { ...result, comments, commentImagesText: all.length ? [...new Set(all)].slice(0,20).join('\n') : 'none' };
+  const all = comments.flatMap(c => (c.imagesText && c.imagesText !== 'none') ? c.imagesText.split('\n') : []); return { ...result, comments, commentImagesText: all.length ? [...new Map(all.map(u=>[ (u.split('?')[0].split('/').pop()||u).split('~')[0], u])).values()].slice(0,20).join('\n') : 'none' };
 }
 async function handleImgProxy(req, res, uParam, sParam) {
   const notFound = () => { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('not found'); };
@@ -2413,7 +2414,7 @@ const commentCacheMem = new Map(); // key -> { payload, exp}
 
 function commentCacheKey(platform, identity) {
 // ytfix69: v1 缓存的是加附图之前的结果（6 小时），不换键部署后复测同一帖仍命中无图缓存；ytfix71 换 v4 同理（旧缓存无抖音/B站/X 附图）
-return 'mediasaver:comments:v22:' + crypto.createHash('sha256').update(platform + '|' + identity).digest('hex');
+return 'mediasaver:comments:v24:' + crypto.createHash('sha256').update(platform + '|' + identity).digest('hex');
 }
 async function commentCacheGet(key) {
 if (COMMENT_CACHE_OFF) return null;
@@ -2522,29 +2523,39 @@ return capStr(toPlain(fallback || ''), 200);
 // （collectXTweets 此前根本没把附图带出来）。纯图片无文字的评论此前也被 commentItem 直接丢弃，一并修。
 // 快手/IG/YouTube 评论附图形状未实测：通用规则覆盖到哪算哪，不宣称已通。
 function commentImagesOf(c) {
-const out = []; const seen = new Set();
-const push = u => {
+const out = []; const seen = new Map();
+// ytfix91: 抖音同图多档 URL 文件名只差 ~tplv- 后缀(resize/crop/360p/download), 旧版按完整文件名去重堵不住重复,
+// 且 url_list 取首条常是小档。改: 按 ~ 前核心 id 去重, 同 id 只留最高档(origin>普通>download>crop/thumb),
+// url_list 内按档位打分选最佳(无 resize/crop、数字越大越好), 不改签名 URL 本身。
+const coreId = x => (x.split('?')[0].split('/').pop() || x).split('~')[0];
+const urlScore = x => { let sc = 0; const m = x.match(/(\d{3,4})p|resize:(\d+)|crop[^/]*:(\d+)/i); if (m) sc += Math.max(+(m[1]||0), +(m[2]||0), +(m[3]||0)); if (!/resize|crop|thumb|360p|480p/i.test(x)) sc += 5000; if (/origin|large|original/i.test(x)) sc += 3000; return sc; };
+const bestOf = v => Array.isArray(v) ? v.filter(x => typeof x === 'string').sort((a,b) => urlScore(b)-urlScore(a))[0] : v;
+const push = (u, tier) => {
 if (typeof u !== 'string') return;
 let x = u.trim();
 if (x.startsWith('//')) x = 'https:' + x;
 else if (/^http:\/\//i.test(x)) x = 'https://' + x.slice(7);
-const id=(x.split('?')[0].split('/').pop()||x); if (/^https:\/\//i.test(x) && !/\.(mp4|mov|m3u8)(\?|$)/i.test(x) && !/watermark/i.test(x) && !seen.has(id) && out.length < 9) { seen.add(id); out.push(x); }
+if (!/^https:\/\//i.test(x) || /\.(mp4|mov|m3u8)(\?|$)/i.test(x) || /watermark/i.test(x)) return;
+const id = coreId(x); const rank = (tier||2)*100000 + urlScore(x);
+if (seen.has(id)) { const i = seen.get(id); if (rank > out[i].rank) out[i] = {u:x, rank}; return; }
+if (out.length >= 9) return;
+seen.set(id, out.length); out.push({u:x, rank});
 };
 const IMG_KEY = /image|pic|photo|media|origin_url/i;
 const walk = (node, depth, key, inImg) => {
 if (!node || depth > 6 || out.length >= 9) return;
 const ctx = inImg || IMG_KEY.test(key || '');
-if (typeof node === 'string') { if (ctx && (/\.(jpe?g|png|webp|gif|heic)/i.test(node) || /^(image_list|images|pics|photos)$/i.test(key || ''))) push(node); return; }
+if (typeof node === 'string') { if (ctx && (/\.(jpe?g|png|webp|gif|heic)/i.test(node) || /^(image_list|images|pics|photos)$/i.test(key || ''))) push(node, /origin/i.test(key||'')?3:2); return; }
 if (Array.isArray(node)) { for (const x of node) walk(x, depth + 1, key, ctx); return; }
 if (typeof node !== 'object') return;
 const hasOrigin = !!(node.origin_url && typeof node.origin_url === 'object');
 for (const [k, v] of Object.entries(node)) {
 if (/avatar|profile_pic|head|icon|emoji|sticker|video_info/i.test(k)) continue;
-if (hasOrigin && /crop_url|thumb_url|download_url|watermark/i.test(k)) continue; // ytfix90: 有原图就不带裁剪/缩略/下载档——抖音 download_url 是带水印版, 与 origin 同图重复且 URL 未必含 watermark 字样, ytfix89 只按 URL 字样过滤堵不住
+// ytfix91: download/crop/thumb 不整支丢弃, 以低档入围, 同核心 id 时被 origin 顶掉; 只有低档时仍有图
 if (/watermark/i.test(k)) continue; // 水印档任何情况不收
-if (/^(img_src|img_url|image_url|pic_url|photo_url|media_url_https|media_url)$/i.test(k)) { push(v); continue; }
-if (/^url_list$/i.test(k) && ctx) { if (Array.isArray(v)) push(v.find(x => typeof x === 'string')); else push(v); continue; }
-if (/^(url|src|large|original|origin|big|full)$/i.test(k) && ctx) { if (Array.isArray(v)) push(v.find(x => typeof x === 'string')); else push(v); continue; }
+if (/^(img_src|img_url|image_url|pic_url|photo_url|media_url_https|media_url)$/i.test(k)) { push(bestOf(v), 2); continue; }
+if (/^url_list$/i.test(k) && ctx) { push(bestOf(v), /origin/i.test(key||'')?3:/download/i.test(key||'')?1:/crop|thumb/i.test(key||'')?0:2); continue; }
+if (/^(url|src|large|original|origin|big|full)$/i.test(k) && ctx) { push(bestOf(v), /large|original|origin|big|full/i.test(k)?3:2); continue; }
 walk(v, depth + 1, k, ctx);
 }
 };
@@ -2555,8 +2566,8 @@ walk(v, 0, k, false);
 }
 }
 const txt = c && typeof c === 'object' ? String(c.text_raw || c.text || (c.content && c.content.message) || '') : '';
-for (const m of txt.matchAll(/https?:\/\/(?:t\.cn\/[A-Za-z0-9]+|[^\s]*sinaimg\.cn\/[^\s]+)/g)) push(m[0]);
-return out.map(u => u.replace(/(sinaimg\.cn\/)\w+\//, '$1large/'));
+for (const m of txt.matchAll(/https?:\/\/(?:t\.cn\/[A-Za-z0-9]+|[^\s]*sinaimg\.cn\/[^\s]+)/g)) push(m[0], 2);
+return out.map(o => o.u.replace(/(sinaimg\.cn\/)\w+\//, '$1large/'));
 }
 function commentItem(author, text, likes, time, avatar, raw) {
 const imgs = commentImagesOf(raw);
