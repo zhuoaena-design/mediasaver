@@ -2421,7 +2421,7 @@ const commentCacheMem = new Map(); // key -> { payload, exp}
 
 function commentCacheKey(platform, identity) {
 // ytfix69: v1 缓存的是加附图之前的结果（6 小时），不换键部署后复测同一帖仍命中无图缓存；ytfix71 换 v4 同理（旧缓存无抖音/B站/X 附图）
-return 'mediasaver:comments:v27:' + crypto.createHash('sha256').update(platform + '|' + identity).digest('hex');
+return 'mediasaver:comments:v28:' + crypto.createHash('sha256').update(platform + '|' + identity).digest('hex');
 }
 async function commentCacheGet(key) {
 if (COMMENT_CACHE_OFF) return null;
@@ -3034,7 +3034,7 @@ const data = await tikhub('/api/v1/tiktok/app/v3/fetch_video_comments?aweme_id='
 comments = normalizeAwemeComments(data);
 } else if (platform === 'bilibili') {
 const q = postRef.kind === 'av'? 'av_id=' + encodeURIComponent(postRef.id): 'bv_id=' + encodeURIComponent(postRef.id);
-const data = await tikhub('/api/v1/bilibili/app/fetch_video_comments?' + q + '&mode=3&next_offset=1');
+const data = await tikhub('/api/v1/bilibili/app/fetch_video_comments?' + q + '&mode=2&next_offset=1');
 comments = normalizeBilibiliComments(data);
 if (!author) {
 const upper = data && (data.upper || (data.data && data.data.upper));
