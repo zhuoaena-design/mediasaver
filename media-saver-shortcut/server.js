@@ -1478,11 +1478,16 @@ function coverEstArea(u, w, h) {
   if (/shrink|resize|thumb|small|360p|480p/i.test(x)) return area ? Math.min(area, 360 * 640) : 360 * 640;
   return area || 1.2e6;
 }
+// ytfix103: big_thumbs/storyboard 是拖动进度条用的雪碧图(多帧拼成网格,抖音实测封面存成
+// 5x5分镜网格),面积/字节都大,按面积评分必胜——封面候选一律排除,全平台共用此闸。
+// tos-*-p-* 是抖音/TikTok 预览图桶(big_thumbs 的 uri 前缀),封面原图在 tos-*-i-* 桶。
+const SPRITE_GRID_RE = /(sprite|storyboard|big[_-]?thumbs?|thumb[_-]?grid|grid[_-]?thumb|seek[_-]?thumb|scrub[_-]?thumb|tos-[a-z]{2}-p-\d+)/i;
+function isSpriteGridUrl(u) { return typeof u === 'string' && SPRITE_GRID_RE.test(u); }
 function pickBestCover(cands) {
   let best = null, bestScore = -1;
   for (const c of cands || []) {
     if (!c || typeof c.url !== 'string' || !/^https?:\/\//i.test(c.url)) continue;
-    if (/watermark|dmt-logo/i.test(c.url)) continue;
+    if (/watermark|dmt-logo/i.test(c.url) || isSpriteGridUrl(c.url)) continue;
     let sc = coverEstArea(c.url, c.width, c.height);
     if (/noop|origin|original/i.test(c.url)) sc *= 1.15;
     if (/\.jpe?g(\?|&|$)/i.test(c.url)) sc *= 1.05;
@@ -1498,6 +1503,7 @@ function coverCandsFrom(node, bonus) {
   if (typeof node === 'string') { out.push({ url: node, bonus }); return out; }
   if (Array.isArray(node)) { for (const e of node) out.push(...coverCandsFrom(e, bonus)); return out; }
   if (typeof node === 'object') {
+    if (node.img_x_len != null || node.img_y_len != null || node.img_num != null) return out; // ytfix103 雪碧图条目
     const w = Number(node.width) || 0, h = Number(node.height) || 0;
     if (Array.isArray(node.url_list)) for (const e of node.url_list) {
       if (typeof e === 'string') out.push({ url: e, width: w, height: h, bonus });
@@ -1545,6 +1551,7 @@ const coverUpgradeMemo = new Map();
 async function upgradeCoverInResult(result) {
   try {
     if (!result || !Array.isArray(result.media)) return result;
+    result.media = result.media.filter(x => !(x && x.role === 'cover' && isSpriteGridUrl(x.url))); // ytfix103 旧缓存里的雪碧图封面直接剔除
     const coverIdxs = result.media.map((x, i) => (x && x.role === 'cover' && typeof x.url === 'string') ? i : -1).filter(i => i >= 0);
     if (!coverIdxs.length) return result;
     if (coverIdxs.length > 1) {
@@ -1578,7 +1585,7 @@ async function upgradeCoverInResult(result) {
 // 通用媒体收集器：递归扫解析服务的返回 JSON，把视频/图片直链都收齐（图文、轮播一张不漏）
 // 注意：不要按域名/缩略图字样排除 scontent 等 CDN 链接——Instagram 的帖子原图本身就托管在 scontent 上，排掉等于把正文图片排没了
 // ytfix40: 占位图过滤——app_logo/图标/头像类不是帖子媒体，头条视频曾把 app_logo 当媒体假成功
-const PLACEHOLDER_IMG_RE = /(app[_-]?logo|app[_-]?icon|favicon|placeholder|default[_-]?avatar|sprite|emoji)/i;
+const PLACEHOLDER_IMG_RE = /(app[_-]?logo|app[_-]?icon|favicon|placeholder|default[_-]?avatar|sprite|storyboard|big[_-]?thumbs?|tos-[a-z]{2}-p-\d+|emoji)/i; // ytfix103 雪碧图不算媒体
 function isPlaceholderImg(u) { return typeof u === 'string' && isImageUrl(u) && PLACEHOLDER_IMG_RE.test(u); }
 // ytfix42 完整性地基：媒体结果的顶档短边（比高度不认形状）+ 封面冒充判定。
 // 短边取自主视频条目尺寸与 variants 各档尺寸/标签的最大值；无尺寸信息回 0（未知，不臆测）。
@@ -3435,7 +3442,7 @@ function extractDouyin(data) {
     // ytfix58: origin_cover.url_list 首条常是 tplv-dy-360p 签名小图（实测360×639，改后缀403签名失效）；
     // 扫 origin/cover/dynamic/animated 全部 url_list，按处理档评分取最大（noop>1080p>720p>360p，resize垫底）
     // ytfix100: 按估算面积取最高档(旧noop一票否决,594x792小图压过1080p档);
-    // 图文帖首图原图/image_post_info/big_thumbs一并入围——封面就是首图时原图档最大
+    // 图文帖首图原图/image_post_info一并入围(big_thumbs雪碧图ytfix103起排除)——封面就是首图时原图档最大
     const firstImg = Array.isArray(aw.images) && aw.images.length ? aw.images[0] : null;
     const ipiFirst = aw.image_post_info && Array.isArray(aw.image_post_info.images) && aw.image_post_info.images.length ? aw.image_post_info.images[0] : null;
     const cu = pickBestCover([
@@ -3443,7 +3450,6 @@ function extractDouyin(data) {
       ...coverCandsFrom(aw.video.cover),
       ...coverCandsFrom(aw.video.dynamic_cover),
       ...coverCandsFrom(aw.video.animated_cover),
-      ...coverCandsFrom(aw.video.big_thumbs),
       ...coverCandsFrom(firstImg, 5),
       ...(ipiFirst ? [...coverCandsFrom(ipiFirst.origin_image, 10), ...coverCandsFrom(ipiFirst.display_image)] : []),
     ]);
@@ -4312,7 +4318,7 @@ function extractByteDance(data, out) {
       if (!o || typeof o !== 'object' || depth > 8 || seenO.has(o)) return;
       seenO.add(o);
       for (const [k, v] of Object.entries(o)) {
-        if (/^(poster_url|detail_video_large_image|cover_image|origin_cover|cover|dynamic_cover|animated_cover|poster|thumbnail|big_thumbs)$/i.test(k)) cands.push(...coverCandsFrom(v, /origin|large/i.test(k) ? 10 : 0));
+        if (/^(poster_url|detail_video_large_image|cover_image|origin_cover|cover|dynamic_cover|animated_cover|poster|thumbnail)$/i.test(k)) cands.push(...coverCandsFrom(v, /origin|large/i.test(k) ? 10 : 0));
         else walkCov(v, depth + 1);
       }
     };
@@ -4656,7 +4662,7 @@ async function parsePipixia(url) {
     const cu = pickBestCover([
       ...coverCandsFrom(video.origin_cover, 10), ...coverCandsFrom(video.cover_image),
       ...coverCandsFrom(video.cover), ...coverCandsFrom(video.dynamic_cover),
-      ...coverCandsFrom(video.animated_cover), ...coverCandsFrom(video.big_thumbs),
+      ...coverCandsFrom(video.animated_cover),
       ...coverCandsFrom(item.cover), ...coverCandsFrom(item.poster),
     ].filter(c => !isVideoUrl(c.url)));
     if (cu && /^https?:\/\//i.test(cu) && !out.find(x => x.url === cu)) out.push({ url: cu, type: 'image', role: 'cover' });
@@ -5477,7 +5483,7 @@ async function upgradeDouyinCover(media, url) {
     const unesc = u => { try { return JSON.parse('"' + u + '"'); } catch { return u.replace(/\\u002F/g, '/').replace(/\\\//g, '/'); } };
     for (const m of html.matchAll(/https?:\\?\/\\?\/[^"'\s<>]+?(?:douyinpic|byteimg|pstatp)[^"'\s<>]*/gi)) {
       const u = unesc(m[0]);
-      if (/cover|noop|tplv-dy/i.test(u) && !/avatar|music|emoji/i.test(u)) cands.push({ url: u });
+      if (/cover|noop|tplv-dy/i.test(u) && !/avatar|music|emoji/i.test(u) && !isSpriteGridUrl(u)) cands.push({ url: u }); // ytfix103 分享页内嵌 big_thumbs 雪碧图不入围
     }
     const og = html.match(/property="og:image"[^>]*content="([^"]+)"/i);
     if (og) cands.push({ url: og[1].replace(/&amp;/g, '&') });
@@ -5530,7 +5536,7 @@ async function parseTikTokViaTikHub(url) {
           const cover = pickBestCover([
             ...coverCandsFrom(v.origin_cover, 10), ...coverCandsFrom(v.cover),
             ...coverCandsFrom(v.dynamic_cover), ...coverCandsFrom(v.animated_cover),
-            ...coverCandsFrom(v.big_thumbs), ...coverCandsFrom(v.cover_large),
+            ...coverCandsFrom(v.cover_large),
           ]);
           if (cover && cover !== playUrl) out.push({ url: cover, type: 'image', role: 'cover' });
         }
@@ -7945,49 +7951,33 @@ function guidePageHtml(lang) {
 }
 
 function contactPageHtml(lang) {
-  normalizeData();
   const L = lang === 'en' ? 'en' : 'zh';
   const T = L === 'en' ? {
-    title: 'Contact · LU Saver', badge: 'Buyer support', h1: 'Contact the seller',
-    sub: 'Questions about your pass, activation, or saving? Message us on WeChat — please include your order number and a screenshot of the issue so we can help faster.',
-    wxT: 'WeChat support', wxSub: 'Copy the WeChat ID, then search for it in WeChat to add us.',
-    copy: 'Copy WeChat ID', steps: ['Copy the WeChat ID', 'Open WeChat → Add Contacts', 'Paste and search, then send your question'],
-    shopT: 'Xiaohongshu shop', shopSub: 'Buy or renew your annual pass in our Xiaohongshu shop.',
-    shopBtn: 'Open the shop', buyBtn: 'Buy / renew a pass', claimBtn: 'Get my card', guideBtn: 'Quick Start',
-    note: 'Already ordered on Xiaohongshu? Use the card pickup page with your order number — your card is issued automatically after the system checks your order, usually within 5 minutes.',
+    title: 'Contact · LU Saver', h1: 'Contact us',
+    sub: 'Add us on WeChat, or message us on WhatsApp.',
+    wxT: 'WeChat', copy: 'Copy WeChat ID',
+    waT: 'WhatsApp', waSub: 'For buyers outside China.', waBtn: 'Message on WhatsApp',
     foot: 'LU Saver · Original design'
   } : {
-    title: '联系卖家 · LU 保存助手', badge: '买家客服', h1: '联系卖家',
-    sub: '年卡、激活、保存遇到问题，都可以加微信联系。发消息时带上订单号和问题截图，处理会更快。',
-    wxT: '微信客服', wxSub: '复制微信号，到微信里搜索添加即可。',
-    copy: '复制微信号', steps: ['复制微信号', '打开微信 → 添加朋友', '粘贴搜索，发送你的问题'],
-    shopT: '小红书店铺', shopSub: '购买或续费年卡，可以到小红书店铺下单。',
-    shopBtn: '打开店铺', buyBtn: '购买 / 续费年卡', claimBtn: '小红书订单取卡', guideBtn: '快速上手',
-    note: '已经在小红书下单？到取卡页填订单号即可，系统核对订单后自动发卡，一般 5 分钟内完成。',
+    title: '联系卖家 · LU 保存助手', h1: '联系卖家',
+    sub: '加微信联系，海外买家可用 WhatsApp。',
+    wxT: '微信', copy: '复制微信号',
+    waT: 'WhatsApp', waSub: '海外买家联系方式。', waBtn: '用 WhatsApp 联系',
     foot: 'LU 保存助手 · 原创设计'
   };
-  const steps = T.steps.map((x, i) => '<div class="flow" style="justify-content:flex-start;margin:10px 0 0"><b>' + (i + 1) + '</b><span>' + x + '</span></div>').join('');
   return '<!doctype html><html lang="' + L + '"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>' + T.title + '</title><style>' + PAGE_STYLE + SITE_NAV_STYLE + '</style></head><body><div class="wrap nw">'
-    + siteNavHtml(L, 'contact')
     + '<div class="card" style="margin-top:14px">'
     + '<img class="mascot" src="/assets/lu-happy.jpg" alt="" onerror="this.remove()">'
-    + '<div class="badge"><i></i>' + T.badge + '</div>'
     + '<h1 class="heroT">' + T.h1 + LU_MARK + '</h1>'
     + '<div class="brandsub">' + T.sub + '</div></div>'
     + '<div class="card"><div class="sect">' + T.wxT + LU_MARK_SM + '</div>'
-    + '<div class="tip">' + T.wxSub + '</div>'
     + '<div class="keybox" style="cursor:pointer" onclick="luContactCopy()" title="' + T.copy + '">Yelan516_</div>'
-    + '<button class="btn blk" onclick="luContactCopy()">' + T.copy + '</button>' + steps + '</div>'
-    + '<div class="card"><div class="sect">' + T.shopT + LU_MARK_SM + '</div>'
-    + '<div class="tip">' + T.shopSub + '</div>'
-    + '<a class="btn blk" href="/shop" target="_blank" rel="noopener">' + T.shopBtn + '</a>'
-    + '<div class="tip" style="margin-top:12px">' + T.note + '</div></div>'
-    + '<div class="card"><div class="cta" style="display:flex;flex-wrap:wrap;gap:10px">'
-    + '<a class="btn" href="/buy">' + T.buyBtn + '</a>'
-    + '<a class="btn btn-ghost" href="/claim">' + T.claimBtn + '</a>'
-    + '<a class="btn btn-ghost" href="/guide">' + T.guideBtn + '</a></div></div>'
+    + '<button class="btn blk" onclick="luContactCopy()">' + T.copy + '</button></div>'
+    + '<div class="card"><div class="sect">' + T.waT + LU_MARK_SM + '</div>'
+    + '<div class="tip">' + T.waSub + '</div>'
+    + '<a class="btn blk" href="https://wa.me/qr/EFJ3YOGDCS3YI1" target="_blank" rel="noopener">' + T.waBtn + '</a></div>'
     + '<div class="foot">' + T.foot + '</div>'
-    + '</div><script>' + LANG_JS + '</' + 'script></body></html>';
+    + '</div><div id="luToast"></div><script>function luContactCopy(){var t="Yelan516_";function show(){var el=document.getElementById("luToast");el.textContent="已复制微信号 Yelan516_";el.className="show";setTimeout(function(){el.className=""},2600)}function fb(){var ta=document.createElement("textarea");ta.value=t;ta.style.position="fixed";ta.style.opacity="0";document.body.appendChild(ta);ta.select();try{document.execCommand("copy")}catch(e){}document.body.removeChild(ta);show()}if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t).then(show).catch(fb)}else fb()}</' + 'script><script>' + LANG_JS + '</' + 'script></body></html>';
 }
 
 function claimPageHtml(lang) {
