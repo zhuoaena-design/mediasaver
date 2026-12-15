@@ -235,6 +235,7 @@ function parseCacheSet(key, payload, ttlSec) {
 // 抖音 douyinpic / 快手 yximgs / B站 hdslb / 皮皮虾 byteimg / 公众号 qpic 裸下均 200，不入列）。
 const IMG_PROXY_RULES = [
   { host: /(^|\.)sinaimg\.cn$/i, referer: 'https://weibo.com/' },
+  { host: /(^|\.)weibo\.com$/i, referer: 'https://weibo.com/' },
 ];
 function imgProxyRuleFor(rawUrl) {
   try {
@@ -285,7 +286,7 @@ function rewriteCommentImgProxy(result) {
     if (Array.isArray(c.images)) { out.images = c.images.flat(Infinity).filter(u => typeof u === 'string' && /^https?:\/\//i.test(u) && !/^https?:\/\/t\.cn\//i.test(u) && !/tvax\d*\.sinaimg\.cn/i.test(u)).map(rw); out.imagesText = out.images.length ? out.images.join('\n') : 'none'; if (!out.images.length) delete out.images; }
     return out;
   });
-  const all = comments.flatMap(c => (c.imagesText && c.imagesText !== 'none') ? c.imagesText.split('\n') : []); return { ...result, comments, commentImagesText: all.length ? all.join('\n') : 'none' };
+  const all = comments.flatMap(c => (c.imagesText && c.imagesText !== 'none') ? c.imagesText.split('\n') : []); return { ...result, comments, commentImagesText: all.length ? all.slice(0,9).join('\n') : 'none' };
 }
 async function handleImgProxy(req, res, uParam, sParam) {
   const notFound = () => { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('not found'); };
@@ -2412,7 +2413,7 @@ const commentCacheMem = new Map(); // key -> { payload, exp}
 
 function commentCacheKey(platform, identity) {
 // ytfix69: v1 缓存的是加附图之前的结果（6 小时），不换键部署后复测同一帖仍命中无图缓存；ytfix71 换 v4 同理（旧缓存无抖音/B站/X 附图）
-return 'mediasaver:comments:v15:' + crypto.createHash('sha256').update(platform + '|' + identity).digest('hex');
+return 'mediasaver:comments:v16:' + crypto.createHash('sha256').update(platform + '|' + identity).digest('hex');
 }
 async function commentCacheGet(key) {
 if (COMMENT_CACHE_OFF) return null;
