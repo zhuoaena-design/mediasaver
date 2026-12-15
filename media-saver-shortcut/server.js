@@ -2413,7 +2413,7 @@ const commentCacheMem = new Map(); // key -> { payload, exp}
 
 function commentCacheKey(platform, identity) {
 // ytfix69: v1 缓存的是加附图之前的结果（6 小时），不换键部署后复测同一帖仍命中无图缓存；ytfix71 换 v4 同理（旧缓存无抖音/B站/X 附图）
-return 'mediasaver:comments:v21:' + crypto.createHash('sha256').update(platform + '|' + identity).digest('hex');
+return 'mediasaver:comments:v22:' + crypto.createHash('sha256').update(platform + '|' + identity).digest('hex');
 }
 async function commentCacheGet(key) {
 if (COMMENT_CACHE_OFF) return null;
@@ -2540,7 +2540,8 @@ if (typeof node !== 'object') return;
 const hasOrigin = !!(node.origin_url && typeof node.origin_url === 'object');
 for (const [k, v] of Object.entries(node)) {
 if (/avatar|profile_pic|head|icon|emoji|sticker|video_info/i.test(k)) continue;
-if (hasOrigin && /crop_url|thumb_url/i.test(k)) continue; // 有原图就不带裁剪/缩略档，避免同图重复
+if (hasOrigin && /crop_url|thumb_url|download_url|watermark/i.test(k)) continue; // ytfix90: 有原图就不带裁剪/缩略/下载档——抖音 download_url 是带水印版, 与 origin 同图重复且 URL 未必含 watermark 字样, ytfix89 只按 URL 字样过滤堵不住
+if (/watermark/i.test(k)) continue; // 水印档任何情况不收
 if (/^(img_src|img_url|image_url|pic_url|photo_url|media_url_https|media_url)$/i.test(k)) { push(v); continue; }
 if (/^url_list$/i.test(k) && ctx) { if (Array.isArray(v)) push(v.find(x => typeof x === 'string')); else push(v); continue; }
 if (/^(url|src|large|original|origin|big|full)$/i.test(k) && ctx) { if (Array.isArray(v)) push(v.find(x => typeof x === 'string')); else push(v); continue; }
@@ -3091,14 +3092,32 @@ if (!author) author = r.original.author || '';
 
 if (!author) author = commentAuthorFromUrl(platform, url) || '';
 const imgIncomplete = await resolveCommentImageLinks(comments);
-await Promise.all((comments||[]).map(async c=>{ if(c&&Array.isArray(c.images)){ const checks=await Promise.all(c.images.map(async u=>{ try{ const ctl=new AbortController(); const to=setTimeout(()=>ctl.abort(),5000); const r=await fetch(u,{signal:ctl.signal,headers:{Referer:'https://weibo.com/',Range:'bytes=0-0'}}); clearTimeout(to); return (r.headers.get('content-type')||'').startsWith('image/')?u:null; }catch{ return null; } })); c.images=checks.filter(Boolean); } }));
+// ytfix90: 验图与 img-proxy 同一套判定(占位图剔除)+Referer 按图床选(旧版写死微博, B站/X 附图可能被误杀); 验图剔掉任何一张不缓存
+let verifyDropped = false;
+await Promise.all((comments||[]).map(async c=>{ if(c&&Array.isArray(c.images)){ const checks=await Promise.all(c.images.map(async u=>{
+  const rule = imgProxyRuleFor(u);
+  const referer = rule ? rule.referer : (/douyin|toutiao|byteimg|pstatp/i.test(u) ? 'https://www.douyin.com/' : /hdslb|bilibili/i.test(u) ? 'https://www.bilibili.com/' : /twimg/i.test(u) ? 'https://x.com/' : /kuaishou|kwai|yximgs/i.test(u) ? 'https://www.kuaishou.com/' : 'https://www.google.com/');
+  const cands = [u];
+  if (rule) { const lg = weiboLargestUrl(u); if (lg !== u) cands.unshift(lg); if (/\/large\//i.test(cands[0])) { cands.push(cands[0].replace(/\/large\//i,'/mw1024/')); cands.push(cands[0].replace(/\/large\//i,'/orh1080/')); } }
+  for (const cand of [...new Set(cands)]) {
+    try {
+      const ctl=new AbortController(); const to=setTimeout(()=>ctl.abort(),5000);
+      let r; try { r=await fetch(cand,{signal:ctl.signal,redirect:'follow',headers:{Referer:referer,Range:'bytes=0-0','User-Agent':'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'}}); } finally { clearTimeout(to); }
+      const ct=(r.headers.get('content-type')||'').toLowerCase();
+      const placeholder=/\/images\/default_/i.test(r.url||'');
+      try { if (r.body) await r.body.cancel(); } catch {}
+      if (r.ok && ct.startsWith('image/') && !placeholder) return u;
+    } catch {}
+  }
+  verifyDropped = true; return null;
+})); c.images=checks.filter(Boolean); } }));
 const result = {
 platform,
 post: { title: capStr(toPlain(title), 500), author: capStr(toPlain(author), 200), url: inputUrl},
 comments,
 };
 // ytfix73: 附图没解析全（图片页抓取失败）不缓存，否则无图结果被锁 6 小时、复测永远没图
-if (comments.length && !imgIncomplete) {
+if (comments.length && !imgIncomplete && !verifyDropped) {
 if (idKey) commentCacheSet(idKey, result);
 if (urlKey!== idKey) commentCacheSet(urlKey, result);
 }
