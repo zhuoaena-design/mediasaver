@@ -361,6 +361,11 @@ function rewriteImgProxyMedia(result) {
   };
   const media = result.media.map(m => {
     if (!m || typeof m !== 'object') return m;
+    // ytfix120: 视频直链绝不走图片代理。cdninstagram/douyinvod 等视频域名也在
+    // 图床规则里,此前 IG 同档渐进视频的裸 mp4 地址被改写成 img-proxy,代理拒
+    // video/mp4 回占位图,指令保存视频成功0失败1。封面(role=cover,type=image)
+    // 仍走代理,地址是 mp4 时由代理抽首帧(ytfix119)。
+    if (m.type === 'video') return m;
     const forceProxy = m.type === 'image' && (m.role === 'cover' || /\.(webp|heic|avif)(\?|&|$)/i.test(String(m.url || '')));
     const out = { ...m, url: rw(m.url, forceProxy) };
     if (Array.isArray(m.variants)) out.variants = m.variants.map(v => (v && typeof v === 'object') ? { ...v, url: rw(v.url) } : v);
@@ -529,7 +534,7 @@ async function handleImgProxy(req, res, uParam, sParam) {
         } finally { clearTimeout(to); }
         const rct = r.headers.get('content-type') || 'application/octet-stream';
         const placeholder = /\/images\/default_/i.test(r.url || '');
-        if (r.ok && r.body && /^image\//i.test(rct) && !placeholder) { up = r; ct = rct; break outer; }
+        if (r.ok && r.body && (/^image\//i.test(rct) || /^video\//i.test(rct)) && !placeholder) { up = r; ct = rct; break outer; } // ytfix119: IG封面地址可能是mp4,先收下,后面抽首帧转jpeg
         lastUpDetail = 'HTTP ' + r.status + ' ct=' + rct;
         console.log('[img-proxy] upstream ' + lastUpDetail + ' variant=' + vi + (cand !== target ? ' (fallback spec)' : ''));
         try { if (r.body) await r.body.cancel(); } catch {}
@@ -559,6 +564,7 @@ async function handleImgProxy(req, res, uParam, sParam) {
         }
       }
       if (over) {
+        if (/^video\//i.test(ct)) return failOut('video cover oversize ct=' + ct); // ytfix119: 超限视频不直流冒充图片
         const r2 = await fetch(target, { redirect: 'follow', headers: { 'User-Agent': 'Mozilla/5.0', 'Referer': proxyReferer } });
         if (!r2.ok || !r2.body) return failOut('oversize refetch HTTP ' + r2.status);
         res.writeHead(200, { 'Content-Type': ct, 'Cache-Control': 'public, max-age=86400' });
@@ -569,7 +575,13 @@ async function handleImgProxy(req, res, uParam, sParam) {
       bodyBuf = Buffer.concat(chunks);
     }
     const fmt = imgMagicFormat(bodyBuf);
-    if (!fmt) { console.log('[img-proxy] upstream not image bytes ct=' + ct + ' len=' + bodyBuf.length); return failOut('not image bytes ct=' + ct + ' len=' + bodyBuf.length); }
+    if (!fmt) {
+      // ytfix119: 封面地址实际是视频文件(IG reel封面给mp4)时抽首帧转jpeg下发,
+      // 不再回68字节占位图让指令判成功0失败1。抽帧失败维持原失败路径。
+      const frame = await transcodeImageToJpeg(bodyBuf);
+      if (frame) { console.log('[img-proxy] video cover first-frame ' + bodyBuf.length + '->' + frame.length); bodyBuf = frame; ct = 'image/jpeg'; }
+      else { console.log('[img-proxy] upstream not image bytes ct=' + ct + ' len=' + bodyBuf.length); return failOut('not image bytes ct=' + ct + ' len=' + bodyBuf.length); }
+    }
     if (fmt === 'webp' || fmt === 'heic' || fmt === 'avif') {
       const jpg = await transcodeImageToJpeg(bodyBuf);
       if (jpg) { console.log('[img-proxy] transcoded ' + fmt + '->jpeg ' + bodyBuf.length + '->' + jpg.length); bodyBuf = jpg; ct = 'image/jpeg'; }
@@ -8915,7 +8927,7 @@ const server = http.createServer(async (req, res) => {
       return res.end(abuf);
     }
     if (req.method === 'GET' && u.pathname === '/admin') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(ADMIN_HTML); }
-    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix118', lastDouyinCoverUpgrade, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
+    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix120', lastDouyinCoverUpgrade, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
     if (req.method === 'GET' && u.pathname === '/') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(homePageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/platforms') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(platformsPageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/update') {
