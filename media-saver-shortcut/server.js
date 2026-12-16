@@ -6029,9 +6029,13 @@ function igNodeDashPick(node) {
   if (Array.isArray(node.carousel_media) && node.carousel_media.length) return null;
   return igDashPick(parseIgDashManifest(node.video_dash_manifest));
 }
-// DASH 胜出条件：清单最高轨面积严格大于渐进档最高面积（同档不折腾代理）。
+// DASH 胜出条件：清单最高轨面积大于渐进档最高面积；同档时若清单带音频轨也走合流
+// （ytfix118：渐进档可能是只有画面的文件，同档合流不降画质且能把声音合回来；
+// 同档且清单无音频轨时不折腾代理，保持渐进档直链）。
 function igDashWins(dashPick, progTopArea) {
-  return !!(dashPick && dashPick.area > (Number(progTopArea) || 0));
+  if (!dashPick) return false;
+  const prog = Number(progTopArea) || 0;
+  return dashPick.area > prog || (dashPick.area === prog && !!dashPick.a);
 }
 // ---- IG 会话 phase 3（2026-12-08）：网页载荷口味 ----
 // 桌面网页播放器自己走 DASH 放 Reel：登录态打开帖子页，HTML 里嵌着帖子完整
@@ -8911,7 +8915,7 @@ const server = http.createServer(async (req, res) => {
       return res.end(abuf);
     }
     if (req.method === 'GET' && u.pathname === '/admin') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(ADMIN_HTML); }
-    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix117', lastDouyinCoverUpgrade, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
+    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix118', lastDouyinCoverUpgrade, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
     if (req.method === 'GET' && u.pathname === '/') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(homePageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/platforms') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(platformsPageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/update') {
