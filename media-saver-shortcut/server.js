@@ -290,8 +290,20 @@ function imgProxyRuleFor(rawUrl) {
 function imgProxySign(rawUrl) {
   return crypto.createHmac('sha256', proxySecret()).update('img-proxy:' + rawUrl).digest('hex');
 }
-function imgProxyUrl(rawUrl) {
-  return SITE_BASE + '/api/img-proxy/' + Buffer.from(String(rawUrl), 'utf8').toString('base64url') + '.' + imgProxySign(String(rawUrl));
+function imgProxyUrl(rawUrl, directFallback) {
+  // ytfix111: directFallback=true 时签名后加 .d 标记——代理上游取图失败时 302 跳回
+  // 已签名的原图地址让手机直下(抖音等图床手机裸下 200、Render 机房 IP 取图却失败时
+  // 救封面),不再回 68 字节占位图被指令判成功0失败1。跳转目标只能是签名过的 target,
+  // 不是开放重定向;评论附图不带 .d,失败仍回占位图(备忘录里隐形,不变文稿)。
+  return SITE_BASE + '/api/img-proxy/' + Buffer.from(String(rawUrl), 'utf8').toString('base64url') + '.' + imgProxySign(String(rawUrl)) + (directFallback ? '.d' : '');
+}
+// ytfix111: 手机裸下实测 200 的图床才允许直下兜底(与上方白名单注释同批实测:抖音
+// douyinpic/快手 yximgs/B站 hdslb/皮皮虾 byteimg/公众号 qpic)。微博 sinaimg 无
+// Referer 必 403 回 HTML,直下会把错误页当图存,绝不入列;fbcdn/cdninstagram/twimg
+// 未实测裸下,不入列,失败仍占位。
+const IMG_DIRECT_OK = /(douyinpic|douyinvod|byteimg|pstatp|snssdk|tiktokcdn|hdslb|biliimg|yximgs|qpic)\./i;
+function imgDirectOk(rawUrl) {
+  try { return IMG_DIRECT_OK.test(new URL(String(rawUrl || '')).hostname); } catch { return false; }
 }
 // 下发前改写：media[].url、variants[].url、urls[] 里命中白名单图床的地址换成代理地址。
 // 返回浅拷贝，不动缓存里存的原始结果对象。
@@ -304,7 +316,7 @@ function rewriteImgProxyMedia(result) {
     // ytfix109: 封面一律走本站代理(不只白名单图床),代理按实际字节把 webp/heic/avif
     // 转成静态 jpeg 再下发——抖音 lQuCqC 封面只有签名 webp 档,ytfix108 重解析仍可能
     // 拿到 webp,快捷指令存相册成功0失败1;格式保证必须落在下发层,不能靠选档猜测。
-    if (typeof u === 'string' && /^https?:\/\//i.test(u) && (force || imgProxyRuleFor(u))) { changed = true; return imgProxyUrl(weiboLargestUrl(u)); }
+    if (typeof u === 'string' && /^https?:\/\//i.test(u) && (force || imgProxyRuleFor(u))) { changed = true; const w = weiboLargestUrl(u); return imgProxyUrl(w, imgDirectOk(w)); }
     return u;
   };
   const media = result.media.map(m => {
@@ -380,9 +392,15 @@ function transcodeImageToJpeg(buf) {
 // (指令有效性门:下载<=512字节或扩展名不在白名单即失败,占位图68字节必触发)。
 // 失败记进 parseFailures(后台平台页可见),同 host+status 10 分钟节流,不记签名地址。
 const imgProxyFailMemo = new Map();
+// ytfix111: 后台 parseFailures 需管理员登录,Muse 侧无凭据看不到,失败又要 Jn 截图。
+// 最近一次失败摘要(host+状态+时间,不含签名地址)挂 /healthz,部署后可直接核验。
+let lastImgProxyFail = null;
+let imgProxyFailCount = 0;
 function recordImgProxyFail(target, detail) {
   try {
     let host = '?'; try { host = new URL(target).hostname; } catch {}
+    imgProxyFailCount++;
+    lastImgProxyFail = { at: new Date().toISOString(), host, detail: String(detail).slice(0, 160) };
     const key = host + '|' + detail;
     if (Date.now() - (imgProxyFailMemo.get(key) || 0) < 10 * 60 * 1000) return;
     if (imgProxyFailMemo.size > 500) imgProxyFailMemo.clear();
@@ -403,9 +421,22 @@ async function handleImgProxy(req, res, uParam, sParam) {
   // 不是开放代理; 评论附图全走本站后, 白名单外图床(快手/YouTube 等)也不会被拒成文稿占位。
   const proxyReferer = /tiktokcdn/i.test(target) ? 'https://www.tiktok.com/' : (rule && rule.referer) ? rule.referer : (/douyin|toutiao|byteimg|pstatp/i.test(target) ? 'https://www.douyin.com/' : /hdslb|bilibili/i.test(target) ? 'https://www.bilibili.com/' : /twimg/i.test(target) ? 'https://x.com/' : /kuaishou|kwai|yximgs/i.test(target) ? 'https://www.kuaishou.com/' : 'https://www.google.com/');
   const expect = imgProxySign(target);
-  const got = Buffer.from(String(sParam || ''), 'utf8');
+  // ytfix111: .d 标记在签名之后,验签前剥掉;标记本身不参与签名也无妨——能跳的
+  // 只有已通过 HMAC 验签的 target,伪造标记最多让自己跳到自己签过的那张图。
+  const directFallback = /\.d$/.test(String(sParam || ''));
+  const got = Buffer.from(String(sParam || '').replace(/\.d$/, ''), 'utf8');
   const want = Buffer.from(expect, 'utf8');
   if (got.length !== want.length || !crypto.timingSafeEqual(got, want)) return notFound();
+  // ytfix111: 带 .d 且图床手机可直下时,代理失败 302 回原图让手机直下(快捷指令
+  // 获取 URL 内容跟随重定向);不带 .d(评论附图)或图床需 Referer(微博)仍回占位图。
+  const failOut = (detail) => {
+    recordImgProxyFail(target, detail + (directFallback && imgDirectOk(target) ? ' ->direct302' : ' ->placeholder'));
+    if (directFallback && imgDirectOk(target) && !res.headersSent) {
+      res.writeHead(302, { 'Location': target, 'Cache-Control': 'no-store' });
+      return res.end();
+    }
+    return notFound();
+  };
   try {
     // 微博真原图降级链（ytfix35）：下发地址已升 /large/，个别图该规格不存在时
     // 依次降 mw1024 → orh1080 再取，绝不把错误页当图发给手机。
@@ -444,7 +475,7 @@ async function handleImgProxy(req, res, uParam, sParam) {
         if (r.status === 404 || r.status === 410) break; // 地址已死,换头无用,走下一候选
       }
     }
-    if (!up) { recordImgProxyFail(target, lastUpDetail || 'no upstream'); return notFound(); }
+    if (!up) return failOut(lastUpDetail || 'no upstream');
     // ytfix109: 先缓冲并按文件头验格式。webp/heic/avif 转静态 jpeg 后再下发(封面/评论
     // 附图/正文新格式图统一保证可存相册);转码失败才回落原字节,不比旧版更差。
     // 缓冲上限 30MB,超限的图片不转码、原样下发(封面远达不到此量级)。
@@ -468,7 +499,7 @@ async function handleImgProxy(req, res, uParam, sParam) {
       }
       if (over) {
         const r2 = await fetch(target, { redirect: 'follow', headers: { 'User-Agent': 'Mozilla/5.0', 'Referer': proxyReferer } });
-        if (!r2.ok || !r2.body) return notFound();
+        if (!r2.ok || !r2.body) return failOut('oversize refetch HTTP ' + r2.status);
         res.writeHead(200, { 'Content-Type': ct, 'Cache-Control': 'public, max-age=86400' });
         const rd2 = r2.body.getReader();
         for (;;) { const { done, value } = await rd2.read(); if (done) break; if (value && value.length && !res.write(Buffer.from(value))) await new Promise(r => res.once('drain', r)); }
@@ -477,7 +508,7 @@ async function handleImgProxy(req, res, uParam, sParam) {
       bodyBuf = Buffer.concat(chunks);
     }
     const fmt = imgMagicFormat(bodyBuf);
-    if (!fmt) { console.log('[img-proxy] upstream not image bytes ct=' + ct + ' len=' + bodyBuf.length); recordImgProxyFail(target, 'not image bytes ct=' + ct + ' len=' + bodyBuf.length); return notFound(); }
+    if (!fmt) { console.log('[img-proxy] upstream not image bytes ct=' + ct + ' len=' + bodyBuf.length); return failOut('not image bytes ct=' + ct + ' len=' + bodyBuf.length); }
     if (fmt === 'webp' || fmt === 'heic' || fmt === 'avif') {
       const jpg = await transcodeImageToJpeg(bodyBuf);
       if (jpg) { console.log('[img-proxy] transcoded ' + fmt + '->jpeg ' + bodyBuf.length + '->' + jpg.length); bodyBuf = jpg; ct = 'image/jpeg'; }
@@ -498,7 +529,7 @@ async function handleImgProxy(req, res, uParam, sParam) {
     return res.end(bodyBuf);
   } catch (e) {
     console.log('[img-proxy] FAIL', String((e && e.message) || e).slice(0, 120));
-    if (!res.headersSent) return notFound();
+    if (!res.headersSent) return failOut('exception ' + String((e && e.message) || e).slice(0, 100));
     try { res.destroy(); } catch {}
   }
 }
@@ -8790,7 +8821,7 @@ const server = http.createServer(async (req, res) => {
       return res.end(abuf);
     }
     if (req.method === 'GET' && u.pathname === '/admin') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(ADMIN_HTML); }
-    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix110', service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
+    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix111', imgProxyFailCount, lastImgProxyFail, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
     if (req.method === 'GET' && u.pathname === '/') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(homePageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/platforms') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(platformsPageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/update') {
