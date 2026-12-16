@@ -593,7 +593,7 @@ async function runSelftest(onlyId) {
   const list = PLATFORMS.filter(p => p.id !== 'other' && (!onlyId || p.id === onlyId));
   const results = [];
   for (const p of list) results.push(await selftestOne(p));
-  return { at: new Date().toISOString(), build: 'ytfix131', results,
+  return { at: new Date().toISOString(), build: 'ytfix132', results,
     summary: { ok: results.filter(r => r.status === '正常').length, bad: results.filter(r => r.status === '异常').length, pending: results.filter(r => r.status === '待测').length } };
 }
 function recordIgProxyFail(stage, detail) {
@@ -6037,6 +6037,25 @@ function igBestImageUrl(cands) {
 function igVariantBitrate(c) {
   return Number(c && (c.bandwidth || c.bitrate || c.bit_rate || c.br)) || 0;
 }
+// ytfix132: 变体编码识别。字段(codecs/codec/mime_type)优先;IG CDN 地址 efg
+// 参数是 base64 JSON,内含 vencode_tag(常带 av1/avc 等标记),解开兜底识别。
+// 识别不到记 unknown——渐进档多为 H264,unknown 排在已知 AV1/VP9 前面。
+function igVariantCodec(c) {
+  const raw = [c && c.codecs, c && c.codec, c && c.mime_type, c && c.mimeType].filter(Boolean).join(' ').toLowerCase();
+  const fromText = t => /av01|\bav1\b/.test(t) ? 'av1' : /vp09|\bvp9\b/.test(t) ? 'vp9'
+    : /hev1|hvc1|\bhevc\b|h265/.test(t) ? 'hevc' : /avc1|\bavc\b|h264/.test(t) ? 'h264' : '';
+  let codec = fromText(raw);
+  if (!codec) {
+    try {
+      const u = new URL(String((c && (c.url || c.src)) || ''));
+      const efg = u.searchParams.get('efg') || '';
+      if (efg) codec = fromText(Buffer.from(efg, 'base64').toString('utf8').toLowerCase());
+      if (!codec) codec = fromText((u.pathname + ' ' + (u.searchParams.get('vencode_tag') || '')).toLowerCase());
+    } catch {}
+  }
+  return codec || 'unknown';
+}
+const IG_CODEC_RANK = { h264: 0, hevc: 1, unknown: 2, vp9: 3, av1: 4 };
 function igPickVideoVersion(vv, source) {
   const list = (Array.isArray(vv) ? vv : []).filter(c => c && typeof (c.url || c.src) === 'string' && /^https?:\/\//i.test(c.url || c.src));
   if (!list.length) return null;
@@ -6046,10 +6065,20 @@ function igPickVideoVersion(vv, source) {
     return /^audio\//i.test(mt) || /\.(m4a|mp3|aac|ogg)(\?|&|$)/i.test(u) || /\/audio\//i.test(u);
   };
   const vids = list.filter(c => !isAudio(c));
-  const pool = vids.length ? vids : list;
+  let pool = vids.length ? vids : list;
+  // ytfix132: 避 AV1/VP9——Render Free 转 AV1 40 秒备不好(真机实证)。
+  // 有 H264/HEVC/unknown 档且面积(或无尺寸时码率)不低于最高档一半时,
+  // 只在兼容档里选;全是 AV1/VP9 才照旧选最高档走转码。
+  const areaOf = c => (Number(c.width) || 0) * (Number(c.height) || 0);
+  const maxArea = Math.max(0, ...pool.map(areaOf));
+  const maxBr = Math.max(0, ...pool.map(igVariantBitrate));
+  const compat = pool.filter(c => IG_CODEC_RANK[igVariantCodec(c)] <= 2 &&
+    (maxArea > 0 ? areaOf(c) >= maxArea * 0.5 : (maxBr > 0 ? igVariantBitrate(c) >= maxBr * 0.5 : true)));
+  if (compat.length && compat.length < pool.length) pool = compat;
   const score = c => [
     (Number(c.width) || 0) * (Number(c.height) || 0),
     igVariantBitrate(c),
+    -IG_CODEC_RANK[igVariantCodec(c)],
     Number(c.type) || 0,
     Number(c.size || c.filesize || c.file_size || c.content_length) || 0,
   ];
@@ -6059,11 +6088,14 @@ function igPickVideoVersion(vv, source) {
     return 0;
   });
   const best = sorted[0];
+  const codecsList = (vids.length ? vids : list).map(c => igVariantCodec(c) + ':' + (Number(c.width) || 0) + 'x' + (Number(c.height) || 0));
   lastIgVariant = {
     at: new Date().toISOString(), source: source || 'video_versions', count: list.length,
     w: Number(best.width) || 0, h: Number(best.height) || 0,
     bitrate: igVariantBitrate(best) || null, type: Number(best.type) || null, bytes: null,
+    codec: igVariantCodec(best), codecs: codecsList,
   };
+  try { traceRecord({ platform: 'instagram', stage: 'ig-variant', ok: true, w: lastIgVariant.w, h: lastIgVariant.h, bitrate: lastIgVariant.bitrate || 0, detail: 'picked=' + lastIgVariant.codec + ' codecs=' + codecsList.join(',').slice(0, 160) }); } catch {}
   return best;
 }
 function extractIgNode(node, out, st) {
@@ -6232,13 +6264,16 @@ function parseIgDashManifest(mpd) {
 // 再比码率；音频直接取最大码率（可缺省——无音频轨时代理只合视频一条）。
 function igDashPick(parsed) {
   if (!parsed || !Array.isArray(parsed.videos) || !parsed.videos.length) return null;
-  const rank = c => /^avc1/i.test(c || '') ? 0 : /^(hev1|hvc1)/i.test(c || '') ? 1 : /^av01/i.test(c || '') ? 2 : 3;
-  const vids = [...parsed.videos].sort((a, b) => ((b.width * b.height) - (a.width * a.height)) || (rank(a.codecs) - rank(b.codecs)) || ((b.bandwidth || 0) - (a.bandwidth || 0)));
+  const rank = c => /^avc1/i.test(c || '') ? 0 : /^(hev1|hvc1)/i.test(c || '') ? 1 : /^vp09/i.test(c || '') ? 3 : /^av01/i.test(c || '') ? 4 : 2;
+  // ytfix132: 同 igPickVideoVersion 口径,兼容编码档面积≥最高档一半时避 AV1/VP9
+  const maxA = Math.max(0, ...parsed.videos.map(x => x.width * x.height));
+  const compatV = parsed.videos.filter(x => rank(x.codecs) <= 2 && x.width * x.height >= maxA * 0.5);
+  const vids = [...(compatV.length ? compatV : parsed.videos)].sort((a, b) => ((b.width * b.height) - (a.width * a.height)) || (rank(a.codecs) - rank(b.codecs)) || ((b.bandwidth || 0) - (a.bandwidth || 0)));
   const v = vids[0];
   if (!v || !(v.width > 0 && v.height > 0)) return null;
   const auds = [...(parsed.audios || [])].sort((a, b) => (b.bandwidth || 0) - (a.bandwidth || 0));
   // ytfix125 诊断:DASH 选轨 w/h/bitrate(不含地址);音频轨无 w/h,面积排序天然沉底
-  lastIgVariant = { at: new Date().toISOString(), source: 'dash', count: parsed.videos.length, w: v.width, h: v.height, bitrate: v.bandwidth || null, type: null, bytes: null };
+  lastIgVariant = { at: new Date().toISOString(), source: 'dash', count: parsed.videos.length, w: v.width, h: v.height, bitrate: v.bandwidth || null, type: null, bytes: null, codec: String(v.codecs || 'unknown'), codecs: parsed.videos.map(x => String(x.codecs || 'unknown') + ':' + x.width + 'x' + x.height) };
   return { v: v.url, a: auds.length ? auds[0].url : '', vw: v.width, vh: v.height, area: v.width * v.height };
 }
 // 单个 media 对象上的清单挑选。轮播帖直接跳过：清单挂在子条目上、形状未实测，
@@ -6419,13 +6454,18 @@ function igProbeCodec(file) {
     ff.on('close', () => { clearTimeout(timer); const m = err.match(/Video:\s*([a-z0-9]+)/i); resolve(m ? m[1].toLowerCase() : ''); });
   });
 }
+// ytfix132: 转码提速(Render Free AV1 40秒备不好实证):缩到宽≤720、crf28、
+// threads2、ultrafast、音频 copy(失败回落 aac 重试一次)。内存封顶不变:
+// 转码并发仍=1、磁盘流式、无整文件 Buffer;threads2 只多一条编码线程。
 async function igTranscodeH264(src, dst) {
-  await new Promise((resolve, reject) => {
-    const ff = spawn(FFMPEG_BIN, ['-hide_banner', '-loglevel', 'error', '-y', '-i', src, '-map', '0:v:0', '-map', '0:a?', '-threads', '1', '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '20', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-movflags', '+faststart', dst]);
+  const run = audioArgs => new Promise((resolve, reject) => {
+    const ff = spawn(FFMPEG_BIN, ['-hide_banner', '-loglevel', 'error', '-y', '-threads', '2', '-i', src, '-map', '0:v:0', '-map', '0:a?', '-vf', "scale='min(720,iw)':-2", '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '28', '-pix_fmt', 'yuv420p', ...audioArgs, '-movflags', '+faststart', dst]);
     const timer = setTimeout(() => { try { ff.kill('SIGKILL'); } catch {} reject(new Error('transcode timeout')); }, 240000);
     ff.on('error', e => { clearTimeout(timer); reject(e); });
     ff.on('close', code => { clearTimeout(timer); code === 0 ? resolve() : reject(new Error('transcode exit ' + code)); });
   });
+  try { await run(['-c:a', 'copy']); }
+  catch (e) { if (String((e && e.message) || e).includes('timeout')) throw e; await run(['-c:a', 'aac', '-b:a', '128k']); }
 }
 // ytfix130: IG 上游竞速+内存封顶。Render Free 512MB 已因后台预备+转码 OOM 重启。
 // 措施:①预备并发=1(排队上限3,超出放弃预备走流式);②下载全程流式落 /tmp,
@@ -9433,7 +9473,7 @@ const server = http.createServer(async (req, res) => {
       return res.end(abuf);
     }
     if (req.method === 'GET' && u.pathname === '/admin') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(ADMIN_HTML); }
-    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix131', lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, lastIgProxyCodec, lastIgUpstream, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
+    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix132', lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, lastIgProxyCodec, lastIgUpstream, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
     if (req.method === 'GET' && u.pathname === '/') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(homePageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/platforms') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(platformsPageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/update') {
