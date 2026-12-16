@@ -593,7 +593,7 @@ async function runSelftest(onlyId) {
   const list = PLATFORMS.filter(p => p.id !== 'other' && (!onlyId || p.id === onlyId));
   const results = [];
   for (const p of list) results.push(await selftestOne(p));
-  return { at: new Date().toISOString(), build: 'ytfix130', results,
+  return { at: new Date().toISOString(), build: 'ytfix131', results,
     summary: { ok: results.filter(r => r.status === '正常').length, bad: results.filter(r => r.status === '异常').length, pending: results.filter(r => r.status === '待测').length } };
 }
 function recordIgProxyFail(stage, detail) {
@@ -6537,18 +6537,27 @@ function igPrepare(id, v, postUrl) {
       const codec = await igProbeCodec(serveFile);
       entry.codec = codec || 'unknown';
       lastIgProxyCodec = { at: new Date().toISOString(), codec: entry.codec };
-      if (codec && codec !== 'h264' && codec !== 'hevc' && FFMPEG_BIN) {
-        if (winner.bytes > 60 * 1024 * 1024) { // ytfix130 大文件跳过转码防OOM
-          traceRecord({ platform: 'instagram', stage: 'ig-transcode-skip', ok: true, bytes: winner.bytes, detail: 'codec=' + codec + ' large file, serve original' });
-        } else if (igTranscodeActive < 1) {
-          igTranscodeActive++;
-          try {
-            const tmp2 = serveFile.replace(/\.mp4$/, '-h264.mp4');
-            await igTranscodeH264(serveFile, tmp2);
-            const st = fs.statSync(tmp2);
-            if (st.size > 512) { fs.unlink(serveFile, () => {}); serveFile = tmp2; entry.bytes = st.size; }
-          } catch {} finally { igTranscodeActive--; }
-        }
+      if (codec && codec !== 'h264' && codec !== 'hevc') {
+        // ytfix131: AV1/VP9 原文件相册拒收(真机通用报错实锤),绝不下发原文件。
+        // 转码完成才入预备缓存;转码失败/无ffmpeg 直接判失败,不拿原文件凑数。
+        // 内存封顶不变:转码并发1(排队等槽,不跳过)+threads1+ultrafast+磁盘流式。
+        if (!FFMPEG_BIN) { fs.unlink(serveFile, () => {}); throw new Error('codec ' + codec + ' needs transcode, no ffmpeg'); }
+        while (igTranscodeActive >= 1) await new Promise(r => setTimeout(r, 500));
+        igTranscodeActive++;
+        const tc0 = Date.now();
+        try {
+          const tmp2 = serveFile.replace(/\.mp4$/, '-h264.mp4');
+          await igTranscodeH264(serveFile, tmp2);
+          const st = fs.statSync(tmp2);
+          if (st.size <= 512) throw new Error('transcode output too small: ' + st.size);
+          fs.unlink(serveFile, () => {}); serveFile = tmp2; entry.bytes = st.size; entry.codec = 'h264';
+          lastIgProxyCodec = { at: new Date().toISOString(), codec: 'h264', from: codec, transcodeMs: Date.now() - tc0 };
+          traceRecord({ platform: 'instagram', stage: 'ig-transcode', ok: true, bytes: st.size, detail: 'codec=' + codec + '->h264 ms=' + (Date.now() - tc0) });
+        } catch (e) {
+          fs.unlink(serveFile, () => {});
+          traceRecord({ platform: 'instagram', stage: 'ig-transcode', ok: false, detail: 'codec=' + codec + ' ms=' + (Date.now() - tc0) + ' err=' + String((e && e.message) || e).slice(0, 80) });
+          throw e;
+        } finally { igTranscodeActive--; }
       }
       entry.file = serveFile;
       for (const [k, e2] of igPrepCache) if (e2.exp <= Date.now() && k !== id) { if (e2.file) fs.unlink(e2.file, () => {}); igPrepCache.delete(k); }
@@ -9070,83 +9079,31 @@ function handleIgProxy(req, res, p) {
         await pipeline(fs.createReadStream(file, { start, end }), res);
         igProxyOkCount++;
       };
-      // 预备已完成或 2 秒内能完成:发完整文件(编码已处理)
+      // ytfix131: 只发预备缓存里的完整文件(H264/HEVC);AV1/VP9 必须等转码
+      // 完成,绝不流式直通原文件(ytfix130 passthrough-stream 发 AV1 原文件,
+      // 相册拒收通用报错)。等预备最多40秒(手机超时~55秒);未备好回503,
+      // 后台继续预备,重试即命中转码好的缓存。
       let entry = igPrepCache.get(id);
       if (!entry || entry.exp <= Date.now() || !entry.file) { try { igPrepare(id, p.v, p.s || ''); } catch {} entry = igPrepCache.get(id); }
       if (entry && entry.promise) {
-        const ready = await Promise.race([entry.promise, new Promise(r => setTimeout(() => r(null), 20000))]); // ytfix130 等竞速胜者(主路慢时saver兜底),仍远低于手机~55s超时
-        if (ready && ready.file && fs.existsSync(ready.file)) {
+        const ready = await Promise.race([entry.promise, new Promise(r => setTimeout(() => r(null), 40000))]);
+        if (ready && ready.file && fs.existsSync(ready.file) && ready.codec !== 'av1' && ready.codec !== 'vp9') {
           await serveFile(ready.file, ready.bytes, 'prepared-cache:' + (ready.source || 'ig-cdn'));
           clearTimeout(watchdog); finish(); return;
         }
-      }
-      // 流式直通:并行竞速取流,首块验 ftyp 即发头,边下边发边落缓存
-      const r = await igFetchFast(p.v);
-      const upLen = Number(r.headers.get('content-length')) || 0;
-      const tmp = path.join(os.tmpdir(), 'ig-stream-' + process.pid + '-' + Date.now() + '-' + crypto.randomBytes(6).toString('hex') + '.mp4');
-      const ws = fs.createWriteStream(tmp);
-      let bytes = 0; let head = Buffer.alloc(0); let headerSent = false; let pending = [];
-      let stall = null;
-      const armStall = () => { clearTimeout(stall); stall = setTimeout(() => { try { const cp=r.body.cancel(); if(cp&&cp.catch)cp.catch(()=>{}); } catch {} }, 20000); };
-      try {
-        armStall();
-        for await (const chunk of r.body) {
-          armStall();
-          const buf = Buffer.from(chunk);
-          bytes += buf.length;
-          if (head.length < 16) head = Buffer.concat([head, buf]).subarray(0, 16);
-          if (bytes > 400 * 1024 * 1024) throw new Error('passthrough exceeds 400MB');
-          if (!headerSent) {
-            pending.push(buf); ws.write(buf);
-            if (head.length < 16) continue;
-            if (head.subarray(4, 8).toString('latin1') !== 'ftyp') throw new Error('passthrough not mp4 (no ftyp)');
-            const headers = { 'Content-Type': 'video/mp4', 'Content-Disposition': 'inline; filename="video.mp4"', 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-store' };
-            if (upLen) headers['Content-Length'] = String(upLen);
-            res.writeHead(200, headers); headerSent = true;
-            for (const pb of pending) { if (!res.write(pb)) await once(res, 'drain'); }
-            pending = [];
-            continue;
-          }
-          if (!res.write(buf)) await once(res, 'drain');
-          if (!ws.write(buf)) await new Promise(res2 => ws.once('drain', res2));
+        if (ready && (ready.codec === 'av1' || ready.codec === 'vp9')) {
+          // 旧缓存残留原文件:清掉重预备,不下发
+          fs.unlink(ready.file, () => {}); igPrepCache.delete(id);
+          traceRecord({ platform: 'instagram', stage: 'ig-transcode', ok: false, detail: 'stale ' + ready.codec + ' cache dropped, re-prepare' });
+          try { igPrepare(id, p.v, p.s || ''); } catch {}
         }
-        clearTimeout(stall);
-        await new Promise((res2, rej) => ws.end(e => e ? rej(e) : res2()));
-        if (bytes <= 512) throw new Error('passthrough too small: ' + bytes);
-        if (upLen && bytes !== upLen) throw new Error('passthrough truncated: ' + bytes + '/' + upLen);
-        if (!headerSent) throw new Error('passthrough empty');
-        res.end();
-        igProxyOkCount++;
-        lastIgProxyBytes = { at: new Date().toISOString(), bytes, upstreamLen: upLen || null, mode: 'passthrough-stream' };
-        if (lastIgVariant) lastIgVariant = { ...lastIgVariant, bytes };
-        // 完整文件入预备缓存;编码后台探/转,下次请求发处理好的
-        const e2 = { file: tmp, bytes, codec: '', exp: Date.now() + 6 * 3600 * 1000, promise: null };
-        e2.promise = Promise.resolve(e2);
-        igPrepCache.set(id, e2);
-        (async () => { try {
-          const codec = await igProbeCodec(tmp);
-          e2.codec = codec || 'unknown';
-          lastIgProxyCodec = { at: new Date().toISOString(), codec: e2.codec };
-          if (codec && codec !== 'h264' && codec !== 'hevc' && FFMPEG_BIN && bytes <= 60 * 1024 * 1024 && igTranscodeActive < 1) { // ytfix130 转码并发1+大文件跳过
-            igTranscodeActive++;
-            try {
-              const tmp2 = tmp.replace(/\.mp4$/, '-h264.mp4');
-              await igTranscodeH264(tmp, tmp2);
-              const st = fs.statSync(tmp2);
-              if (st.size > 512) { e2.file = tmp2; e2.bytes = st.size; fs.unlink(tmp, () => {}); }
-            } finally { igTranscodeActive--; }
-          }
-        } catch {} })();
-        clearTimeout(watchdog); finish();
-        return;
-      } catch (e) {
-        clearTimeout(stall);
-        try { ws.destroy(); } catch {}
-        fs.unlink(tmp, () => {});
-        if (headerSent || res.headersSent) { try { res.destroy(); } catch {} recordIgProxyFail('passthrough-stream', emsg(e)); clearTimeout(watchdog); finish(); return; }
-        throw e;
       }
-    })().catch(e => { try { fail('passthrough fetch failed: ' + emsg(e)); } catch {} });
+      recordIgProxyFail('prepare-timeout', 'not ready in 40s');
+      traceRecord({ platform: 'instagram', stage: 'ig-prepare-wait', ok: false, detail: 'not ready in 40s, retry hits cache' });
+      if (!res.headersSent) res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8', 'Retry-After': '10' });
+      res.end('preparing, retry');
+      clearTimeout(watchdog); finish(); return;
+    })().catch(e => { try { fail('ig prepare failed: ' + emsg(e)); } catch {} });
     return;
   }
   (async () => {
@@ -9476,7 +9433,7 @@ const server = http.createServer(async (req, res) => {
       return res.end(abuf);
     }
     if (req.method === 'GET' && u.pathname === '/admin') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(ADMIN_HTML); }
-    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix130', lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, lastIgProxyCodec, lastIgUpstream, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
+    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix131', lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, lastIgProxyCodec, lastIgUpstream, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
     if (req.method === 'GET' && u.pathname === '/') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(homePageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/platforms') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(platformsPageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/update') {
