@@ -295,7 +295,14 @@ function imgProxyUrl(rawUrl, directFallback) {
   // 已签名的原图地址让手机直下(抖音等图床手机裸下 200、Render 机房 IP 取图却失败时
   // 救封面),不再回 68 字节占位图被指令判成功0失败1。跳转目标只能是签名过的 target,
   // 不是开放重定向;评论附图不带 .d,失败仍回占位图(备忘录里隐形,不变文稿)。
-  return SITE_BASE + '/api/img-proxy/' + Buffer.from(String(rawUrl), 'utf8').toString('base64url') + '.' + imgProxySign(String(rawUrl)) + (directFallback ? '.d' : '');
+  // ytfix112: 代理地址必须以真实图片扩展名结尾。快捷指令有效性门读的是下载文件
+  // 的 File Extension,iOS 按 URL 路径后缀定型、不认 Content-Disposition——ytfix109
+  // 起封面强制走代理后地址以签名 hex(111 起 .d)结尾,扩展名不在白名单且非空,
+  // 封面下载成功也被判成功0失败1(healthz 代理失败计数为 0 与此吻合:代理根本没失败)。
+  const extM = String(rawUrl).match(/\.(jpe?g|png|webp|heic|heif|gif|avif)(?:[?#]|$)/i);
+  // webp/heic/avif 代理端转 jpeg 下发,扩展名同步写 jpg,别让文件名与字节对不上。
+  const ext = extM ? ({ jpeg: 'jpg', webp: 'jpg', heic: 'jpg', heif: 'jpg', avif: 'jpg' }[extM[1].toLowerCase()] || extM[1].toLowerCase()) : 'jpg';
+  return SITE_BASE + '/api/img-proxy/' + Buffer.from(String(rawUrl), 'utf8').toString('base64url') + '.' + imgProxySign(String(rawUrl)) + (directFallback ? '.d' : '') + '.' + ext;
 }
 // ytfix111: 手机裸下实测 200 的图床才允许直下兜底(与上方白名单注释同批实测:抖音
 // douyinpic/快手 yximgs/B站 hdslb/皮皮虾 byteimg/公众号 qpic)。微博 sinaimg 无
@@ -396,6 +403,10 @@ const imgProxyFailMemo = new Map();
 // 最近一次失败摘要(host+状态+时间,不含签名地址)挂 /healthz,部署后可直接核验。
 let lastImgProxyFail = null;
 let imgProxyFailCount = 0;
+// ytfix112: 代理命中/成功计数挂 healthz——失败计数为 0 时能区分「代理成功但指令
+// 扩展名门拦下」与「代理根本没被请求」;验签失败此前静默回占位图不计数,一并记录。
+let imgProxyHitCount = 0;
+let imgProxyOkCount = 0;
 function recordImgProxyFail(target, detail) {
   try {
     let host = '?'; try { host = new URL(target).hostname; } catch {}
@@ -415,7 +426,7 @@ async function handleImgProxy(req, res, uParam, sParam) {
   const notFound = () => { const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=','base64'); res.writeHead(200, { 'Content-Type': 'image/png' }); res.end(png); };
   let target = '';
   try { target = Buffer.from(String(uParam || ''), 'base64url').toString('utf8'); } catch { return notFound(); }
-  if (!/^https?:\/\//i.test(target)) return notFound();
+  if (!/^https?:\/\//i.test(target)) { recordImgProxyFail(target, 'bad target'); return notFound(); }
   const rule = imgProxyRuleFor(target);
   // ytfix93: 不再按图床白名单拒发——签名(HMAC)才是门, 只有服务器签过的地址能过,
   // 不是开放代理; 评论附图全走本站后, 白名单外图床(快手/YouTube 等)也不会被拒成文稿占位。
@@ -423,10 +434,13 @@ async function handleImgProxy(req, res, uParam, sParam) {
   const expect = imgProxySign(target);
   // ytfix111: .d 标记在签名之后,验签前剥掉;标记本身不参与签名也无妨——能跳的
   // 只有已通过 HMAC 验签的 target,伪造标记最多让自己跳到自己签过的那张图。
-  const directFallback = /\.d$/.test(String(sParam || ''));
-  const got = Buffer.from(String(sParam || '').replace(/\.d$/, ''), 'utf8');
+  // ytfix112: 先剥掉末尾图片扩展名段(.jpg 等,给快捷指令扩展名门看的),再剥 .d。
+  const sClean = String(sParam || '').replace(/\.(jpe?g|png|webp|heic|heif|gif|avif)$/i, '');
+  const directFallback = /\.d$/.test(sClean);
+  const got = Buffer.from(sClean.replace(/\.d$/, ''), 'utf8');
   const want = Buffer.from(expect, 'utf8');
-  if (got.length !== want.length || !crypto.timingSafeEqual(got, want)) return notFound();
+  if (got.length !== want.length || !crypto.timingSafeEqual(got, want)) { recordImgProxyFail(target, 'bad signature'); return notFound(); }
+  imgProxyHitCount++;
   // ytfix111: 带 .d 且图床手机可直下时,代理失败 302 回原图让手机直下(快捷指令
   // 获取 URL 内容跟随重定向);不带 .d(评论附图)或图床需 Referer(微博)仍回占位图。
   const failOut = (detail) => {
@@ -525,6 +539,7 @@ async function handleImgProxy(req, res, uParam, sParam) {
       const stem = base.replace(/\.[A-Za-z0-9]{2,5}$/, '').replace(/[^A-Za-z0-9._-]/g, '_') || 'image';
       headers['Content-Disposition'] = 'inline; filename="' + stem + ext + '"';
     } catch {}
+    imgProxyOkCount++;
     res.writeHead(200, headers);
     return res.end(bodyBuf);
   } catch (e) {
@@ -8821,7 +8836,7 @@ const server = http.createServer(async (req, res) => {
       return res.end(abuf);
     }
     if (req.method === 'GET' && u.pathname === '/admin') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(ADMIN_HTML); }
-    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix111', imgProxyFailCount, lastImgProxyFail, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
+    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix112', imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
     if (req.method === 'GET' && u.pathname === '/') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(homePageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/platforms') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(platformsPageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/update') {
