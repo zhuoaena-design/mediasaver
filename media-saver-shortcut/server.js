@@ -351,7 +351,7 @@ function imgDirectOk(rawUrl) {
 }
 // 下发前改写：media[].url、variants[].url、urls[] 里命中白名单图床的地址换成代理地址。
 // 返回浅拷贝，不动缓存里存的原始结果对象。
-function rewriteImgProxyMedia(result) {
+function rewriteImgProxyMedia(result, postUrl) { // ytfix130 postUrl 供 IG 上游竞速兜底
   if (!result || !Array.isArray(result.media)) return result;
   let changed = false;
   const rw = (u, force) => {
@@ -379,7 +379,7 @@ function rewriteImgProxyMedia(result) {
         if (typeof u !== 'string' || !/^https?:\/\//i.test(u)) return u;
         // ytfix123: 缓存里旧长令牌 ?t= 地址重铸短ID(长令牌经指令改坏必403);
         // 短ID/ig-file 已是短地址,不动。
-        if (u.includes('/api/ig-proxy?')) { try { const pp = igProxyVerify(new URL(u).searchParams.get('t')); if (pp) { changed = true; lastParseRewrite = { at: new Date().toISOString(), kind: 'ig-old-token-remint' }; return igProxyUrl(pp.v, pp.a || ''); } } catch {} return u; }
+        if (u.includes('/api/ig-proxy?')) { try { const pp = igProxyVerify(new URL(u).searchParams.get('t')); if (pp) { changed = true; lastParseRewrite = { at: new Date().toISOString(), kind: 'ig-old-token-remint' }; return igProxyUrl(pp.v, pp.a || '', postUrl); } } catch {} return u; }
         if (u.includes('/api/ig-proxy/') || u.includes('/api/ig-file')) return u;
         let host = '';
         try { host = new URL(u).hostname; } catch { return u; }
@@ -387,7 +387,7 @@ function rewriteImgProxyMedia(result) {
         // ytfix123 根因:此前 wrapIg 不置 changed,media 无图片改写时整份改写被
         // changed?...:result 丢弃,手机仍直下 cdninstagram,ig-proxy 零请求。
         changed = true; lastParseRewrite = { at: new Date().toISOString(), kind: 'ig-video-wrap' };
-        return igProxyUrl(u, ''); // ytfix122: 短ID+.mp4,弃长令牌
+        return igProxyUrl(u, '', postUrl); // ytfix122: 短ID+.mp4,弃长令牌
       };
       const outV = { ...m, url: wrapIg(m.url) };
       if (Array.isArray(m.variants)) outV.variants = m.variants.map(v => (v && typeof v === 'object') ? { ...v, url: wrapIg(v.url) } : v);
@@ -560,7 +560,7 @@ async function selftestOne(plat, sampleUrl) {
   let hit = null;
   try { hit = await parseCacheGet(parseCacheKey(url, '', plat.id)); } catch {}
   if (!hit || !Array.isArray(hit.media) || !hit.media.length) { out.checks.push('无缓存结果，免费自检无法验证（需付费解析）'); return out; }
-  const rw = rewriteImgProxyMedia(JSON.parse(JSON.stringify(hit)));
+  const rw = rewriteImgProxyMedia(JSON.parse(JSON.stringify(hit)), url);
   const sum = mediaTraceSummary(rw.media);
   out.media = sum;
   const badForm = (rw.media || []).filter(m => { const u = String((m && m.url) || '');
@@ -593,7 +593,7 @@ async function runSelftest(onlyId) {
   const list = PLATFORMS.filter(p => p.id !== 'other' && (!onlyId || p.id === onlyId));
   const results = [];
   for (const p of list) results.push(await selftestOne(p));
-  return { at: new Date().toISOString(), build: 'ytfix129', results,
+  return { at: new Date().toISOString(), build: 'ytfix130', results,
     summary: { ok: results.filter(r => r.status === '正常').length, bad: results.filter(r => r.status === '异常').length, pending: results.filter(r => r.status === '待测').length } };
 }
 function recordIgProxyFail(stage, detail) {
@@ -813,7 +813,7 @@ function douyinCoverNeedsReparse(media) {
 // 只缓存 parseMedia 的成功返回值 {media, text}；抛错/空结果天然不进缓存
 // （异常从 parseMedia 直接冒泡，走到处理器既有 catch，失败记录逻辑不变）。
 async function parseMediaCached(rawUrl, farmat, platId) {
-  if (PARSE_CACHE_OFF) return rewriteImgProxyMedia(await upgradeCoverInResult(await parseMediaYtRetry(rawUrl, farmat, platId)));
+  if (PARSE_CACHE_OFF) return rewriteImgProxyMedia(await upgradeCoverInResult(await parseMediaYtRetry(rawUrl, farmat, platId)), rawUrl);
   const key = parseCacheKey(rawUrl, farmat, platId);
   const hit = await parseCacheGet(key).catch(() => null);
   if (hit && Array.isArray(hit.media) && hit.media.length) {
@@ -850,7 +850,7 @@ async function parseMediaCached(rawUrl, farmat, platId) {
         console.log('[parse-cache] douyin cover ' + (dyCovSmall ? 'small' : 'dead') + ' on hit, reparse once', String(rawUrl).slice(0, 80));
         parseCacheMem.delete(key);
       } else {
-        return rewriteImgProxyMedia(hitOut);
+        return rewriteImgProxyMedia(hitOut, rawUrl);
       }
     }
     console.log('[parse-cache] youtube hit expired, reparse', String(rawUrl).slice(0, 80));
@@ -881,7 +881,7 @@ async function parseMediaCached(rawUrl, farmat, platId) {
   console.log('[parse-cache] miss plat=' + platId, String(rawUrl).slice(0, 80));
   if (platId === 'douyin' && r) { const c = (r.media || []).find(x => x && x.role === 'cover'); console.log('[parse] douyin cover final(miss)', c ? c.url.slice(0, 140) : 'NONE'); }
   if (r) postMetaSet(rawUrl, platId, r.text);
-  return rewriteImgProxyMedia(r);
+  return rewriteImgProxyMedia(r, rawUrl);
 }
 
 // ---------- 解析成本账本（为后台经营看板备数据；只记账，绝不影响解析响应） ----------
@@ -6347,19 +6347,21 @@ function igProxyVerify(t) {
 // 过不了指令扩展名门。新地址 /api/ig-proxy/<32位小写hex>.mp4,载荷存内存+Redis
 // 6h,ID 大小写不敏感(入站先小写化)。旧 ?t= 地址仍兼容验签。
 const igProxyIdMem = new Map();
-function igProxyUrl(v, a) {
-  const payload = JSON.stringify({ v: String(v), a: String(a || '') });
+let lastIgUpstream = null; // ytfix130 上游竞速结果(来源/耗时/字节,不含地址)healthz可见
+function igProxyUrl(v, a, postUrl) {
+  const src = (typeof postUrl === 'string' && /^https:\/\/(www\.)?(instagram\.com|facebook\.com)\//i.test(postUrl)) ? postUrl : '';
+  const payload = JSON.stringify({ v: String(v), a: String(a || ''), s: src });
   const id = crypto.createHmac('sha256', proxySecret()).update('ig-proxy-id:' + payload).digest('hex').slice(0, 32);
   if (igProxyIdMem.size > 5000) igProxyIdMem.clear();
   igProxyIdMem.set(id, { payload, exp: Date.now() + 6 * 3600 * 1000 });
   if (USE_REDIS && redisReady) redisCmd(['SET', 'igproxy:' + id, payload, 'EX', String(6 * 3600)]).catch(() => {});
-  if (!a) { try { igPrepare(id, String(v)); } catch {} } // ytfix129 解析时后台预备,手机点菜单时多半已备好
+  if (!a) { try { igPrepare(id, String(v), src); } catch {} } // ytfix129 解析时后台预备;ytfix130 带帖子地址供竞速兜底
   return SITE_BASE + '/api/ig-proxy/' + id + '.mp4';
 }
 async function igProxyResolveId(rawId) {
   const id = String(rawId || '').toLowerCase().replace(/\.mp4$/, '');
   if (!/^[a-f0-9]{32}$/.test(id)) return null;
-  const parse = raw => { try { const p = JSON.parse(raw); if (p && typeof p.v === 'string' && /^https:\/\//i.test(p.v)) return { v: p.v, a: typeof p.a === 'string' ? p.a : '' }; } catch {} return null; };
+  const parse = raw => { try { const p = JSON.parse(raw); if (p && typeof p.v === 'string' && /^https:\/\//i.test(p.v)) return { v: p.v, a: typeof p.a === 'string' ? p.a : '', s: typeof p.s === 'string' ? p.s : '' }; } catch {} return null; };
   const m = igProxyIdMem.get(id);
   if (m && m.exp > Date.now()) { const p = parse(m.payload); if (p) return p; }
   if (USE_REDIS && redisReady) {
@@ -6386,13 +6388,15 @@ function igLadderHeaders() {
   return ladder;
 }
 // 并行竞速:任一阶梯先回 200 即胜出,其余中止;表头 10s 不回即弃该试。
-async function igFetchFast(url) {
-  const tries = igLadderHeaders().map(h => {
+async function igFetchFast(url, opts) {
+  const extSignal = opts && opts.signal;
+  const tries = ((opts && opts.headersList) || igLadderHeaders()).map(h => {
     const ctl = new AbortController();
+    if (extSignal) { if (extSignal.aborted) { try { ctl.abort(); } catch {} } else extSignal.addEventListener('abort', () => { try { ctl.abort(); } catch {} }, { once: true }); }
     const timer = setTimeout(() => { try { ctl.abort(); } catch {} }, 10000);
     return { ctl, timer, promise: fetch(url, { headers: h, signal: ctl.signal }).then(r => {
       clearTimeout(timer);
-      if (r.status !== 200 || !r.body) { try { r.body && r.body.cancel(); } catch {} throw new Error('HTTP ' + r.status); }
+      if (r.status !== 200 || !r.body) { try { const cp=r.body&&r.body.cancel(); if(cp&&cp.catch)cp.catch(()=>{}); } catch {} throw new Error('HTTP ' + r.status); }
       return { r, ctl };
     }) };
   });
@@ -6417,60 +6421,148 @@ function igProbeCodec(file) {
 }
 async function igTranscodeH264(src, dst) {
   await new Promise((resolve, reject) => {
-    const ff = spawn(FFMPEG_BIN, ['-hide_banner', '-loglevel', 'error', '-y', '-i', src, '-map', '0:v:0', '-map', '0:a?', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-movflags', '+faststart', dst]);
+    const ff = spawn(FFMPEG_BIN, ['-hide_banner', '-loglevel', 'error', '-y', '-i', src, '-map', '0:v:0', '-map', '0:a?', '-threads', '1', '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '20', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-movflags', '+faststart', dst]);
     const timer = setTimeout(() => { try { ff.kill('SIGKILL'); } catch {} reject(new Error('transcode timeout')); }, 240000);
     ff.on('error', e => { clearTimeout(timer); reject(e); });
     ff.on('close', code => { clearTimeout(timer); code === 0 ? resolve() : reject(new Error('transcode exit ' + code)); });
   });
 }
-// 后台预备:完整下载→验字节/ftyp→探编码→非h264/hevc转码→入缓存。失败静默
-// (手机请求时流式路兜底),不阻塞解析响应。
-function igPrepare(id, v) {
+// ytfix130: IG 上游竞速+内存封顶。Render Free 512MB 已因后台预备+转码 OOM 重启。
+// 措施:①预备并发=1(排队上限3,超出放弃预备走流式);②下载全程流式落 /tmp,
+// 内存只留16字节文件头,无整文件 Buffer;③转码并发=1、ffmpeg -threads 1 +
+// ultrafast,文件>60MB 跳过转码原样下发(防 OOM,编码风险记 trace);④预备缓存
+// 只存磁盘文件+元数据。竞速:主路 IG CDN 先跑,6秒未完成或失败即启动 SaverAPI
+// 通道(包月零边际)拿同帖视频地址并行下载,先完整落盘者胜,败者中止删文件。
+let igTranscodeActive = 0;
+const igPrepQueue = [];
+async function igDownloadToFile(url, tmp, opts) {
+  const ctl = new AbortController();
+  const ext = opts && opts.signal;
+  if (ext) { if (ext.aborted) ctl.abort(); else ext.addEventListener('abort', () => { try { ctl.abort(); } catch {} }, { once: true }); }
+  const t0 = Date.now();
+  const r = await igFetchFast(url, { headersList: opts && opts.headersList, signal: ctl.signal });
+  const upLen = Number(r.headers.get('content-length')) || 0;
+  let bytes = 0; let head = Buffer.alloc(0);
+  const ws = fs.createWriteStream(tmp);
+  let stall = null;
+  const arm = () => { clearTimeout(stall); stall = setTimeout(() => { try { ctl.abort(); } catch {} try { const cp=r.body.cancel(); if(cp&&cp.catch)cp.catch(()=>{}); } catch {} }, 12000); };
+  try {
+    arm();
+    for await (const chunk of r.body) {
+      arm();
+      bytes += chunk.length;
+      if (head.length < 16) head = Buffer.concat([head, Buffer.from(chunk)]).subarray(0, 16);
+      if (bytes > 400 * 1024 * 1024) throw new Error('exceeds 400MB');
+      if (opts && opts.onProgress) opts.onProgress(bytes);
+      if (!ws.write(chunk)) await new Promise(res2 => ws.once('drain', res2));
+    }
+    clearTimeout(stall);
+    await new Promise((res2, rej) => ws.end(e => e ? rej(e) : res2()));
+  } catch (e) { clearTimeout(stall); try { ws.destroy(); } catch {} throw e; }
+  if (bytes <= 512) throw new Error('too small: ' + bytes);
+  if (upLen && bytes !== upLen) throw new Error('truncated: ' + bytes + '/' + upLen);
+  if (head.subarray(4, 8).toString('latin1') !== 'ftyp') throw new Error('not mp4');
+  return { bytes, ms: Date.now() - t0 };
+}
+async function igSaverVideoUrl(postUrl) {
+  if (!SAVER_KEY || !postUrl) return '';
+  const r = await parseViaSaver(postUrl, '');
+  const vids = (r.media || []).filter(m => m && m.type === 'video' && m.role !== 'cover' && /^https?:\/\//i.test(m.url || '') && !/\.m3u8(\?|&|$)/i.test(m.url) && !String(m.url).includes('/api/ig-proxy'));
+  vids.sort((a, b) => ((Number(b.width) || 0) * (Number(b.height) || 0) + (Number(b.size) || 0)) - ((Number(a.width) || 0) * (Number(a.height) || 0) + (Number(a.size) || 0)));
+  return vids.length ? vids[0].url : '';
+}
+function igPrepare(id, v, postUrl) {
   const hit = igPrepCache.get(id);
   if (hit && hit.exp > Date.now()) return hit.promise;
-  if (igPrepActive >= 2) return Promise.resolve(null); // 并发上限,防预备挤占带宽
+  if (igPrepActive >= 1) { // ytfix130 并发=1,排队上限3
+    if (igPrepQueue.length >= 3) return Promise.resolve(null);
+    return new Promise(resolve => igPrepQueue.push(() => resolve(igPrepare(id, v, postUrl))));
+  }
   const os = require('os');
-  const entry = { file: '', bytes: 0, codec: '', exp: Date.now() + 6 * 3600 * 1000, promise: null };
+  const entry = { file: '', bytes: 0, codec: '', source: '', exp: Date.now() + 6 * 3600 * 1000, promise: null };
   entry.promise = (async () => {
     igPrepActive++;
-    const tmp = path.join(os.tmpdir(), 'igprep-' + id + '-' + crypto.randomBytes(4).toString('hex') + '.mp4');
+    const t0 = Date.now();
+    const mkTmp = tag => path.join(os.tmpdir(), 'igprep-' + id + '-' + tag + '-' + crypto.randomBytes(4).toString('hex') + '.mp4');
+    const racers = [];
+    const startRacer = (source, urlPromise, headersList) => {
+      const ctl = new AbortController();
+      const tmp = mkTmp(source);
+      const p = (async () => {
+        const url = await urlPromise;
+        if (!url) throw new Error(source + ' no url');
+        const dl = await igDownloadToFile(url, tmp, { signal: ctl.signal, headersList });
+        return { source, file: tmp, bytes: dl.bytes, ms: Date.now() - t0 };
+      })();
+      const r = { source, ctl, tmp, p };
+      racers.push(r);
+      return r;
+    };
     try {
-      const r = await igFetchFast(v);
-      const upLen = Number(r.headers.get('content-length')) || 0;
-      let bytes = 0; let head = Buffer.alloc(0);
-      const ws = fs.createWriteStream(tmp);
-      let stall = setTimeout(() => { try { r.body.cancel(); } catch {} }, 20000);
-      for await (const chunk of r.body) {
-        clearTimeout(stall); stall = setTimeout(() => { try { r.body.cancel(); } catch {} }, 20000);
-        bytes += chunk.length;
-        if (head.length < 16) head = Buffer.concat([head, Buffer.from(chunk)]).subarray(0, 16);
-        if (bytes > 400 * 1024 * 1024) throw new Error('prepare exceeds 400MB');
-        if (!ws.write(chunk)) await new Promise(res2 => ws.once('drain', res2));
+      const primary = startRacer('ig-cdn', Promise.resolve(v), null);
+      let saver = null;
+      let saverStartedResolve = null;
+      const saverStarted = new Promise(r => { saverStartedResolve = r; });
+      const startSaver = () => {
+        if (saver || !postUrl || !SAVER_KEY) return;
+        saverStartedResolve();
+        saver = startRacer('saver', igSaverVideoUrl(postUrl),
+          [{ 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1' }]);
+        saver.p.catch(() => {});
+      };
+      const grace = setTimeout(startSaver, 6000); // 主路6秒未完成→竞速兜底
+      primary.p.catch(() => { clearTimeout(grace); startSaver(); });
+      let winner = null; let lastErr = null;
+      // 先完整者胜;主路先失败且 saver 未启动时等 saver
+      while (!winner) {
+        const pending = racers.filter(r => !r.settled);
+        if (!pending.length) { if (!saver && postUrl && SAVER_KEY) { startSaver(); continue; } break; }
+        try {
+          // saver 后启动时也要加入竞速,不能等主路先结算(主路挂死会拖满12秒停滞)
+          const raceSet = pending.map(r => r.p.then(w => { r.settled = true; return w; }, e => { r.settled = true; r.err = e; throw e; }));
+          winner = (!saver && postUrl && SAVER_KEY)
+            ? await Promise.race([Promise.any(raceSet), saverStarted.then(() => { throw new Error('__saver_started'); })])
+            : await Promise.any(raceSet);
+        } catch (e) { if (e && e.message === '__saver_started') continue; lastErr = e; if (!saver && postUrl && SAVER_KEY) startSaver(); }
       }
-      clearTimeout(stall);
-      await new Promise((res2, rej) => ws.end(e => e ? rej(e) : res2()));
-      if (bytes <= 512) throw new Error('prepare too small: ' + bytes);
-      if (upLen && bytes !== upLen) throw new Error('prepare truncated: ' + bytes + '/' + upLen);
-      if (head.subarray(4, 8).toString('latin1') !== 'ftyp') throw new Error('prepare not mp4');
-      let serveFile = tmp;
-      const codec = await igProbeCodec(tmp);
+      clearTimeout(grace);
+      for (const r of racers) if (!winner || r.source !== winner.source) { try { r.ctl.abort(); } catch {} fs.unlink(r.tmp, () => {}); }
+      if (!winner) throw lastErr || new Error('all upstreams failed');
+      entry.source = winner.source; entry.bytes = winner.bytes;
+      lastIgUpstream = { at: new Date().toISOString(), source: winner.source, ms: winner.ms, bytes: winner.bytes,
+        racers: racers.map(r => r.source + (r.err ? ':fail' : r.source === winner.source ? ':win' : ':aborted')).join(',') };
+      traceRecord({ platform: 'instagram', stage: 'ig-upstream', ok: true, bytes: winner.bytes,
+        detail: 'source=' + winner.source + ' ms=' + winner.ms + ' racers=' + lastIgUpstream.racers });
+      let serveFile = winner.file;
+      const codec = await igProbeCodec(serveFile);
       entry.codec = codec || 'unknown';
       lastIgProxyCodec = { at: new Date().toISOString(), codec: entry.codec };
       if (codec && codec !== 'h264' && codec !== 'hevc' && FFMPEG_BIN) {
-        const tmp2 = tmp.replace(/\.mp4$/, '-h264.mp4');
-        await igTranscodeH264(tmp, tmp2);
-        const st = fs.statSync(tmp2);
-        if (st.size > 512) { serveFile = tmp2; bytes = st.size; fs.unlink(tmp, () => {}); }
+        if (winner.bytes > 60 * 1024 * 1024) { // ytfix130 大文件跳过转码防OOM
+          traceRecord({ platform: 'instagram', stage: 'ig-transcode-skip', ok: true, bytes: winner.bytes, detail: 'codec=' + codec + ' large file, serve original' });
+        } else if (igTranscodeActive < 1) {
+          igTranscodeActive++;
+          try {
+            const tmp2 = serveFile.replace(/\.mp4$/, '-h264.mp4');
+            await igTranscodeH264(serveFile, tmp2);
+            const st = fs.statSync(tmp2);
+            if (st.size > 512) { fs.unlink(serveFile, () => {}); serveFile = tmp2; entry.bytes = st.size; }
+          } catch {} finally { igTranscodeActive--; }
+        }
       }
-      entry.file = serveFile; entry.bytes = bytes;
-      // 清过期缓存文件
+      entry.file = serveFile;
       for (const [k, e2] of igPrepCache) if (e2.exp <= Date.now() && k !== id) { if (e2.file) fs.unlink(e2.file, () => {}); igPrepCache.delete(k); }
       return entry;
     } catch (e) {
-      fs.unlink(tmp, () => {});
+      lastIgUpstream = { at: new Date().toISOString(), source: 'none', ms: Date.now() - t0, bytes: 0,
+        racers: racers.map(r => r.source + ':fail').join(',') };
+      traceRecord({ platform: 'instagram', stage: 'ig-upstream', ok: false, detail: 'all failed ms=' + (Date.now() - t0) });
       if (igPrepCache.get(id) === entry) igPrepCache.delete(id);
       return null;
-    } finally { igPrepActive--; }
+    } finally {
+      igPrepActive--;
+      const next = igPrepQueue.shift(); if (next) setTimeout(next, 0);
+    }
   })();
   igPrepCache.set(id, entry);
   return entry.promise;
@@ -8980,11 +9072,11 @@ function handleIgProxy(req, res, p) {
       };
       // 预备已完成或 2 秒内能完成:发完整文件(编码已处理)
       let entry = igPrepCache.get(id);
-      if (!entry || entry.exp <= Date.now() || !entry.file) { try { igPrepare(id, p.v); } catch {} entry = igPrepCache.get(id); }
+      if (!entry || entry.exp <= Date.now() || !entry.file) { try { igPrepare(id, p.v, p.s || ''); } catch {} entry = igPrepCache.get(id); }
       if (entry && entry.promise) {
-        const ready = await Promise.race([entry.promise, new Promise(r => setTimeout(() => r(null), 2000))]);
+        const ready = await Promise.race([entry.promise, new Promise(r => setTimeout(() => r(null), 20000))]); // ytfix130 等竞速胜者(主路慢时saver兜底),仍远低于手机~55s超时
         if (ready && ready.file && fs.existsSync(ready.file)) {
-          await serveFile(ready.file, ready.bytes, 'prepared-cache');
+          await serveFile(ready.file, ready.bytes, 'prepared-cache:' + (ready.source || 'ig-cdn'));
           clearTimeout(watchdog); finish(); return;
         }
       }
@@ -8995,7 +9087,7 @@ function handleIgProxy(req, res, p) {
       const ws = fs.createWriteStream(tmp);
       let bytes = 0; let head = Buffer.alloc(0); let headerSent = false; let pending = [];
       let stall = null;
-      const armStall = () => { clearTimeout(stall); stall = setTimeout(() => { try { r.body.cancel(); } catch {} }, 20000); };
+      const armStall = () => { clearTimeout(stall); stall = setTimeout(() => { try { const cp=r.body.cancel(); if(cp&&cp.catch)cp.catch(()=>{}); } catch {} }, 20000); };
       try {
         armStall();
         for await (const chunk of r.body) {
@@ -9035,11 +9127,14 @@ function handleIgProxy(req, res, p) {
           const codec = await igProbeCodec(tmp);
           e2.codec = codec || 'unknown';
           lastIgProxyCodec = { at: new Date().toISOString(), codec: e2.codec };
-          if (codec && codec !== 'h264' && codec !== 'hevc' && FFMPEG_BIN) {
-            const tmp2 = tmp.replace(/\.mp4$/, '-h264.mp4');
-            await igTranscodeH264(tmp, tmp2);
-            const st = fs.statSync(tmp2);
-            if (st.size > 512) { e2.file = tmp2; e2.bytes = st.size; fs.unlink(tmp, () => {}); }
+          if (codec && codec !== 'h264' && codec !== 'hevc' && FFMPEG_BIN && bytes <= 60 * 1024 * 1024 && igTranscodeActive < 1) { // ytfix130 转码并发1+大文件跳过
+            igTranscodeActive++;
+            try {
+              const tmp2 = tmp.replace(/\.mp4$/, '-h264.mp4');
+              await igTranscodeH264(tmp, tmp2);
+              const st = fs.statSync(tmp2);
+              if (st.size > 512) { e2.file = tmp2; e2.bytes = st.size; fs.unlink(tmp, () => {}); }
+            } finally { igTranscodeActive--; }
           }
         } catch {} })();
         clearTimeout(watchdog); finish();
@@ -9381,7 +9476,7 @@ const server = http.createServer(async (req, res) => {
       return res.end(abuf);
     }
     if (req.method === 'GET' && u.pathname === '/admin') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(ADMIN_HTML); }
-    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix129', lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, lastIgProxyCodec, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
+    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix130', lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, lastIgProxyCodec, lastIgUpstream, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
     if (req.method === 'GET' && u.pathname === '/') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(homePageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/platforms') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(platformsPageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/update') {
