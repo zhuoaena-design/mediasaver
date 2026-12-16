@@ -3694,11 +3694,17 @@ function extractDouyin(data) {
     // 图文帖首图原图/image_post_info一并入围(big_thumbs雪碧图ytfix103起排除)——封面就是首图时原图档最大
     const firstImg = Array.isArray(aw.images) && aw.images.length ? aw.images[0] : null;
     const ipiFirst = aw.image_post_info && Array.isArray(aw.image_post_info.images) && aw.image_post_info.images.length ? aw.image_post_info.images[0] : null;
+    // ytfix117: cover_original_scale 此前未入围;dynamic/animated 的 /obj/..._large
+    // 是无 tplv 档位的原对象地址(公开样本与 cover 同 uri、元数据720x720,西瓜同形
+    // 实测648x864),旧 weight 0.4 把它压到 540x721/440x330 之下。/obj/ 大图按
+    // 正常权重入围,其余动态档仍降权防动图/裁切图抢封面。
+    const dyDynCands = node => coverCandsFrom(node).map(c => ({ ...c, weight: /\/obj\//i.test(c.url) && /_large|sc=(dynamic|animated)_cover/i.test(c.url) ? 1 : 0.4 }));
     const cu = pickBestCover([
       ...coverCandsFrom(aw.video.origin_cover, 10),
+      ...coverCandsFrom(aw.video.cover_original_scale, 10),
       ...coverCandsFrom(aw.video.cover),
-      ...coverCandsFrom(aw.video.dynamic_cover, 0, 0.4),
-      ...coverCandsFrom(aw.video.animated_cover, 0, 0.4),
+      ...dyDynCands(aw.video.dynamic_cover),
+      ...dyDynCands(aw.video.animated_cover),
       ...coverCandsFrom(firstImg, 5),
       ...(ipiFirst ? [...coverCandsFrom(ipiFirst.origin_image, 10), ...coverCandsFrom(ipiFirst.display_image)] : []),
     ]);
@@ -8905,7 +8911,7 @@ const server = http.createServer(async (req, res) => {
       return res.end(abuf);
     }
     if (req.method === 'GET' && u.pathname === '/admin') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(ADMIN_HTML); }
-    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix116', lastDouyinCoverUpgrade, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
+    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix117', lastDouyinCoverUpgrade, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
     if (req.method === 'GET' && u.pathname === '/') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(homePageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/platforms') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(platformsPageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/update') {
