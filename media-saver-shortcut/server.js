@@ -435,6 +435,7 @@ const imgProxyFailMemo = new Map();
 // ytfix111: 后台 parseFailures 需管理员登录,Muse 侧无凭据看不到,失败又要 Jn 截图。
 // 最近一次失败摘要(host+状态+时间,不含签名地址)挂 /healthz,部署后可直接核验。
 let lastImgProxyFail = null;
+let lastDouyinCoverUpgrade = null; // ytfix115 分享页封面升级结果诊断(不含签名地址),healthz可见
 let imgProxyFailCount = 0;
 // ytfix112: 代理命中/成功计数挂 healthz——失败计数为 0 时能区分「代理成功但指令
 // 扩展名门拦下」与「代理根本没被请求」;验签失败此前静默回占位图不计数,一并记录。
@@ -665,10 +666,15 @@ async function parseMediaCached(rawUrl, farmat, platId) {
       // ytfix110: 抖音缓存封面探不活且分享页刷新也救不回时,同链接6小时内重解析一次拿新签名档,
       // 否则死封面被缓存钉住,img-proxy只能回68字节占位图,指令判成功0失败1。
       const dyCov = platId === 'douyin' ? (hitOut.media || []).find(x => x && x.role === 'cover' && typeof x.url === 'string') : null;
-      if (dyCov && !(await probeImageSize(dyCov.url)) && Date.now() - (douyinCoverReparseMemo.get(key) || 0) > 6 * 3600 * 1000) {
+      // ytfix115: 缓存只存已选封面,候选集已丢——ytfix114选档修复在命中时无从重选,
+      // 分享页升级又可能抓不到/探不活(1996帖440x330两跑不变)。小封面(<720x720估算)
+      // 命中时同链接6小时内重解析一次,用新选档从完整候选重选并覆盖缓存;仍只有小档
+      // 时memo防重复付费。代价:每条小封面链接6小时最多多1次解析调用。
+      const dyCovSmall = dyCov && coverEstArea(dyCov.url, dyCov.width, dyCov.height) < 720 * 720;
+      if (dyCov && (dyCovSmall || !(await probeImageSize(dyCov.url))) && Date.now() - (douyinCoverReparseMemo.get(key) || 0) > 6 * 3600 * 1000) {
         if (douyinCoverReparseMemo.size > 1000) douyinCoverReparseMemo.clear();
         douyinCoverReparseMemo.set(key, Date.now());
-        console.log('[parse-cache] douyin cover dead on hit, reparse once', String(rawUrl).slice(0, 80));
+        console.log('[parse-cache] douyin cover ' + (dyCovSmall ? 'small' : 'dead') + ' on hit, reparse once', String(rawUrl).slice(0, 80));
         parseCacheMem.delete(key);
       } else {
         return rewriteImgProxyMedia(hitOut);
@@ -5719,7 +5725,7 @@ async function upgradeDouyinCover(media, url) {
     let html = '';
     try {
       const r = await fetch(url, { redirect: 'follow', signal: ctl.signal, headers: { 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1', 'Accept-Language': 'zh-CN,zh;q=0.9' } });
-      if (!r.ok) return media;
+      if (!r.ok) { lastDouyinCoverUpgrade = { at: new Date().toISOString(), result: 'share-fetch-' + r.status }; return media; }
       html = (await r.text()).slice(0, 1500000);
     } finally { clearTimeout(to); }
     const cands = [];
@@ -5731,9 +5737,9 @@ async function upgradeDouyinCover(media, url) {
     const og = html.match(/property="og:image"[^>]*content="([^"]+)"/i);
     if (og) cands.push({ url: og[1].replace(/&amp;/g, '&') });
     const big = pickBestCover(cands);
-    if (!big || big === cur) return media;
+    if (!big || big === cur) { lastDouyinCoverUpgrade = { at: new Date().toISOString(), result: big ? 'same-as-cur' : 'no-cands', candCount: cands.length, curArea: Math.round(coverEstArea(cur)) }; return media; }
     const bigSize = await probeImageSize(big);
-    if (!bigSize) return media;
+    if (!bigSize) { lastDouyinCoverUpgrade = { at: new Date().toISOString(), result: 'probe-fail', candCount: cands.length, bigArea: Math.round(coverEstArea(big)), curArea: Math.round(coverEstArea(cur)) }; return media; }
     if (cur) {
       const curSize = await probeImageSize(cur);
       // ytfix110: 现封面已探不活(签名失效/上游拦截)而分享页候选活着时无条件换新——
@@ -5751,11 +5757,12 @@ async function upgradeDouyinCover(media, url) {
       // ytfix114: 代理转 jpeg 后 webp 大图不再是格式降级——小静态图可被面积更大的
       // webp 分享页候选换掉(旧门把 440x330 jpeg 钉死,大档 webp 永远换不进来)。
       const formatRescue = curBadFmt && bigStatic;
-      if (!formatRescue && coverEstArea(big) <= coverEstArea(cur)) return media;
-      if (!formatRescue && curSize > 1 && bigSize > 1 && bigSize <= curSize && coverEstArea(big) <= coverEstArea(cur) * 1.5) return media;
+      if (!formatRescue && coverEstArea(big) <= coverEstArea(cur)) { lastDouyinCoverUpgrade = { at: new Date().toISOString(), result: 'area-gate', bigArea: Math.round(coverEstArea(big)), curArea: Math.round(coverEstArea(cur)) }; return media; }
+      if (!formatRescue && curSize > 1 && bigSize > 1 && bigSize <= curSize && coverEstArea(big) <= coverEstArea(cur) * 1.5) { lastDouyinCoverUpgrade = { at: new Date().toISOString(), result: 'byte-gate', bigSize, curSize, bigArea: Math.round(coverEstArea(big)), curArea: Math.round(coverEstArea(cur)) }; return media; }
     }
     if (idx >= 0) media[idx] = { ...media[idx], url: big };
     else media.push({ url: big, type: 'image', role: 'cover' });
+    lastDouyinCoverUpgrade = { at: new Date().toISOString(), result: 'upgraded', bigArea: Math.round(coverEstArea(big)), curArea: Math.round(coverEstArea(cur)) };
     console.log('[parse] douyin cover upgraded via page');
   } catch {}
   return media;
@@ -8882,7 +8889,7 @@ const server = http.createServer(async (req, res) => {
       return res.end(abuf);
     }
     if (req.method === 'GET' && u.pathname === '/admin') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(ADMIN_HTML); }
-    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix114', imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
+    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix115', lastDouyinCoverUpgrade, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
     if (req.method === 'GET' && u.pathname === '/') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(homePageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/platforms') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(platformsPageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/update') {
