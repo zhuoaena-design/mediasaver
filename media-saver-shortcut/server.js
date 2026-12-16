@@ -443,6 +443,15 @@ async function parseMediaYtRetry(rawUrl, farmat, platId) {
   }
 }
 
+// ytfix108: 抖音缓存命中但封面是webp/heic/avif/动态档时,分享页救不了(实测页面只有webp档,
+// jpeg档只在详情url_list里)——107的格式救援在命中路径永远无静态候选可换,旧webp封面被缓存钉住。
+// 命中此类封面当未命中重解析一次(pickBestCover会在url_list里选jpeg档);同链接6小时内只重解析
+// 一次,防纯webp帖(详情也无jpeg)每次命中都花付费调用。重解析结果覆盖旧缓存。
+const douyinCoverReparseMemo = new Map();
+function douyinCoverNeedsReparse(media) {
+  const cov = (media || []).find(x => x && x.role === 'cover' && typeof x.url === 'string');
+  return !!cov && (/\.(webp|heic|avif)(\?|&|$)/i.test(cov.url) || /dynamic|animated/i.test(cov.url));
+}
 // 只缓存 parseMedia 的成功返回值 {media, text}；抛错/空结果天然不进缓存
 // （异常从 parseMedia 直接冒泡，走到处理器既有 catch，失败记录逻辑不变）。
 async function parseMediaCached(rawUrl, farmat, platId) {
@@ -450,15 +459,26 @@ async function parseMediaCached(rawUrl, farmat, platId) {
   const key = parseCacheKey(rawUrl, farmat, platId);
   const hit = await parseCacheGet(key).catch(() => null);
   if (hit && Array.isArray(hit.media) && hit.media.length) {
+    // ytfix108: 抖音webp封面缓存当未命中重解析(见douyinCoverNeedsReparse),6h内同链接只试一次
+    const dyWebpCover = platId === 'douyin' && douyinCoverNeedsReparse(hit.media)
+      && Date.now() - (douyinCoverReparseMemo.get(key) || 0) > 6 * 3600 * 1000;
+    if (dyWebpCover) {
+      if (douyinCoverReparseMemo.size > 1000) douyinCoverReparseMemo.clear();
+      douyinCoverReparseMemo.set(key, Date.now());
+      console.log('[parse-cache] douyin webp cover hit, reparse for static tier', String(rawUrl).slice(0, 80));
+      parseCacheMem.delete(key);
+    }
     // ytfix47: YouTube 命中先探活，死链（410 等）当未命中重解析并覆盖旧缓存
-    if (platId !== 'youtube' || await ytCachedMediaAlive(hit.media)) {
+    else if (platId !== 'youtube' || await ytCachedMediaAlive(hit.media)) {
       console.log('[parse-cache] hit plat=' + platId, String(rawUrl).slice(0, 80));
       ledgerMarkCacheHit();
       postMetaSet(rawUrl, platId, hit.text);
       // ytfix106: 缓存命中也要升抖音封面——旧缓存封面594x792,upgradeDouyinCover此前只在未命中解析时跑,
       // 命中永远小图。免费抓分享页,只在封面偏小/缺失时抓(函数内门控),不花付费调用。
       const hit2 = platId === 'douyin' ? { ...hit, media: await upgradeDouyinCover([...hit.media], rawUrl) } : hit;
-      return rewriteImgProxyMedia(await upgradeCoverInResult(hit2));
+      const hitOut = await upgradeCoverInResult(hit2);
+      if (platId === 'douyin') { const c = (hitOut.media || []).find(x => x && x.role === 'cover'); console.log('[parse] douyin cover final(cache-hit)', c ? c.url.slice(0, 140) : 'NONE'); }
+      return rewriteImgProxyMedia(hitOut);
     }
     console.log('[parse-cache] youtube hit expired, reparse', String(rawUrl).slice(0, 80));
     parseCacheMem.delete(key);
@@ -486,6 +506,7 @@ async function parseMediaCached(rawUrl, farmat, platId) {
     } catch {}
   }
   console.log('[parse-cache] miss plat=' + platId, String(rawUrl).slice(0, 80));
+  if (platId === 'douyin' && r) { const c = (r.media || []).find(x => x && x.role === 'cover'); console.log('[parse] douyin cover final(miss)', c ? c.url.slice(0, 140) : 'NONE'); }
   if (r) postMetaSet(rawUrl, platId, r.text);
   return rewriteImgProxyMedia(r);
 }
@@ -1491,7 +1512,7 @@ function pickBestCover(cands) {
   // (lQuCqC--w3U)封面只有签名webp档+同尺寸jpeg档,webp/动图存相册失败(成功0失败1),
   // 旧版仅降权,面积估算大时仍能胜出。无静态候选时行为与旧版一致。
   const valid = (cands || []).filter(c => c && typeof c.url === 'string' && /^https?:\/\//i.test(c.url));
-  const hasStatic = valid.some(c => /\.(jpe?g|png)(\?|&|$)/i.test(c.url) && !/dynamic|animated/i.test(c.url));
+  const hasStatic = valid.some(c => /\.(jpe?g|png)(\?|&|$)/i.test(c.url) && !/dynamic|animated|watermark|dmt-logo/i.test(c.url) && !isSpriteGridUrl(c.url)); // ytfix108 雪碧/水印静态图不算救援候选
   let best = null, bestScore = -1;
   for (const c of valid) {
     if (hasStatic && (/\.(webp|heic|avif)(\?|&|$)/i.test(c.url) || /dynamic|animated/i.test(c.url))) continue;
@@ -5507,7 +5528,7 @@ async function upgradeDouyinCover(media, url) {
       html = (await r.text()).slice(0, 1500000);
     } finally { clearTimeout(to); }
     const cands = [];
-    const unesc = u => { try { return JSON.parse('"' + u + '"'); } catch { return u.replace(/\\u002F/g, '/').replace(/\\\//g, '/'); } };
+    const unesc = u => { let v; try { v = JSON.parse('"' + u + '"'); } catch { v = u.replace(/\\u002F/g, '/').replace(/\\\//g, '/'); } return v.replace(/&amp;/gi, '&').replace(/&#x26;/gi, '&').replace(/&#38;/g, '&').replace(/&quot;/gi, '"'); }; // ytfix108 分享页候选带&amp;实体,不解码签名参数名变amp;x-signature探活恒403
     for (const m of html.matchAll(/https?:\\?\/\\?\/[^"'\s<>]+?(?:douyinpic|byteimg|pstatp)[^"'\s<>]*/gi)) {
       const u = unesc(m[0]);
       if (/cover|noop|tplv-dy/i.test(u) && !/avatar|music|emoji/i.test(u) && !isSpriteGridUrl(u)) cands.push({ url: u }); // ytfix103 分享页内嵌 big_thumbs 雪碧图不入围
@@ -5522,7 +5543,12 @@ async function upgradeDouyinCover(media, url) {
       const curSize = await probeImageSize(cur);
       // ytfix107 格式救援:现封面是webp/heic/avif/动态(存相册失败)而分享页有静态jpg/png时,
       // 不看面积直接换——旧版面积门把同尺寸jpeg挡在外面,webp封面永远换不掉。
-      const formatRescue = /\.(webp|heic|avif)(\?|&|$)/i.test(cur) || /dynamic|animated/i.test(cur);
+      const curBadFmt = /\.(webp|heic|avif)(\?|&|$)/i.test(cur) || /dynamic|animated/i.test(cur);
+      const bigStatic = /\.(jpe?g|png)(\?|&|$)/i.test(big) && !/dynamic|animated/i.test(big);
+      // ytfix108: 分享页可能只有webp档(本链接实测仅1条webp,无jpeg)——救援必须落到静态图,
+      // webp换webp不算救援;反之静态封面绝不被面积更大的webp换掉(格式降级)。
+      if (!curBadFmt && !bigStatic) return media;
+      const formatRescue = curBadFmt && bigStatic;
       if (!formatRescue && coverEstArea(big) <= coverEstArea(cur)) return media;
       if (!formatRescue && curSize > 1 && bigSize > 1 && bigSize <= curSize && coverEstArea(big) <= coverEstArea(cur) * 1.5) return media;
     }
