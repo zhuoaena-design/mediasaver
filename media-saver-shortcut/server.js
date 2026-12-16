@@ -5739,7 +5739,23 @@ async function upgradeDouyinCover(media, url) {
     const big = pickBestCover(cands);
     if (!big || big === cur) { lastDouyinCoverUpgrade = { at: new Date().toISOString(), result: big ? 'same-as-cur' : 'no-cands', candCount: cands.length, curArea: Math.round(coverEstArea(cur)) }; return media; }
     const bigSize = await probeImageSize(big);
-    if (!bigSize) { lastDouyinCoverUpgrade = { at: new Date().toISOString(), result: 'probe-fail', candCount: cands.length, bigArea: Math.round(coverEstArea(big)), curArea: Math.round(coverEstArea(cur)) }; return media; }
+    if (!bigSize) {
+      // ytfix116: Render探活失败不等于手机下不了——1996帖分享页大候选估算720x720
+      // (bigArea518400)是现封面230400的2.25倍,探活失败被旧门挡住,真机仍440x330。
+      // 候选面积明显更大(>1.5倍)且图床/格式/非雪碧图安全检查全过时直接换入:
+      // 下发走本站代理转jpeg,代理上游也失败时.d标记302让手机直下原图(ytfix111)。
+      const bigArea0 = coverEstArea(big), curArea0 = coverEstArea(cur);
+      const safeHost = /douyinpic|byteimg|pstatp/i.test(big);
+      const safeFmt = /\.(jpe?g|png|webp|heic|avif)(\?|&|$)/i.test(big) || /tplv-dy|noop/i.test(big);
+      if (safeHost && safeFmt && !isSpriteGridUrl(big) && !/avatar|music|emoji/i.test(big) && bigArea0 > curArea0 * 1.5) {
+        if (idx >= 0) media[idx] = { ...media[idx], url: big };
+        else media.push({ url: big, type: 'image', role: 'cover' });
+        lastDouyinCoverUpgrade = { at: new Date().toISOString(), result: 'upgraded-probe-fail', candCount: cands.length, bigArea: Math.round(bigArea0), curArea: Math.round(curArea0) };
+        console.log('[parse] douyin cover upgraded via page (probe fail, area clearly larger)');
+        return media;
+      }
+      lastDouyinCoverUpgrade = { at: new Date().toISOString(), result: 'probe-fail', candCount: cands.length, bigArea: Math.round(bigArea0), curArea: Math.round(curArea0) }; return media;
+    }
     if (cur) {
       const curSize = await probeImageSize(cur);
       // ytfix110: 现封面已探不活(签名失效/上游拦截)而分享页候选活着时无条件换新——
@@ -8889,7 +8905,7 @@ const server = http.createServer(async (req, res) => {
       return res.end(abuf);
     }
     if (req.method === 'GET' && u.pathname === '/admin') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(ADMIN_HTML); }
-    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix115', lastDouyinCoverUpgrade, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
+    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix116', lastDouyinCoverUpgrade, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
     if (req.method === 'GET' && u.pathname === '/') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(homePageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/platforms') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(platformsPageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/update') {
