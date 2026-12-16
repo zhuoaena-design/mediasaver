@@ -298,15 +298,19 @@ function imgProxyUrl(rawUrl) {
 function rewriteImgProxyMedia(result) {
   if (!result || !Array.isArray(result.media)) return result;
   let changed = false;
-  const rw = (u) => {
+  const rw = (u, force) => {
     // 微博图先升真原图规格再签代理（ytfix35）：旧缓存里存的 orh1080/mw1024 裸地址
     // 命中时一并修复，不用等缓存过期；/large/ 不存在时 img-proxy 降级链兜底。
-    if (typeof u === 'string' && imgProxyRuleFor(u)) { changed = true; return imgProxyUrl(weiboLargestUrl(u)); }
+    // ytfix109: 封面一律走本站代理(不只白名单图床),代理按实际字节把 webp/heic/avif
+    // 转成静态 jpeg 再下发——抖音 lQuCqC 封面只有签名 webp 档,ytfix108 重解析仍可能
+    // 拿到 webp,快捷指令存相册成功0失败1;格式保证必须落在下发层,不能靠选档猜测。
+    if (typeof u === 'string' && /^https?:\/\//i.test(u) && (force || imgProxyRuleFor(u))) { changed = true; return imgProxyUrl(weiboLargestUrl(u)); }
     return u;
   };
   const media = result.media.map(m => {
     if (!m || typeof m !== 'object') return m;
-    const out = { ...m, url: rw(m.url) };
+    const forceProxy = m.type === 'image' && (m.role === 'cover' || /\.(webp|heic|avif)(\?|&|$)/i.test(String(m.url || '')));
+    const out = { ...m, url: rw(m.url, forceProxy) };
     if (Array.isArray(m.variants)) out.variants = m.variants.map(v => (v && typeof v === 'object') ? { ...v, url: rw(v.url) } : v);
     if (Array.isArray(m.urls)) out.urls = m.urls.map(rw);
     return out;
@@ -336,6 +340,41 @@ function rewriteCommentImgProxy(result) {
   for (const u of rawAll) { const id = coreId(u); if (!best.has(id) || urlScore(u) > urlScore(best.get(id))) best.set(id, u); }
   const all = [...best.values()].slice(0, 20).map(rw);
   return { ...result, comments, commentImagesText: all.length ? all.join('\n') : 'none' };
+}
+// ytfix109: 按文件头识别真实格式(扩展名/Content-Type 都可能与字节不符,CDN 还会按
+// Accept 协商格式)。webp/heic/avif 快捷指令存相册失败,代理端用 ffmpeg 转静态 jpeg。
+function imgMagicFormat(buf) {
+  if (!buf || buf.length < 12) return '';
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'jpeg';
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'png';
+  if (buf.toString('latin1', 0, 4) === 'RIFF' && buf.toString('latin1', 8, 12) === 'WEBP') return 'webp';
+  if (buf.toString('latin1', 0, 6) === 'GIF87a' || buf.toString('latin1', 0, 6) === 'GIF89a') return 'gif';
+  const brand = buf.toString('latin1', 4, 12);
+  if (/^ftyp(heic|heix|hevc|mif1|msf1)/.test(brand)) return 'heic';
+  if (/^ftyp(avif|avis)/.test(brand)) return 'avif';
+  return '';
+}
+function transcodeImageToJpeg(buf) {
+  return new Promise(resolve => {
+    if (!FFMPEG_BIN || !buf || !buf.length) return resolve(null);
+    let done = false;
+    const finish = v => { if (!done) { done = true; resolve(v); } };
+    let ff;
+    try { ff = spawn(FFMPEG_BIN, ['-v', 'error', '-i', 'pipe:0', '-frames:v', '1', '-q:v', '2', '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1']); }
+    catch { return finish(null); }
+    const chunks = []; let total = 0;
+    const to = setTimeout(() => { try { ff.kill('SIGKILL'); } catch {} finish(null); }, 20000);
+    ff.stdout.on('data', d => { total += d.length; if (total > 30 * 1024 * 1024) { try { ff.kill('SIGKILL'); } catch {} finish(null); } else chunks.push(d); });
+    ff.stderr.on('data', () => {});
+    ff.on('error', () => { clearTimeout(to); finish(null); });
+    ff.on('close', code => {
+      clearTimeout(to);
+      const out = Buffer.concat(chunks);
+      finish(code === 0 && imgMagicFormat(out) === 'jpeg' ? out : null);
+    });
+    ff.stdin.on('error', () => {});
+    ff.stdin.end(buf);
+  });
 }
 async function handleImgProxy(req, res, uParam, sParam) {
   const notFound = () => { const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=','base64'); res.writeHead(200, { 'Content-Type': 'image/png' }); res.end(png); };
@@ -370,7 +409,7 @@ async function handleImgProxy(req, res, uParam, sParam) {
           headers: {
             'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
             'Referer': proxyReferer,
-            'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+            'Accept': 'image/jpeg,image/png;q=0.9,image/webp;q=0.8,*/*;q=0.5', // ytfix109 优先静态档,协商不到再靠转码兜底
           },
         });
       } finally { clearTimeout(to); }
@@ -383,7 +422,47 @@ async function handleImgProxy(req, res, uParam, sParam) {
       try { if (r.body) await r.body.cancel(); } catch {}
     }
     if (!up) return notFound();
-    const headers = { 'Content-Type': ct, 'Cache-Control': 'public, max-age=86400' };
+    // ytfix109: 先缓冲并按文件头验格式。webp/heic/avif 转静态 jpeg 后再下发(封面/评论
+    // 附图/正文新格式图统一保证可存相册);转码失败才回落原字节,不比旧版更差。
+    // 缓冲上限 30MB,超限的图片不转码、原样下发(封面远达不到此量级)。
+    let bodyBuf = null;
+    {
+      const reader = up.body.getReader();
+      const chunks = []; let total = 0; let over = false;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.length) {
+          total += value.length;
+          if (total > 30 * 1024 * 1024) { over = true; chunks.length = 0; }
+          else if (!over) chunks.push(Buffer.from(value));
+          if (over) {
+            // 超限:已读部分丢弃无法续流,只能整图重取直流——极罕见,走 notFound 占位不如重取
+            try { await reader.cancel(); } catch {}
+            break;
+          }
+        }
+      }
+      if (over) {
+        const r2 = await fetch(target, { redirect: 'follow', headers: { 'User-Agent': 'Mozilla/5.0', 'Referer': proxyReferer } });
+        if (!r2.ok || !r2.body) return notFound();
+        res.writeHead(200, { 'Content-Type': ct, 'Cache-Control': 'public, max-age=86400' });
+        const rd2 = r2.body.getReader();
+        for (;;) { const { done, value } = await rd2.read(); if (done) break; if (value && value.length && !res.write(Buffer.from(value))) await new Promise(r => res.once('drain', r)); }
+        return res.end();
+      }
+      bodyBuf = Buffer.concat(chunks);
+    }
+    const fmt = imgMagicFormat(bodyBuf);
+    if (!fmt) { console.log('[img-proxy] upstream not image bytes ct=' + ct + ' len=' + bodyBuf.length); return notFound(); }
+    if (fmt === 'webp' || fmt === 'heic' || fmt === 'avif') {
+      const jpg = await transcodeImageToJpeg(bodyBuf);
+      if (jpg) { console.log('[img-proxy] transcoded ' + fmt + '->jpeg ' + bodyBuf.length + '->' + jpg.length); bodyBuf = jpg; ct = 'image/jpeg'; }
+      else console.log('[img-proxy] transcode FAIL fmt=' + fmt + ' ffmpeg=' + (FFMPEG_BIN ? 'yes' : 'none') + ', serving original');
+    } else {
+      ct = 'image/' + (fmt === 'jpeg' ? 'jpeg' : fmt);
+    }
+    const headers = { 'Content-Type': ct, 'Cache-Control': 'public, max-age=86400', 'Content-Length': bodyBuf.length };
     // ytfix37：补文件名+扩展名，快捷指令靠它给下载文件定型（代理地址本身无扩展名）。
     try {
       const base = decodeURIComponent(new URL(target).pathname.split('/').filter(Boolean).pop() || 'image');
@@ -392,18 +471,8 @@ async function handleImgProxy(req, res, uParam, sParam) {
       const stem = base.replace(/\.[A-Za-z0-9]{2,5}$/, '').replace(/[^A-Za-z0-9._-]/g, '_') || 'image';
       headers['Content-Disposition'] = 'inline; filename="' + stem + ext + '"';
     } catch {}
-    const len = up.headers.get('content-length');
-    if (len) headers['Content-Length'] = len;
     res.writeHead(200, headers);
-    const reader = up.body.getReader();
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value && value.length && !res.write(Buffer.from(value))) {
-        await new Promise(r => res.once('drain', r));
-      }
-    }
-    return res.end();
+    return res.end(bodyBuf);
   } catch (e) {
     console.log('[img-proxy] FAIL', String((e && e.message) || e).slice(0, 120));
     if (!res.headersSent) return notFound();
@@ -459,9 +528,9 @@ async function parseMediaCached(rawUrl, farmat, platId) {
   const key = parseCacheKey(rawUrl, farmat, platId);
   const hit = await parseCacheGet(key).catch(() => null);
   if (hit && Array.isArray(hit.media) && hit.media.length) {
-    // ytfix108: 抖音webp封面缓存当未命中重解析(见douyinCoverNeedsReparse),6h内同链接只试一次
-    const dyWebpCover = platId === 'douyin' && douyinCoverNeedsReparse(hit.media)
-      && Date.now() - (douyinCoverReparseMemo.get(key) || 0) > 6 * 3600 * 1000;
+    // ytfix109: 不再为 webp 封面付费重解析——封面下发走本站代理并转静态 jpeg,
+    // 缓存里的 webp 封面也能存相册;重解析只多花一次付费调用且不保证拿到 jpeg 档。
+    const dyWebpCover = false;
     if (dyWebpCover) {
       if (douyinCoverReparseMemo.size > 1000) douyinCoverReparseMemo.clear();
       douyinCoverReparseMemo.set(key, Date.now());
