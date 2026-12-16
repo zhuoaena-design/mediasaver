@@ -478,6 +478,7 @@ let lastParseRewrite = null; // ytfix123 诊断:最近一次下发改写类型(�
 let igProxyOkCount = 0;
 let igProxyFailCount = 0;
 let lastIgProxyFail = null;
+let lastIgProxyBytes = null; // ytfix124 诊断:最近一次直通完整字节数/上游长度(不含地址)
 function recordIgProxyFail(stage, detail) {
   igProxyFailCount++;
   lastIgProxyFail = { at: new Date().toISOString(), stage: String(stage).slice(0, 40), detail: String(detail).slice(0, 200) };
@@ -8612,6 +8613,8 @@ function handleBiliProxy(req, res, t) {
 let igRemuxActive = 0;
 function handleIgProxy(req, res, p) {
   igProxyHitCount++;
+  // ytfix124: HEAD 探活只回头,不取流不合流(此前 HEAD 落空回 404)。
+  if (req.method === 'HEAD') { res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Disposition': 'attachment; filename="video.mp4"', 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-store' }); return res.end(); }
   // 诊断版 502 与 bili-proxy 同格式：remux failed [<diag>] 且 <600 字
   let errBuf = '', spawnErr = '', exitInfo = '', timedOut = false, responded = false;
   const send502 = why => {
@@ -8677,6 +8680,11 @@ function handleIgProxy(req, res, p) {
   // 字节直通,含音轨的渐进档声音原样保留)。上游取流走表头阶梯:带cookie安卓UA
   // →无cookie安卓UA→浏览器UA,任一 200 即直通;全挂记诊断回 502。
   if (!p.a) {
+    // ytfix124: 此前边下边吐+转发上游 Content-Length,Ok 在发头时计数——上游中途
+    // 断流时残缺 mp4 已发给手机,阶梯重试还会把第二份字节/502 文本拼在后面,
+    // 文件必坏、相册拒收,healthz 却显示 Ok。改:先完整落临时文件,验字节数与
+    // 上游长度一致、ftyp 盒存在,再带准确 Content-Length+Content-Disposition
+    // 下发(抖音直下同款形状);任一阶梯失败整份重来,不拼字节。合流路不动。
     (async () => {
       const ladder = [
         fetchHeaders,
@@ -8686,20 +8694,32 @@ function handleIgProxy(req, res, p) {
       const seen = new Set(); const tries = ladder.filter(h => { const k = JSON.stringify(h); if (seen.has(k)) return false; seen.add(k); return true; });
       let lastErr = '';
       for (const h of tries) {
+        const tmp = path.join(os.tmpdir(), 'ig-pass-' + process.pid + '-' + Date.now() + '-' + crypto.randomBytes(6).toString('hex') + '.mp4');
         try {
           const r = await fetch(p.v, { headers: h, signal: ctl.signal });
           if (r.status !== 200 || !r.body) { lastErr = 'HTTP ' + r.status; try { await r.body?.cancel(); } catch {} continue; }
-          const len = r.headers.get('content-length');
-          res.writeHead(200, { 'Content-Type': 'video/mp4', 'Cache-Control': 'no-store', ...(len ? { 'Content-Length': len } : {}) });
+          const upLen = Number(r.headers.get('content-length')) || 0;
+          let bytes = 0; let head = Buffer.alloc(0);
+          const counter = new Transform({ transform(chunk, enc, cb) { bytes += chunk.length; if (head.length < 16) head = Buffer.concat([head, chunk]).subarray(0, 16); if (bytes > 400 * 1024 * 1024) cb(new Error('passthrough exceeds 400MB')); else cb(null, chunk); } });
+          await pipeline(Readable.fromWeb(r.body), counter, fs.createWriteStream(tmp));
+          if (bytes <= 512) throw new Error('passthrough too small: ' + bytes);
+          if (upLen && bytes !== upLen) throw new Error('passthrough truncated: ' + bytes + '/' + upLen);
+          if (head.subarray(4, 8).toString('latin1') !== 'ftyp') throw new Error('passthrough not mp4 (no ftyp)');
+          lastIgProxyBytes = { at: new Date().toISOString(), bytes, upstreamLen: upLen || null, mode: 'passthrough' };
+          const range = /^bytes=(\d+)-(\d*)$/.exec(String(req.headers.range || ''));
+          let start = 0, end = bytes - 1, status = 200;
+          if (range) { start = Math.min(Number(range[1]), bytes - 1); end = range[2] ? Math.min(Number(range[2]), bytes - 1) : bytes - 1; if (end >= start) status = 206; else { start = 0; end = bytes - 1; } }
+          const headers = { 'Content-Type': 'video/mp4', 'Content-Disposition': 'attachment; filename="video.mp4"', 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-store', 'Content-Length': String(end - start + 1) };
+          if (status === 206) headers['Content-Range'] = 'bytes ' + start + '-' + end + '/' + bytes;
+          res.writeHead(status, headers);
+          await pipeline(fs.createReadStream(tmp, { start, end }), res);
           igProxyOkCount++;
-          let bytes = 0;
-          for await (const c of Readable.fromWeb(r.body)) { bytes += c.length; if (!res.write(c)) await once(res, 'drain'); }
           clearTimeout(watchdog); finish();
-          if (bytes === 0) recordIgProxyFail('passthrough-empty', 'upstream 200 but 0 bytes');
-          try { res.end(); } catch {}
+          fs.unlink(tmp, () => {});
           return;
         } catch (e) {
-          if (done) return;
+          fs.unlink(tmp, () => {});
+          if (done || res.headersSent) { try { res.destroy(); } catch {} return; }
           lastErr = emsg(e);
         }
       }
@@ -9030,7 +9050,7 @@ const server = http.createServer(async (req, res) => {
       return res.end(abuf);
     }
     if (req.method === 'GET' && u.pathname === '/admin') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(ADMIN_HTML); }
-    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix123', lastParseRewrite, lastDouyinCoverUpgrade, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
+    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix124', lastParseRewrite, lastDouyinCoverUpgrade, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
     if (req.method === 'GET' && u.pathname === '/') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(homePageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/platforms') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(platformsPageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/update') {
@@ -9063,10 +9083,10 @@ const server = http.createServer(async (req, res) => {
     // YouTube 分离流合流代理（同款：签名令牌即凭证，无需卡密）
     if (req.method === 'GET' && u.pathname === '/api/yt-proxy') return handleYtProxy(req, res, u.searchParams.get('t'));
     // Instagram DASH 分离流合流代理（同款：签名令牌即凭证，无需卡密）
-    if (req.method === 'GET' && u.pathname.startsWith('/api/ig-proxy/')) { const p = await igProxyResolveId(u.pathname.slice('/api/ig-proxy/'.length)); if (!p) { recordIgProxyFail('bad-id', 'len=' + u.pathname.length); res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('gone'); } return handleIgProxy(req, res, p); }
-    if (req.method === 'GET' && u.pathname === '/api/ig-proxy') { const t = u.searchParams.get('t'); const p = igProxyVerify(t); if (!p) { console.log('[ig-proxy] verify failed len=' + String(t || '').length); recordIgProxyFail('verify', 'len=' + String(t || '').length); res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('forbidden'); } return handleIgProxy(req, res, p); }
+    if ((req.method === 'GET' || req.method === 'HEAD') && u.pathname.startsWith('/api/ig-proxy/')) { const p = await igProxyResolveId(u.pathname.slice('/api/ig-proxy/'.length)); if (!p) { recordIgProxyFail('bad-id', 'len=' + u.pathname.length); res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('gone'); } return handleIgProxy(req, res, p); }
+    if ((req.method === 'GET' || req.method === 'HEAD') && u.pathname === '/api/ig-proxy') { const t = u.searchParams.get('t'); const p = igProxyVerify(t); if (!p) { console.log('[ig-proxy] verify failed len=' + String(t || '').length); recordIgProxyFail('verify', 'len=' + String(t || '').length); res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('forbidden'); } return handleIgProxy(req, res, p); }
     // IG 短链合流（ytfix19）：mint 时载荷已存，手机只带 16 位 id 来取，避开长 URL 发送被改坏
-    if (req.method === 'GET' && u.pathname === '/api/ig-file') { const p = await igFileResolve(u.searchParams.get('id')); if (!p) { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('gone'); } return handleIgProxy(req, res, p); }
+    if ((req.method === 'GET' || req.method === 'HEAD') && u.pathname === '/api/ig-file') { const p = await igFileResolve(u.searchParams.get('id')); if (!p) { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('gone'); } return handleIgProxy(req, res, p); }
     // 图片防盗链代理（ytfix34）：签名即凭证，无需卡密；签名/白名单不过一律 404
     if (req.method === 'GET' && u.pathname === '/api/img-proxy') return handleImgProxy(req, res, u.searchParams.get('u'), u.searchParams.get('s'));
     if (req.method === 'GET' && u.pathname.startsWith('/api/img-proxy/')) { const parts = u.pathname.slice('/api/img-proxy/'.length).split('.'); return handleImgProxy(req, res, parts[0], parts.slice(1).join('.')); }
