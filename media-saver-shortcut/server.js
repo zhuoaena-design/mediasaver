@@ -290,19 +290,50 @@ function imgProxyRuleFor(rawUrl) {
 function imgProxySign(rawUrl) {
   return crypto.createHmac('sha256', proxySecret()).update('img-proxy:' + rawUrl).digest('hex');
 }
+// ytfix113: 代理地址改短 ID(仿 ytfix19 ig-file 先例:长 URL 发送被改坏)。ytfix112
+// 真机复测 healthz:hit0/ok0/fail1 'bad target'——请求到了代理但令牌解出的不是
+// http 地址。离线复现:完整长令牌地址与旧格式(sig/sig.d/sig.jpg/sig.d.jpg)验签
+// 全过,截断/去下划线只会 bad signature,只有大小写被改这类变形才 bad target——
+// base64url 令牌大小写敏感且长达数百字符,经指令文本/URL 处理任一环改坏即整图
+// 失败。改法:目标地址存服务器(内存+Redis 30 天),下发只带 32 位小写 hex ID
+// (HMAC 派生,不可猜、大小写不敏感、无特殊字符),地址总长 ~70 字符。
+// 旧长令牌地址仍兼容验签(缓存/备忘录里已下发的地址不失效)。
+const imgProxyIdMem = new Map();
+function imgProxyMintId(rawUrl) {
+  const target = String(rawUrl);
+  const id = crypto.createHmac('sha256', proxySecret()).update('img-proxy-id:' + target).digest('hex').slice(0, 32);
+  if (imgProxyIdMem.size > 5000) imgProxyIdMem.clear();
+  imgProxyIdMem.set(id, { target, exp: Date.now() + 30 * 86400000 });
+  if (USE_REDIS && redisReady) redisCmd(['SET', 'imgproxy:' + id, target, 'EX', String(30 * 86400)]).catch(() => {});
+  return id;
+}
+async function imgProxyResolveId(id) {
+  const m = imgProxyIdMem.get(String(id));
+  if (m && m.exp > Date.now()) return m.target;
+  if (USE_REDIS && redisReady) {
+    try { const raw = await redisCmd(['GET', 'imgproxy:' + String(id)]); if (raw) return String(raw); } catch {}
+  }
+  return '';
+}
+// 已是本站代理地址(旧缓存里可能躺着 109-112 下发的长令牌地址)不再二次包装,
+// 只补图片扩展名后缀过指令扩展名门。
+function normalizeExistingImgProxy(u) {
+  if (typeof u !== 'string' || !u.includes('/api/img-proxy/')) return null;
+  return /\.(jpe?g|png|webp|heic|heif|gif|avif)$/i.test(u) ? u : u + '.jpg';
+}
 function imgProxyUrl(rawUrl, directFallback) {
-  // ytfix111: directFallback=true 时签名后加 .d 标记——代理上游取图失败时 302 跳回
-  // 已签名的原图地址让手机直下(抖音等图床手机裸下 200、Render 机房 IP 取图却失败时
-  // 救封面),不再回 68 字节占位图被指令判成功0失败1。跳转目标只能是签名过的 target,
+  // ytfix111: directFallback=true 时加 .d 标记——代理上游取图失败时 302 跳回原图
+  // 地址让手机直下(抖音等图床手机裸下 200、Render 机房 IP 取图却失败时救封面),
+  // 不再回 68 字节占位图被指令判成功0失败1。跳转目标只能是服务器存过的 target,
   // 不是开放重定向;评论附图不带 .d,失败仍回占位图(备忘录里隐形,不变文稿)。
   // ytfix112: 代理地址必须以真实图片扩展名结尾。快捷指令有效性门读的是下载文件
-  // 的 File Extension,iOS 按 URL 路径后缀定型、不认 Content-Disposition——ytfix109
-  // 起封面强制走代理后地址以签名 hex(111 起 .d)结尾,扩展名不在白名单且非空,
-  // 封面下载成功也被判成功0失败1(healthz 代理失败计数为 0 与此吻合:代理根本没失败)。
+  // 的 File Extension,iOS 按 URL 路径后缀定型、不认 Content-Disposition。
+  const existing = normalizeExistingImgProxy(String(rawUrl));
+  if (existing) return existing;
   const extM = String(rawUrl).match(/\.(jpe?g|png|webp|heic|heif|gif|avif)(?:[?#]|$)/i);
   // webp/heic/avif 代理端转 jpeg 下发,扩展名同步写 jpg,别让文件名与字节对不上。
   const ext = extM ? ({ jpeg: 'jpg', webp: 'jpg', heic: 'jpg', heif: 'jpg', avif: 'jpg' }[extM[1].toLowerCase()] || extM[1].toLowerCase()) : 'jpg';
-  return SITE_BASE + '/api/img-proxy/' + Buffer.from(String(rawUrl), 'utf8').toString('base64url') + '.' + imgProxySign(String(rawUrl)) + (directFallback ? '.d' : '') + '.' + ext;
+  return SITE_BASE + '/api/img-proxy/' + imgProxyMintId(rawUrl) + (directFallback ? '.d' : '') + '.' + ext;
 }
 // ytfix111: 手机裸下实测 200 的图床才允许直下兜底(与上方白名单注释同批实测:抖音
 // douyinpic/快手 yximgs/B站 hdslb/皮皮虾 byteimg/公众号 qpic)。微博 sinaimg 无
@@ -323,6 +354,8 @@ function rewriteImgProxyMedia(result) {
     // ytfix109: 封面一律走本站代理(不只白名单图床),代理按实际字节把 webp/heic/avif
     // 转成静态 jpeg 再下发——抖音 lQuCqC 封面只有签名 webp 档,ytfix108 重解析仍可能
     // 拿到 webp,快捷指令存相册成功0失败1;格式保证必须落在下发层,不能靠选档猜测。
+    const existingProxy = normalizeExistingImgProxy(u);
+    if (existingProxy) { if (existingProxy !== u) changed = true; return existingProxy; }
     if (typeof u === 'string' && /^https?:\/\//i.test(u) && (force || imgProxyRuleFor(u))) { changed = true; const w = weiboLargestUrl(u); return imgProxyUrl(w, imgDirectOk(w)); }
     return u;
   };
@@ -425,21 +458,34 @@ function recordImgProxyFail(target, detail) {
 async function handleImgProxy(req, res, uParam, sParam) {
   const notFound = () => { const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=','base64'); res.writeHead(200, { 'Content-Type': 'image/png' }); res.end(png); };
   let target = '';
-  try { target = Buffer.from(String(uParam || ''), 'base64url').toString('utf8'); } catch { return notFound(); }
-  if (!/^https?:\/\//i.test(target)) { recordImgProxyFail(target, 'bad target'); return notFound(); }
+  let directFallback = false;
+  const uStr = String(uParam || '');
+  // ytfix113: 短 ID 形态(32 位 hex)查服务器存的目标;.d/扩展名段在 sParam 里。
+  // 旧长令牌形态(base64url 目标 + HMAC 签名)继续兼容验签。
+  if (/^[a-f0-9]{32}$/i.test(uStr)) {
+    target = await imgProxyResolveId(uStr.toLowerCase());
+    const sClean = String(sParam || '').replace(/\.(jpe?g|png|webp|heic|heif|gif|avif)$/i, '');
+    directFallback = /(^|\.)d$/i.test(sClean);
+    if (!/^https?:\/\//i.test(target)) { recordImgProxyFail(target, 'bad id'); return notFound(); }
+  } else {
+    try { target = Buffer.from(uStr, 'base64url').toString('utf8'); } catch { return notFound(); }
+    // ytfix113: bad target 带令牌长度/是否含 % 诊断(不记令牌本身),下次能区分
+    // 截断、编码、大小写改坏,不用再猜。
+    if (!/^https?:\/\//i.test(target)) { recordImgProxyFail(target, 'bad target len=' + uStr.length + ' pct=' + (uStr.includes('%') ? 1 : 0)); return notFound(); }
+    const expect = imgProxySign(target);
+    // ytfix111: .d 标记在签名之后,验签前剥掉;标记本身不参与签名也无妨——能跳的
+    // 只有已通过 HMAC 验签的 target,伪造标记最多让自己跳到自己签过的那张图。
+    // ytfix112: 先剥掉末尾图片扩展名段(.jpg 等,给快捷指令扩展名门看的),再剥 .d。
+    const sClean = String(sParam || '').replace(/\.(jpe?g|png|webp|heic|heif|gif|avif)$/i, '');
+    directFallback = /\.d$/.test(sClean);
+    const got = Buffer.from(sClean.replace(/\.d$/, ''), 'utf8');
+    const want = Buffer.from(expect, 'utf8');
+    if (got.length !== want.length || !crypto.timingSafeEqual(got, want)) { recordImgProxyFail(target, 'bad signature'); return notFound(); }
+  }
   const rule = imgProxyRuleFor(target);
-  // ytfix93: 不再按图床白名单拒发——签名(HMAC)才是门, 只有服务器签过的地址能过,
+  // ytfix93: 不再按图床白名单拒发——签名/短 ID 才是门, 只有服务器签过/存过的地址能过,
   // 不是开放代理; 评论附图全走本站后, 白名单外图床(快手/YouTube 等)也不会被拒成文稿占位。
   const proxyReferer = /tiktokcdn/i.test(target) ? 'https://www.tiktok.com/' : (rule && rule.referer) ? rule.referer : (/douyin|toutiao|byteimg|pstatp/i.test(target) ? 'https://www.douyin.com/' : /hdslb|bilibili/i.test(target) ? 'https://www.bilibili.com/' : /twimg/i.test(target) ? 'https://x.com/' : /kuaishou|kwai|yximgs/i.test(target) ? 'https://www.kuaishou.com/' : 'https://www.google.com/');
-  const expect = imgProxySign(target);
-  // ytfix111: .d 标记在签名之后,验签前剥掉;标记本身不参与签名也无妨——能跳的
-  // 只有已通过 HMAC 验签的 target,伪造标记最多让自己跳到自己签过的那张图。
-  // ytfix112: 先剥掉末尾图片扩展名段(.jpg 等,给快捷指令扩展名门看的),再剥 .d。
-  const sClean = String(sParam || '').replace(/\.(jpe?g|png|webp|heic|heif|gif|avif)$/i, '');
-  const directFallback = /\.d$/.test(sClean);
-  const got = Buffer.from(sClean.replace(/\.d$/, ''), 'utf8');
-  const want = Buffer.from(expect, 'utf8');
-  if (got.length !== want.length || !crypto.timingSafeEqual(got, want)) { recordImgProxyFail(target, 'bad signature'); return notFound(); }
   imgProxyHitCount++;
   // ytfix111: 带 .d 且图床手机可直下时,代理失败 302 回原图让手机直下(快捷指令
   // 获取 URL 内容跟随重定向);不带 .d(评论附图)或图床需 Referer(微博)仍回占位图。
@@ -8836,7 +8882,7 @@ const server = http.createServer(async (req, res) => {
       return res.end(abuf);
     }
     if (req.method === 'GET' && u.pathname === '/admin') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(ADMIN_HTML); }
-    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix112', imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
+    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix113', imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
     if (req.method === 'GET' && u.pathname === '/') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(homePageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/platforms') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(platformsPageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/update') {
