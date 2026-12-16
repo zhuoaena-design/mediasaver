@@ -108,7 +108,9 @@ function parseCacheKey(rawUrl, farmat, platId) {
   // farmat 归一：YouTube 与 parseMediaCore 的 fNorm 同名单；其他平台小写原文
   let f = String(farmat || '').toLowerCase().trim();
   if (platId === 'youtube') f = ['144', '240', '360', '480', '720', '1080', '1440', '2160', 'mp3'].includes(f) ? f : '1080';
-  return 'mediasaver:parsecache:v8:' + crypto.createHash('sha256').update(u + '|' + f).digest('hex');
+  // ytfix125: IG 选档逻辑变更,只升 IG 缓存键版本作废旧小档结果,其它平台缓存不动
+  const cacheVer = platId === 'instagram' ? 'v9' : 'v8';
+  return 'mediasaver:parsecache:' + cacheVer + ':' + crypto.createHash('sha256').update(u + '|' + f).digest('hex');
 }
 
 // 从一条媒体地址抽过期信息：{ exp: epoch 秒 | null, signed: 是否带签名/会过期 }
@@ -479,15 +481,105 @@ let igProxyOkCount = 0;
 let igProxyFailCount = 0;
 let lastIgProxyFail = null;
 let lastIgProxyBytes = null; // ytfix124 诊断:最近一次直通完整字节数/上游长度(不含地址)
+let lastIgVariant = null; // ytfix125 诊断:最近一次 IG 选档 w/h/bitrate/bytes(不含地址)
+
+// ===== ytfix126: 一次定位诊断 + 平台健康自检(Jn 2026-12-17:不要反复真机测) =====
+// 只做加法,不动已验收线路:解析/代理每一步留 trace(不含签名地址/卡密),
+// healthz 汇总各平台最近成功/失败;新失败阶段 Server酱推送(同阶段30分钟去重);
+// /api/admin/selftest 只用缓存/免费探活,不花付费调用,无缓存样本标待测。
+const traceRing = [];
+const platformHealth = {}; // id -> {lastOkAt,lastFailAt,lastStage,okCount,failCount,source}
+const failPushMemo = new Map();
+function traceRecord(e) {
+  try {
+    const t = { at: new Date().toISOString(), platform: String(e.platform || ''), stage: String(e.stage || ''), ok: !!e.ok,
+      type: e.type || '', w: e.w || 0, h: e.h || 0, bitrate: e.bitrate || 0, bytes: e.bytes || 0,
+      rewrite: e.rewrite || '', detail: String(e.detail || '').slice(0, 160) };
+    traceRing.push(t); if (traceRing.length > 50) traceRing.splice(0, traceRing.length - 50);
+    if (t.platform) {
+      const ph = platformHealth[t.platform] || (platformHealth[t.platform] = { okCount: 0, failCount: 0 });
+      if (t.ok) { ph.okCount++; ph.lastOkAt = t.at; } else { ph.failCount++; ph.lastFailAt = t.at; ph.lastStage = t.stage; }
+      ph.source = e.source || 'traffic';
+    }
+    if (!t.ok && t.platform && t.stage) {
+      const k = t.platform + '|' + t.stage;
+      if (Date.now() - (failPushMemo.get(k) || 0) > 30 * 60 * 1000) {
+        failPushMemo.set(k, Date.now());
+        if (typeof pushNotify === 'function') pushNotify('⚠️ LU 异常 ' + t.platform + ' ' + t.stage,
+          ['平台：' + t.platform, '阶段：' + t.stage, '详情：' + (t.detail || '-'), '时间：' + t.at, '后台：' + SITE_BASE + '/admin'].join('\n'));
+      }
+    }
+    return t;
+  } catch { return null; }
+}
+function mediaTraceSummary(media) {
+  const m = (media || []).find(x => x && x.type === 'video') || (media || [])[0] || {};
+  const u = String(m.url || '');
+  const rewrite = u.includes('/api/ig-proxy/') ? 'ig-proxy-short' : u.includes('/api/img-proxy/') ? 'img-proxy-short'
+    : u.includes('/api/ig-file') ? 'ig-file' : u.includes('?t=') ? 'LONG-TOKEN' : 'direct';
+  return { type: m.type || '', w: m.width || 0, h: m.height || 0, bitrate: m.bitrate || m.bandwidth || 0, rewrite,
+    count: (media || []).length, cover: (media || []).some(x => x && x.role === 'cover') };
+}
+const SELFTEST_SAMPLES = {
+  instagram: 'https://www.instagram.com/reel/DfEpTEyyB5z/',
+  douyin: 'https://v.douyin.com/e8w3au-knbo/',
+};
+async function selftestOne(plat, sampleUrl) {
+  const out = { platform: plat.id, name: plat.name, status: '待测', checks: [] };
+  if (plat.off) { out.status = '已关闭'; return out; }
+  const url = sampleUrl || SELFTEST_SAMPLES[plat.id] || ((data.platformStatus || {})[plat.id] || {}).url || '';
+  if (!url) { out.checks.push('无样本链接，需后台平台页粘贴测试一次'); return out; }
+  out.sample = url.slice(0, 80);
+  let hit = null;
+  try { hit = await parseCacheGet(parseCacheKey(url, '', plat.id)); } catch {}
+  if (!hit || !Array.isArray(hit.media) || !hit.media.length) { out.checks.push('无缓存结果，免费自检无法验证（需付费解析）'); return out; }
+  const rw = rewriteImgProxyMedia(JSON.parse(JSON.stringify(hit)));
+  const sum = mediaTraceSummary(rw.media);
+  out.media = sum;
+  const badForm = (rw.media || []).filter(m => { const u = String((m && m.url) || '');
+    return u.includes('?t=') || (u.includes('/api/ig-proxy') && !/\.mp4($|\?)/.test(u)) || (u.includes('/api/img-proxy') && !/\.(jpe?g|png|webp|gif)($|\?)/i.test(u)); });
+  out.checks.push('解析形状 ok（' + sum.count + ' 项，封面' + (sum.cover ? '有' : '无') + '）');
+  if (badForm.length) { out.status = '异常'; out.checks.push('下发地址形态异常×' + badForm.length + '（长令牌/无扩展名），已自动重铸短地址');
+    traceRecord({ platform: plat.id, stage: 'selftest-url-form', ok: false, detail: 'bad form x' + badForm.length, source: 'selftest' }); }
+  else out.checks.push('下发地址形态 ok（' + sum.rewrite + '）');
+  // 免费探活:解析短ID回上游,Range 取首字节验 >512 与类型;探不活则删缓存自动修复(下次重解析)
+  const first = (rw.media || []).find(m => m && m.url) || {};
+  let target = String(first.url || '');
+  const idm = target.match(/\/api\/(?:img|ig)-proxy\/([a-f0-9]{32})/i);
+  if (idm) { try { target = (await imgProxyResolveId(idm[1].toLowerCase())) || target; } catch {} }
+  if (/^https?:\/\//i.test(target) && !target.includes('/api/')) {
+    try {
+      const ctl = new AbortController(); const tm = setTimeout(() => ctl.abort(), 8000);
+      const r = await fetch(target, { headers: { Range: 'bytes=0-1023' }, signal: ctl.signal }).finally(() => clearTimeout(tm));
+      const buf = Buffer.from(await r.arrayBuffer());
+      out.probe = { status: r.status, bytes: buf.length, type: r.headers.get('content-type') || '' };
+      if ((r.status === 200 || r.status === 206) && buf.length > 512) out.checks.push('媒体探活 ok（' + buf.length + 'B 首段）');
+      else { out.status = '异常'; out.checks.push('媒体探活失败 status=' + r.status + ' bytes=' + buf.length + '，已清缓存待重解析');
+        try { parseCacheMem.delete(parseCacheKey(url, '', plat.id)); } catch {}
+        traceRecord({ platform: plat.id, stage: 'selftest-probe', ok: false, detail: 'status ' + r.status, source: 'selftest' }); }
+    } catch (e) { out.checks.push('媒体探活未完成：' + String(e.message || e).slice(0, 80)); }
+  }
+  if (out.status !== '异常') { out.status = '正常'; traceRecord({ platform: plat.id, stage: 'selftest', ok: true, type: sum.type, w: sum.w, h: sum.h, rewrite: sum.rewrite, source: 'selftest' }); }
+  return out;
+}
+async function runSelftest(onlyId) {
+  const list = PLATFORMS.filter(p => p.id !== 'other' && (!onlyId || p.id === onlyId));
+  const results = [];
+  for (const p of list) results.push(await selftestOne(p));
+  return { at: new Date().toISOString(), build: 'ytfix126', results,
+    summary: { ok: results.filter(r => r.status === '正常').length, bad: results.filter(r => r.status === '异常').length, pending: results.filter(r => r.status === '待测').length } };
+}
 function recordIgProxyFail(stage, detail) {
   igProxyFailCount++;
   lastIgProxyFail = { at: new Date().toISOString(), stage: String(stage).slice(0, 40), detail: String(detail).slice(0, 200) };
+  traceRecord({ platform: 'instagram', stage: 'ig-proxy-' + stage, ok: false, detail });
 }
 function recordImgProxyFail(target, detail) {
   try {
     let host = '?'; try { host = new URL(target).hostname; } catch {}
     imgProxyFailCount++;
     lastImgProxyFail = { at: new Date().toISOString(), host, detail: String(detail).slice(0, 160) };
+    traceRecord({ platform: 'img-proxy', stage: 'img-proxy', ok: false, detail: host + ' ' + detail });
     const key = host + '|' + detail;
     if (Date.now() - (imgProxyFailMemo.get(key) || 0) < 10 * 60 * 1000) return;
     if (imgProxyFailMemo.size > 500) imgProxyFailMemo.clear();
@@ -1933,7 +2025,9 @@ function collectMedia(node, out) {
     ];
     for (const vl of versionLists) {
       if (Array.isArray(vl.arr) && vl.arr.length) {
-        const sorted = vl.arr.filter(c => c && typeof (c.url || c.src) === 'string')
+        // ytfix125: video_versions 走 IG 选档(面积→码率→type,剔音频型),其余版本表不变
+        const igBest = (vl.kind === 'video' && vl.arr === node.video_versions) ? igPickVideoVersion(vl.arr, 'collectMedia') : null;
+        const sorted = igBest ? [igBest] : vl.arr.filter(c => c && typeof (c.url || c.src) === 'string')
           .sort((a, b) => (((Number(b.width) || 0) * (Number(b.height) || 0)) || coverEstArea(b.url || b.src, b.width, b.height)) - (((Number(a.width) || 0) * (Number(a.height) || 0)) || coverEstArea(a.url || a.src, a.width, a.height)));
         if (sorted.length && !isPlaceholderImg(sorted[0].url || sorted[0].src)) {
           const it = { url: sorted[0].url || sorted[0].src, type: vl.kind };
@@ -5905,6 +5999,45 @@ function igBestImageUrl(cands) {
     .sort((a, b) => (Number(b.width) || 0) * (Number(b.height) || 0) - (Number(a.width) || 0) * (Number(a.height) || 0));
   return s.length ? (s[0].url || s[0].src) : '';
 }
+
+// ytfix125: IG video_versions 选档。旧版只按 width*height 排序:载荷缺尺寸(或尺寸
+// 为字符串/0)时全档同分,sort 稳定保留原序,首条若是小档/预览档就被当主视频下发
+// (真机普通720 直通仅 316,536 字节,远低于公开页 ~1.7MB)。新口径:先剔音频型条目
+// (mime/扩展名/路径带 audio),再按 面积 → 码率(bandwidth/bitrate/bit_rate) →
+// type 码 → 体积字段 降序;全无尺寸时靠码率/type 仍能选到大档。选档结果记
+// lastIgVariant 诊断(w/h/bitrate/count,不含地址),直通下发后补 bytes。
+function igVariantBitrate(c) {
+  return Number(c && (c.bandwidth || c.bitrate || c.bit_rate || c.br)) || 0;
+}
+function igPickVideoVersion(vv, source) {
+  const list = (Array.isArray(vv) ? vv : []).filter(c => c && typeof (c.url || c.src) === 'string' && /^https?:\/\//i.test(c.url || c.src));
+  if (!list.length) return null;
+  const isAudio = c => {
+    const u = String(c.url || c.src || '');
+    const mt = String(c.mime_type || c.mimeType || c.content_type || '');
+    return /^audio\//i.test(mt) || /\.(m4a|mp3|aac|ogg)(\?|&|$)/i.test(u) || /\/audio\//i.test(u);
+  };
+  const vids = list.filter(c => !isAudio(c));
+  const pool = vids.length ? vids : list;
+  const score = c => [
+    (Number(c.width) || 0) * (Number(c.height) || 0),
+    igVariantBitrate(c),
+    Number(c.type) || 0,
+    Number(c.size || c.filesize || c.file_size || c.content_length) || 0,
+  ];
+  const sorted = [...pool].sort((a, b) => {
+    const sa = score(a), sb = score(b);
+    for (let i = 0; i < sa.length; i++) if (sb[i] !== sa[i]) return sb[i] - sa[i];
+    return 0;
+  });
+  const best = sorted[0];
+  lastIgVariant = {
+    at: new Date().toISOString(), source: source || 'video_versions', count: list.length,
+    w: Number(best.width) || 0, h: Number(best.height) || 0,
+    bitrate: igVariantBitrate(best) || null, type: Number(best.type) || null, bytes: null,
+  };
+  return best;
+}
 function extractIgNode(node, out, st) {
   if (!node || typeof node !== 'object') return;
   st = st || { coverUsed: false };
@@ -5931,11 +6064,13 @@ function extractIgNode(node, out, st) {
   // 轮播帖：逐个子帖提取
   if (Array.isArray(node.carousel_media) && node.carousel_media.length) { node.carousel_media.forEach(ch => extractIgNode(ch, out, st)); return; }
   const vv = Array.isArray(node.video_versions) ? node.video_versions : [];
-  const vbest = vv.filter(c => c && typeof (c.url || c.src) === 'string')
-    .sort((a, b) => (Number(b.width) || 0) * (Number(b.height) || 0) - (Number(a.width) || 0) * (Number(a.height) || 0))[0];
+  const vbest = igPickVideoVersion(vv, 'video_versions'); // ytfix125 面积→码率→type 选档
   const ibest = igBestImageUrl(node.image_versions2 && node.image_versions2.candidates);
   if (vbest) {
-    out.push({ url: vbest.url || vbest.src, type: 'video' });
+    const vit = { url: vbest.url || vbest.src, type: 'video' };
+    if (Number(vbest.width)) vit.width = Number(vbest.width);
+    if (Number(vbest.height)) vit.height = Number(vbest.height);
+    out.push(vit);
     if (ibest) {
       if (!st.coverUsed) { out.push({ url: ibest, type: 'image', role: 'cover' }); st.coverUsed = true; }
       else out.push({ url: ibest, type: 'image' });
@@ -6074,6 +6209,8 @@ function igDashPick(parsed) {
   const v = vids[0];
   if (!v || !(v.width > 0 && v.height > 0)) return null;
   const auds = [...(parsed.audios || [])].sort((a, b) => (b.bandwidth || 0) - (a.bandwidth || 0));
+  // ytfix125 诊断:DASH 选轨 w/h/bitrate(不含地址);音频轨无 w/h,面积排序天然沉底
+  lastIgVariant = { at: new Date().toISOString(), source: 'dash', count: parsed.videos.length, w: v.width, h: v.height, bitrate: v.bandwidth || null, type: null, bytes: null };
   return { v: v.url, a: auds.length ? auds[0].url : '', vw: v.width, vh: v.height, area: v.width * v.height };
 }
 // 单个 media 对象上的清单挑选。轮播帖直接跳过：清单挂在子条目上、形状未实测，
@@ -8706,6 +8843,7 @@ function handleIgProxy(req, res, p) {
           if (upLen && bytes !== upLen) throw new Error('passthrough truncated: ' + bytes + '/' + upLen);
           if (head.subarray(4, 8).toString('latin1') !== 'ftyp') throw new Error('passthrough not mp4 (no ftyp)');
           lastIgProxyBytes = { at: new Date().toISOString(), bytes, upstreamLen: upLen || null, mode: 'passthrough' };
+          if (lastIgVariant) lastIgVariant = { ...lastIgVariant, bytes }; // ytfix125 选档诊断补实际字节
           const range = /^bytes=(\d+)-(\d*)$/.exec(String(req.headers.range || ''));
           let start = 0, end = bytes - 1, status = 200;
           if (range) { start = Math.min(Number(range[1]), bytes - 1); end = range[2] ? Math.min(Number(range[2]), bytes - 1) : bytes - 1; if (end >= start) status = 206; else { start = 0; end = bytes - 1; } }
@@ -9050,7 +9188,7 @@ const server = http.createServer(async (req, res) => {
       return res.end(abuf);
     }
     if (req.method === 'GET' && u.pathname === '/admin') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(ADMIN_HTML); }
-    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix124', lastParseRewrite, lastDouyinCoverUpgrade, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
+    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix126', platformHealth, lastTraces: traceRing.slice(-10), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
     if (req.method === 'GET' && u.pathname === '/') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(homePageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/platforms') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(platformsPageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/update') {
@@ -9275,6 +9413,7 @@ const server = http.createServer(async (req, res) => {
         v.card.useCount++; v.card.lastUsedAt = new Date().toISOString(); saveData(data);
         recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: true, ms: Date.now() - parseT0 });
         ledgerEmit({ url: String(b.url || ''), card: pCard, platform: pPlat, tier: ctier, ok: true, ms: Date.now() - parseT0, calls: ledCtx.calls, cacheHit: ledCtx.cacheHit, capBudgetBlocked: cap.blockedPaid });
+        traceRecord({ platform: pPlat, stage: 'parse', ok: true, ...mediaTraceSummary(r.media), detail: 'cacheHit=' + (ledCtx.cacheHit ? 1 : 0) });
         const resp = { ok: true, media: r.media, platform: pPlat, daysLeft: daysLeftOf(v.card), expiresAt: v.card.expiresAt };
         if (r.text) resp.text = r.text; // 帖子正文（备忘录备份用）：没正文就不带这个字段，老版指令无感
         return json(res, 200, resp);
@@ -9302,6 +9441,7 @@ const server = http.createServer(async (req, res) => {
           : /微博视频 oid/.test(rawErr) ? WEIBO_OID_BUYER
           : /链接格式不对/.test(rawErr) ? '链接格式不对，请粘贴完整的分享链接'
           : '这个链接暂时没解析成功，可能是平台拦截或系统繁忙，请稍后重试，或换一条分享链接';
+        traceRecord({ platform: pPlat, stage: 'parse', ok: false, detail: rawErr });
         return json(res, 422, { ok: false, error: buyerErr });
       }
     }
@@ -9611,6 +9751,8 @@ const server = http.createServer(async (req, res) => {
     }
     if (u.pathname.startsWith('/api/admin/')) {
       if (!isAdmin(req)) return json(res, 401, { ok: false, error: '未登录' });
+      if (u.pathname === '/api/admin/selftest') return json(res, 200, { ok: true, ...(await runSelftest(u.searchParams.get('platform') || '')) });
+      if (req.method === 'GET' && u.pathname === '/api/admin/traces') return json(res, 200, { ok: true, platformHealth, traces: traceRing.slice(-50).reverse() });
       if (req.method === 'GET' && u.pathname === '/api/admin/cards')
         return json(res, 200, { cards: data.cards.map(c => ({ ...c, daysLeft: daysLeftOf(c) })) });
       if (req.method === 'GET' && u.pathname === '/api/admin/export') return json(res, 200, data);
