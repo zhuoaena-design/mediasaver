@@ -1706,17 +1706,18 @@ function pickBestCover(cands) {
   // (lQuCqC--w3U)封面只有签名webp档+同尺寸jpeg档,webp/动图存相册失败(成功0失败1),
   // 旧版仅降权,面积估算大时仍能胜出。无静态候选时行为与旧版一致。
   const valid = (cands || []).filter(c => c && typeof c.url === 'string' && /^https?:\/\//i.test(c.url));
-  const hasStatic = valid.some(c => /\.(jpe?g|png)(\?|&|$)/i.test(c.url) && !/dynamic|animated|watermark|dmt-logo/i.test(c.url) && !isSpriteGridUrl(c.url)); // ytfix108 雪碧/水印静态图不算救援候选
+  // ytfix114: 不再因有静态小图就排除 webp/heic/avif/动态大图——ytfix109 起封面一律走
+  // 本站代理并转静态 jpeg,格式已在下发层保证;旧硬排除让 440x330 resize jpeg 压过
+  // origin_cover 大档 webp(真机存下 440x330 裁切图)。格式只保留下方轻微降权作同档 tiebreak。
   let best = null, bestScore = -1;
   for (const c of valid) {
-    if (hasStatic && (/\.(webp|heic|avif)(\?|&|$)/i.test(c.url) || /dynamic|animated/i.test(c.url))) continue;
     if (!c || typeof c.url !== 'string' || !/^https?:\/\//i.test(c.url)) continue;
     if (/watermark|dmt-logo/i.test(c.url) || isSpriteGridUrl(c.url)) continue;
     let sc = coverEstArea(c.url, c.width, c.height);
     if (/noop|origin|original/i.test(c.url)) sc *= 1.15;
     if (/\.jpe?g(\?|&|$)/i.test(c.url)) sc *= 1.05;
-    if (/\.(webp|heic|avif)(\?|&|$)/i.test(c.url)) sc *= 0.45; // ytfix106 动图/新格式封面存相册易失败,静态jpg优先
-    if (/dynamic|animated/i.test(c.url)) sc *= 0.5;
+    if (/\.(webp|heic|avif)(\?|&|$)/i.test(c.url)) sc *= 0.85; // ytfix114 代理转jpeg后只作同档tiebreak,旧0.45与dynamic/weight叠乘把720p大图压到440小图之下
+    if (/dynamic|animated/i.test(c.url)) sc *= 0.85; // ytfix114 同上,调用方weight已表达动态封面降权,不再叠乘腰斩
     if (Number(c.weight) > 0) sc *= Number(c.weight);
     sc += Number(c.bonus) || 0;
     if (sc > bestScore) { bestScore = sc; best = c.url; }
@@ -5747,9 +5748,8 @@ async function upgradeDouyinCover(media, url) {
       // 不看面积直接换——旧版面积门把同尺寸jpeg挡在外面,webp封面永远换不掉。
       const curBadFmt = /\.(webp|heic|avif)(\?|&|$)/i.test(cur) || /dynamic|animated/i.test(cur);
       const bigStatic = /\.(jpe?g|png)(\?|&|$)/i.test(big) && !/dynamic|animated/i.test(big);
-      // ytfix108: 分享页可能只有webp档(本链接实测仅1条webp,无jpeg)——救援必须落到静态图,
-      // webp换webp不算救援;反之静态封面绝不被面积更大的webp换掉(格式降级)。
-      if (!curBadFmt && !bigStatic) return media;
+      // ytfix114: 代理转 jpeg 后 webp 大图不再是格式降级——小静态图可被面积更大的
+      // webp 分享页候选换掉(旧门把 440x330 jpeg 钉死,大档 webp 永远换不进来)。
       const formatRescue = curBadFmt && bigStatic;
       if (!formatRescue && coverEstArea(big) <= coverEstArea(cur)) return media;
       if (!formatRescue && curSize > 1 && bigSize > 1 && bigSize <= curSize && coverEstArea(big) <= coverEstArea(cur) * 1.5) return media;
@@ -8882,7 +8882,7 @@ const server = http.createServer(async (req, res) => {
       return res.end(abuf);
     }
     if (req.method === 'GET' && u.pathname === '/admin') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(ADMIN_HTML); }
-    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix113', imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
+    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix114', imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
     if (req.method === 'GET' && u.pathname === '/') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(homePageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/platforms') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(platformsPageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/update') {
