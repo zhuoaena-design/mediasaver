@@ -490,11 +490,37 @@ let lastIgVariant = null; // ytfix125 诊断:最近一次 IG 选档 w/h/bitrate/
 const traceRing = [];
 const platformHealth = {}; // id -> {lastOkAt,lastFailAt,lastStage,okCount,failCount,source}
 const failPushMemo = new Map();
+// ytfix129: trace/health 落 Redis,Render 重启/休眠醒来不丢(01:40 全空无法区分没到服务器还是重启丢记录)
+let lastRequestAt = null, lastRequestStage = '';
+let tracePersistTimer = null;
+function persistTraceState() {
+  if (!(USE_REDIS && redisReady) || tracePersistTimer) return;
+  tracePersistTimer = setTimeout(() => { tracePersistTimer = null;
+    redisCmd(['SET', 'mediasaver:traces', JSON.stringify({ traceRing, platformHealth, lastRequestAt, lastRequestStage,
+      failPushMemo: [...failPushMemo.entries()], igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail,
+      imgProxyHitCount, imgProxyOkCount, imgProxyFailCount, lastImgProxyFail }), 'EX', String(7 * 86400)]).catch(() => {});
+  }, 2000);
+}
+async function loadTraceState() {
+  if (!(USE_REDIS && redisReady)) return;
+  try { const raw = await redisCmd(['GET', 'mediasaver:traces']); if (!raw) return;
+    const d = JSON.parse(raw);
+    if (Array.isArray(d.traceRing) && !traceRing.length) traceRing.push(...d.traceRing.slice(-50));
+    if (d.platformHealth) for (const k of Object.keys(d.platformHealth)) if (!platformHealth[k]) platformHealth[k] = d.platformHealth[k];
+    lastRequestAt = d.lastRequestAt || lastRequestAt; lastRequestStage = d.lastRequestStage || '';
+    if (Array.isArray(d.failPushMemo)) for (const [k, v] of d.failPushMemo) if (!failPushMemo.has(k)) failPushMemo.set(k, v);
+    igProxyHitCount = d.igProxyHitCount || 0; igProxyOkCount = d.igProxyOkCount || 0; igProxyFailCount = d.igProxyFailCount || 0;
+    lastIgProxyFail = d.lastIgProxyFail || null;
+    imgProxyHitCount = d.imgProxyHitCount || 0; imgProxyOkCount = d.imgProxyOkCount || 0; imgProxyFailCount = d.imgProxyFailCount || 0;
+    lastImgProxyFail = d.lastImgProxyFail || null;
+  } catch {}
+}
+function touchRequest(stage) { lastRequestAt = new Date().toISOString(); lastRequestStage = stage; persistTraceState(); }
 function traceRecord(e) {
   try {
     const t = { at: new Date().toISOString(), platform: String(e.platform || ''), stage: String(e.stage || ''), ok: !!e.ok,
       type: e.type || '', w: e.w || 0, h: e.h || 0, bitrate: e.bitrate || 0, bytes: e.bytes || 0,
-      rewrite: e.rewrite || '', detail: String(e.detail || '').slice(0, 160) };
+      rewrite: e.rewrite || '', detail: String(e.detail || '').replace(/https?:\/\/\S+/g, '[url]').replace(/MS-[A-Z0-9-]+/gi, '[card]').slice(0, 160) };
     traceRing.push(t); if (traceRing.length > 50) traceRing.splice(0, traceRing.length - 50);
     if (t.platform) {
       const ph = platformHealth[t.platform] || (platformHealth[t.platform] = { okCount: 0, failCount: 0 });
@@ -509,6 +535,7 @@ function traceRecord(e) {
           ['平台：' + t.platform, '阶段：' + t.stage, '详情：' + (t.detail || '-'), '时间：' + t.at, '后台：' + SITE_BASE + '/admin'].join('\n'));
       }
     }
+    lastRequestAt = t.at; lastRequestStage = t.stage; persistTraceState();
     return t;
   } catch { return null; }
 }
@@ -566,7 +593,7 @@ async function runSelftest(onlyId) {
   const list = PLATFORMS.filter(p => p.id !== 'other' && (!onlyId || p.id === onlyId));
   const results = [];
   for (const p of list) results.push(await selftestOne(p));
-  return { at: new Date().toISOString(), build: 'ytfix127', results,
+  return { at: new Date().toISOString(), build: 'ytfix129', results,
     summary: { ok: results.filter(r => r.status === '正常').length, bad: results.filter(r => r.status === '异常').length, pending: results.filter(r => r.status === '待测').length } };
 }
 function recordIgProxyFail(stage, detail) {
@@ -1156,6 +1183,7 @@ async function initData() {
       if (raw) { const p = JSON.parse(raw); if (p && Array.isArray(p.cards)) data = p; }
       normalizeData();
       redisReady = true;
+      await loadTraceState();
       await backfillLedgerFromUsage();
       console.log('[data] redis loaded, cards=' + data.cards.length);
       return;
@@ -6325,6 +6353,7 @@ function igProxyUrl(v, a) {
   if (igProxyIdMem.size > 5000) igProxyIdMem.clear();
   igProxyIdMem.set(id, { payload, exp: Date.now() + 6 * 3600 * 1000 });
   if (USE_REDIS && redisReady) redisCmd(['SET', 'igproxy:' + id, payload, 'EX', String(6 * 3600)]).catch(() => {});
+  if (!a) { try { igPrepare(id, String(v)); } catch {} } // ytfix129 解析时后台预备,手机点菜单时多半已备好
   return SITE_BASE + '/api/ig-proxy/' + id + '.mp4';
 }
 async function igProxyResolveId(rawId) {
@@ -6337,6 +6366,114 @@ async function igProxyResolveId(rawId) {
     try { const raw = await redisCmd(['GET', 'igproxy:' + id]); if (raw) return parse(raw); } catch {}
   }
   return null;
+}
+
+
+// ytfix129: ig-proxy 首字节提速。旧直通路完整下载+探编码+可能转码后才发第一字节,
+// 上游慢/阶梯首试挂住时手机「获取媒体链接内容」~55s 请求超时。改:①解析下发时
+// 后台预备(下载+验完整+探编码+需转码先转好)按短ID缓存;②取流阶梯并行竞速+
+// 表头10s超时,不再串行等挂死的首试;③未预备好时流式直通(首块验ftyp即发头)
+// 边下边发边落缓存,完整性在收尾验(字节≠上游长度即断流,不让手机存残缺文件,
+// 缓存只收完整文件)。已验收线路不动。
+const igPrepCache = new Map(); // id -> {file,bytes,codec,exp,promise}
+let igPrepActive = 0;
+function igLadderHeaders() {
+  const cookie = igCookieMerged();
+  const ladder = [];
+  if (cookie) ladder.push({ 'User-Agent': IG_ANDROID_UA, 'Cookie': cookie });
+  ladder.push({ 'User-Agent': IG_ANDROID_UA });
+  ladder.push({ 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1', 'Referer': 'https://www.instagram.com/' });
+  return ladder;
+}
+// 并行竞速:任一阶梯先回 200 即胜出,其余中止;表头 10s 不回即弃该试。
+async function igFetchFast(url) {
+  const tries = igLadderHeaders().map(h => {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => { try { ctl.abort(); } catch {} }, 10000);
+    return { ctl, timer, promise: fetch(url, { headers: h, signal: ctl.signal }).then(r => {
+      clearTimeout(timer);
+      if (r.status !== 200 || !r.body) { try { r.body && r.body.cancel(); } catch {} throw new Error('HTTP ' + r.status); }
+      return { r, ctl };
+    }) };
+  });
+  try {
+    const winner = await Promise.any(tries.map(t => t.promise));
+    for (const t of tries) { clearTimeout(t.timer); if (t.ctl !== winner.ctl) { try { t.ctl.abort(); } catch {} } }
+    return winner.r;
+  } catch (e) {
+    const msgs = (e && e.errors ? e.errors : [e]).map(x => String((x && x.message) || x)).join('; ');
+    throw new Error('upstream all failed: ' + msgs.slice(0, 160));
+  }
+}
+function igProbeCodec(file) {
+  return new Promise(resolve => {
+    if (!FFMPEG_BIN) return resolve('');
+    let err = ''; const ff = spawn(FFMPEG_BIN, ['-hide_banner', '-i', file]);
+    const timer = setTimeout(() => { try { ff.kill('SIGKILL'); } catch {} resolve(''); }, 15000);
+    ff.stderr.on('data', d => { err += d.toString(); });
+    ff.on('error', () => { clearTimeout(timer); resolve(''); });
+    ff.on('close', () => { clearTimeout(timer); const m = err.match(/Video:\s*([a-z0-9]+)/i); resolve(m ? m[1].toLowerCase() : ''); });
+  });
+}
+async function igTranscodeH264(src, dst) {
+  await new Promise((resolve, reject) => {
+    const ff = spawn(FFMPEG_BIN, ['-hide_banner', '-loglevel', 'error', '-y', '-i', src, '-map', '0:v:0', '-map', '0:a?', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-movflags', '+faststart', dst]);
+    const timer = setTimeout(() => { try { ff.kill('SIGKILL'); } catch {} reject(new Error('transcode timeout')); }, 240000);
+    ff.on('error', e => { clearTimeout(timer); reject(e); });
+    ff.on('close', code => { clearTimeout(timer); code === 0 ? resolve() : reject(new Error('transcode exit ' + code)); });
+  });
+}
+// 后台预备:完整下载→验字节/ftyp→探编码→非h264/hevc转码→入缓存。失败静默
+// (手机请求时流式路兜底),不阻塞解析响应。
+function igPrepare(id, v) {
+  const hit = igPrepCache.get(id);
+  if (hit && hit.exp > Date.now()) return hit.promise;
+  if (igPrepActive >= 2) return Promise.resolve(null); // 并发上限,防预备挤占带宽
+  const os = require('os');
+  const entry = { file: '', bytes: 0, codec: '', exp: Date.now() + 6 * 3600 * 1000, promise: null };
+  entry.promise = (async () => {
+    igPrepActive++;
+    const tmp = path.join(os.tmpdir(), 'igprep-' + id + '-' + crypto.randomBytes(4).toString('hex') + '.mp4');
+    try {
+      const r = await igFetchFast(v);
+      const upLen = Number(r.headers.get('content-length')) || 0;
+      let bytes = 0; let head = Buffer.alloc(0);
+      const ws = fs.createWriteStream(tmp);
+      let stall = setTimeout(() => { try { r.body.cancel(); } catch {} }, 20000);
+      for await (const chunk of r.body) {
+        clearTimeout(stall); stall = setTimeout(() => { try { r.body.cancel(); } catch {} }, 20000);
+        bytes += chunk.length;
+        if (head.length < 16) head = Buffer.concat([head, Buffer.from(chunk)]).subarray(0, 16);
+        if (bytes > 400 * 1024 * 1024) throw new Error('prepare exceeds 400MB');
+        if (!ws.write(chunk)) await new Promise(res2 => ws.once('drain', res2));
+      }
+      clearTimeout(stall);
+      await new Promise((res2, rej) => ws.end(e => e ? rej(e) : res2()));
+      if (bytes <= 512) throw new Error('prepare too small: ' + bytes);
+      if (upLen && bytes !== upLen) throw new Error('prepare truncated: ' + bytes + '/' + upLen);
+      if (head.subarray(4, 8).toString('latin1') !== 'ftyp') throw new Error('prepare not mp4');
+      let serveFile = tmp;
+      const codec = await igProbeCodec(tmp);
+      entry.codec = codec || 'unknown';
+      lastIgProxyCodec = { at: new Date().toISOString(), codec: entry.codec };
+      if (codec && codec !== 'h264' && codec !== 'hevc' && FFMPEG_BIN) {
+        const tmp2 = tmp.replace(/\.mp4$/, '-h264.mp4');
+        await igTranscodeH264(tmp, tmp2);
+        const st = fs.statSync(tmp2);
+        if (st.size > 512) { serveFile = tmp2; bytes = st.size; fs.unlink(tmp, () => {}); }
+      }
+      entry.file = serveFile; entry.bytes = bytes;
+      // 清过期缓存文件
+      for (const [k, e2] of igPrepCache) if (e2.exp <= Date.now() && k !== id) { if (e2.file) fs.unlink(e2.file, () => {}); igPrepCache.delete(k); }
+      return entry;
+    } catch (e) {
+      fs.unlink(tmp, () => {});
+      if (igPrepCache.get(id) === entry) igPrepCache.delete(id);
+      return null;
+    } finally { igPrepActive--; }
+  })();
+  igPrepCache.set(id, entry);
+  return entry.promise;
 }
 
 // ig-file 短链存储（ytfix19）：内存 Map 兜底 + Redis 主存（服务重启不丢）
@@ -7592,9 +7729,13 @@ async function parseMedia(url, farmat) {
 }
 
 function readBody(req) {
-  return new Promise(r => { let b = ''; req.on('data', c => b += c); req.on('end', () => { try { r(JSON.parse(b || '{}')); } catch { r({}); } }); });
+  return new Promise(r => { let b = ''; let done = false; const fin = () => { if (done) return; done = true; try { r(JSON.parse(b || '{}')); } catch { r({}); } };
+    const timer = setTimeout(fin, 15000); // ytfix129 请求体挂住也不拖死接口
+    req.on('data', c => { b += c; if (b.length > 2 * 1024 * 1024) { clearTimeout(timer); fin(); } });
+    req.on('end', () => { clearTimeout(timer); fin(); });
+    req.on('error', () => { clearTimeout(timer); fin(); }); });
 }
-function json(res, code, obj) { res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(obj)); }
+function json(res, code, obj) { try { if (!res.headersSent) res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(obj)); } catch { try { res.destroy(); } catch {} } }
 const sessions = new Set();
 function isAdmin(req) { const t = (req.headers.cookie || '').match(/ms_admin=([a-f0-9]+)/); return t && sessions.has(t[1]); }
 
@@ -8657,7 +8798,12 @@ function handleBiliProxy(req, res, t) {
   async function* fetchChunks(url) {
     let start = 0, total = -1;
     for (;;) {
-      const r = await fetch(url, { headers: { ...fetchHeaders, 'Range': 'bytes=' + start + '-' + (start + CHUNK - 1) }, signal: ctl.signal });
+      const hCtl = new AbortController(); const hTimer = setTimeout(() => { try { hCtl.abort(); } catch {} }, 15000);
+      const onAbort = () => { try { hCtl.abort(); } catch {} };
+      if (ctl.signal.aborted) onAbort(); else ctl.signal.addEventListener('abort', onAbort, { once: true });
+      let r;
+      try { r = await fetch(url, { headers: { ...fetchHeaders, 'Range': 'bytes=' + start + '-' + (start + CHUNK - 1) }, signal: hCtl.signal }); }
+      finally { clearTimeout(hTimer); }
       if (r.status === 200 && start === 0 && r.body) { yield* Readable.fromWeb(r.body); return; }
       if (r.status === 416 && start > 0) return; // 已越过文件尾 = 正常结束（无总量信息时）
       if (r.status !== 206 || !r.body) throw new Error('fetch HTTP ' + r.status + ' @' + start);
@@ -8817,75 +8963,95 @@ function handleIgProxy(req, res, p) {
   // 字节直通,含音轨的渐进档声音原样保留)。上游取流走表头阶梯:带cookie安卓UA
   // →无cookie安卓UA→浏览器UA,任一 200 即直通;全挂记诊断回 502。
   if (!p.a) {
-    // ytfix124: 此前边下边吐+转发上游 Content-Length,Ok 在发头时计数——上游中途
-    // 断流时残缺 mp4 已发给手机,阶梯重试还会把第二份字节/502 文本拼在后面,
-    // 文件必坏、相册拒收,healthz 却显示 Ok。改:先完整落临时文件,验字节数与
-    // 上游长度一致、ftyp 盒存在,再带准确 Content-Length+Content-Disposition
-    // 下发(抖音直下同款形状);任一阶梯失败整份重来,不拼字节。合流路不动。
+    // ytfix129: 预备缓存命中直接发文件;未备好流式直通(首字节<5s),不再
+    // 完整下载+转码后才发头(手机~55s超时)。完整性:收尾验字节数,残缺断流。
     (async () => {
-      const ladder = [
-        fetchHeaders,
-        { 'User-Agent': IG_ANDROID_UA },
-        { 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1', 'Referer': 'https://www.instagram.com/' },
-      ];
-      const seen = new Set(); const tries = ladder.filter(h => { const k = JSON.stringify(h); if (seen.has(k)) return false; seen.add(k); return true; });
-      let lastErr = '';
-      for (const h of tries) {
-        const tmp = path.join(os.tmpdir(), 'ig-pass-' + process.pid + '-' + Date.now() + '-' + crypto.randomBytes(6).toString('hex') + '.mp4');
-        try {
-          const r = await fetch(p.v, { headers: h, signal: ctl.signal });
-          if (r.status !== 200 || !r.body) { lastErr = 'HTTP ' + r.status; try { await r.body?.cancel(); } catch {} continue; }
-          const upLen = Number(r.headers.get('content-length')) || 0;
-          let bytes = 0; let head = Buffer.alloc(0);
-          const counter = new Transform({ transform(chunk, enc, cb) { bytes += chunk.length; if (head.length < 16) head = Buffer.concat([head, chunk]).subarray(0, 16); if (bytes > 400 * 1024 * 1024) cb(new Error('passthrough exceeds 400MB')); else cb(null, chunk); } });
-          await pipeline(Readable.fromWeb(r.body), counter, fs.createWriteStream(tmp));
-          if (bytes <= 512) throw new Error('passthrough too small: ' + bytes);
-          if (upLen && bytes !== upLen) throw new Error('passthrough truncated: ' + bytes + '/' + upLen);
-          if (head.subarray(4, 8).toString('latin1') !== 'ftyp') throw new Error('passthrough not mp4 (no ftyp)');
-          // ytfix127: 相册拒收 VP9/AV1 等编码(通用报错)。下发前探编码,
-          // 非 h264/hevc 转 H.264+AAC faststart 再发;探不到不拦,原样下发。
-          let serveFile = tmp;
-          try {
-            const codec = await new Promise(resolve => {
-              if (!FFMPEG_BIN) return resolve('');
-              let err = ''; const ff = spawn(FFMPEG_BIN, ['-hide_banner', '-i', tmp]);
-              ff.stderr.on('data', d => { err += d.toString(); });
-              ff.on('error', () => resolve(''));
-              ff.on('close', () => { const m = err.match(/Video:\s*([a-z0-9]+)/i); resolve(m ? m[1].toLowerCase() : ''); });
-            });
-            lastIgProxyCodec = { at: new Date().toISOString(), codec: codec || 'unknown' };
-            if (codec && codec !== 'h264' && codec !== 'hevc') {
-              const tmp2 = tmp.replace(/\.mp4$/, '-h264.mp4');
-              await new Promise((resolve, reject) => {
-                const ff = spawn(FFMPEG_BIN, ['-hide_banner', '-loglevel', 'error', '-y', '-i', tmp, '-map', '0:v:0', '-map', '0:a?', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-movflags', '+faststart', tmp2]);
-                ff.on('error', reject);
-                ff.on('close', code => code === 0 ? resolve() : reject(new Error('transcode exit ' + code)));
-              });
-              const st = fs.statSync(tmp2);
-              if (st.size > 512) { serveFile = tmp2; bytes = st.size; }
-            }
-          } catch (e) { lastIgProxyCodec = { at: new Date().toISOString(), codec: 'probe/transcode-fail:' + emsg(e) }; }
-          lastIgProxyBytes = { at: new Date().toISOString(), bytes, upstreamLen: upLen || null, mode: serveFile === tmp ? 'passthrough' : 'passthrough-transcoded' };
-          if (lastIgVariant) lastIgVariant = { ...lastIgVariant, bytes }; // ytfix125 选档诊断补实际字节
-          const range = /^bytes=(\d+)-(\d*)$/.exec(String(req.headers.range || ''));
-          let start = 0, end = bytes - 1, status = 200;
-          if (range) { start = Math.min(Number(range[1]), bytes - 1); end = range[2] ? Math.min(Number(range[2]), bytes - 1) : bytes - 1; if (end >= start) status = 206; else { start = 0; end = bytes - 1; } }
-          const headers = { 'Content-Type': 'video/mp4', 'Content-Disposition': 'inline; filename="video.mp4"', 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-store', 'Content-Length': String(end - start + 1) };
-          if (status === 206) headers['Content-Range'] = 'bytes ' + start + '-' + end + '/' + bytes;
-          res.writeHead(status, headers);
-          await pipeline(fs.createReadStream(serveFile, { start, end }), res);
-          igProxyOkCount++;
-          clearTimeout(watchdog); finish();
-          fs.unlink(tmp, () => {}); if (serveFile !== tmp) fs.unlink(serveFile, () => {});
-          return;
-        } catch (e) {
-          fs.unlink(tmp, () => {});
-          if (done || res.headersSent) { try { res.destroy(); } catch {} return; }
-          lastErr = emsg(e);
+      const id = p._id || crypto.createHmac('sha256', proxySecret()).update('ig-proxy-id:' + JSON.stringify({ v: String(p.v), a: '' })).digest('hex').slice(0, 32);
+      const serveFile = async (file, bytes, mode) => {
+        const range = /^bytes=(\d+)-(\d*)$/.exec(String(req.headers.range || ''));
+        let start = 0, end = bytes - 1, status = 200;
+        if (range) { start = Math.min(Number(range[1]), bytes - 1); end = range[2] ? Math.min(Number(range[2]), bytes - 1) : bytes - 1; if (end >= start) status = 206; else { start = 0; end = bytes - 1; } }
+        const headers = { 'Content-Type': 'video/mp4', 'Content-Disposition': 'inline; filename="video.mp4"', 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-store', 'Content-Length': String(end - start + 1) };
+        if (status === 206) headers['Content-Range'] = 'bytes ' + start + '-' + end + '/' + bytes;
+        lastIgProxyBytes = { at: new Date().toISOString(), bytes, upstreamLen: bytes, mode };
+        res.writeHead(status, headers);
+        await pipeline(fs.createReadStream(file, { start, end }), res);
+        igProxyOkCount++;
+      };
+      // 预备已完成或 2 秒内能完成:发完整文件(编码已处理)
+      let entry = igPrepCache.get(id);
+      if (!entry || entry.exp <= Date.now() || !entry.file) { try { igPrepare(id, p.v); } catch {} entry = igPrepCache.get(id); }
+      if (entry && entry.promise) {
+        const ready = await Promise.race([entry.promise, new Promise(r => setTimeout(() => r(null), 2000))]);
+        if (ready && ready.file && fs.existsSync(ready.file)) {
+          await serveFile(ready.file, ready.bytes, 'prepared-cache');
+          clearTimeout(watchdog); finish(); return;
         }
       }
-      return fail('passthrough fetch failed: ' + lastErr);
-    })().catch(e => { try { fail('passthrough internal: ' + emsg(e)); } catch {} });
+      // 流式直通:并行竞速取流,首块验 ftyp 即发头,边下边发边落缓存
+      const r = await igFetchFast(p.v);
+      const upLen = Number(r.headers.get('content-length')) || 0;
+      const tmp = path.join(os.tmpdir(), 'ig-stream-' + process.pid + '-' + Date.now() + '-' + crypto.randomBytes(6).toString('hex') + '.mp4');
+      const ws = fs.createWriteStream(tmp);
+      let bytes = 0; let head = Buffer.alloc(0); let headerSent = false; let pending = [];
+      let stall = null;
+      const armStall = () => { clearTimeout(stall); stall = setTimeout(() => { try { r.body.cancel(); } catch {} }, 20000); };
+      try {
+        armStall();
+        for await (const chunk of r.body) {
+          armStall();
+          const buf = Buffer.from(chunk);
+          bytes += buf.length;
+          if (head.length < 16) head = Buffer.concat([head, buf]).subarray(0, 16);
+          if (bytes > 400 * 1024 * 1024) throw new Error('passthrough exceeds 400MB');
+          if (!headerSent) {
+            pending.push(buf); ws.write(buf);
+            if (head.length < 16) continue;
+            if (head.subarray(4, 8).toString('latin1') !== 'ftyp') throw new Error('passthrough not mp4 (no ftyp)');
+            const headers = { 'Content-Type': 'video/mp4', 'Content-Disposition': 'inline; filename="video.mp4"', 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-store' };
+            if (upLen) headers['Content-Length'] = String(upLen);
+            res.writeHead(200, headers); headerSent = true;
+            for (const pb of pending) { if (!res.write(pb)) await once(res, 'drain'); }
+            pending = [];
+            continue;
+          }
+          if (!res.write(buf)) await once(res, 'drain');
+          if (!ws.write(buf)) await new Promise(res2 => ws.once('drain', res2));
+        }
+        clearTimeout(stall);
+        await new Promise((res2, rej) => ws.end(e => e ? rej(e) : res2()));
+        if (bytes <= 512) throw new Error('passthrough too small: ' + bytes);
+        if (upLen && bytes !== upLen) throw new Error('passthrough truncated: ' + bytes + '/' + upLen);
+        if (!headerSent) throw new Error('passthrough empty');
+        res.end();
+        igProxyOkCount++;
+        lastIgProxyBytes = { at: new Date().toISOString(), bytes, upstreamLen: upLen || null, mode: 'passthrough-stream' };
+        if (lastIgVariant) lastIgVariant = { ...lastIgVariant, bytes };
+        // 完整文件入预备缓存;编码后台探/转,下次请求发处理好的
+        const e2 = { file: tmp, bytes, codec: '', exp: Date.now() + 6 * 3600 * 1000, promise: null };
+        e2.promise = Promise.resolve(e2);
+        igPrepCache.set(id, e2);
+        (async () => { try {
+          const codec = await igProbeCodec(tmp);
+          e2.codec = codec || 'unknown';
+          lastIgProxyCodec = { at: new Date().toISOString(), codec: e2.codec };
+          if (codec && codec !== 'h264' && codec !== 'hevc' && FFMPEG_BIN) {
+            const tmp2 = tmp.replace(/\.mp4$/, '-h264.mp4');
+            await igTranscodeH264(tmp, tmp2);
+            const st = fs.statSync(tmp2);
+            if (st.size > 512) { e2.file = tmp2; e2.bytes = st.size; fs.unlink(tmp, () => {}); }
+          }
+        } catch {} })();
+        clearTimeout(watchdog); finish();
+        return;
+      } catch (e) {
+        clearTimeout(stall);
+        try { ws.destroy(); } catch {}
+        fs.unlink(tmp, () => {});
+        if (headerSent || res.headersSent) { try { res.destroy(); } catch {} recordIgProxyFail('passthrough-stream', emsg(e)); clearTimeout(watchdog); finish(); return; }
+        throw e;
+      }
+    })().catch(e => { try { fail('passthrough fetch failed: ' + emsg(e)); } catch {} });
     return;
   }
   (async () => {
@@ -9203,6 +9369,10 @@ function apnsStartActivity(token) {
 
 const server = http.createServer(async (req, res) => {
   const u = new URL(req.url, 'http://x');
+  // ytfix129: 指令接口从第一字节起就是 JSON,冷启动/异常也不回 HTML 让指令字典转换报错
+  if (u.pathname === '/api/activate' || u.pathname === '/api/check' || u.pathname === '/api/parse' || u.pathname === '/api/comments') {
+    try { res.setHeader('Content-Type', 'application/json; charset=utf-8'); res.setHeader('Cache-Control', 'no-store'); } catch {}
+  }
   try {
     if (req.method === 'GET' && (u.pathname === '/assets/lu-sleep.jpg' || u.pathname === '/assets/lu-happy.jpg')) {
       const abuf = ASSET_FILES[u.pathname.slice('/assets/'.length)];
@@ -9211,7 +9381,7 @@ const server = http.createServer(async (req, res) => {
       return res.end(abuf);
     }
     if (req.method === 'GET' && u.pathname === '/admin') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(ADMIN_HTML); }
-    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix127', platformHealth, lastTraces: traceRing.slice(-10), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, lastIgProxyCodec, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
+    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix129', lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, lastIgProxyCodec, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
     if (req.method === 'GET' && u.pathname === '/') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(homePageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/platforms') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(platformsPageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/update') {
@@ -9244,7 +9414,7 @@ const server = http.createServer(async (req, res) => {
     // YouTube 分离流合流代理（同款：签名令牌即凭证，无需卡密）
     if (req.method === 'GET' && u.pathname === '/api/yt-proxy') return handleYtProxy(req, res, u.searchParams.get('t'));
     // Instagram DASH 分离流合流代理（同款：签名令牌即凭证，无需卡密）
-    if ((req.method === 'GET' || req.method === 'HEAD') && u.pathname.startsWith('/api/ig-proxy/')) { const p = await igProxyResolveId(u.pathname.slice('/api/ig-proxy/'.length)); if (!p) { recordIgProxyFail('bad-id', 'len=' + u.pathname.length); res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('gone'); } return handleIgProxy(req, res, p); }
+    if ((req.method === 'GET' || req.method === 'HEAD') && u.pathname.startsWith('/api/ig-proxy/')) { const p = await igProxyResolveId(u.pathname.slice('/api/ig-proxy/'.length)); if (!p) { recordIgProxyFail('bad-id', 'len=' + u.pathname.length); res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('gone'); } return handleIgProxy(req, res, { ...p, _id: u.pathname.slice('/api/ig-proxy/'.length).toLowerCase().replace(/\.mp4$/, '') }); }
     if ((req.method === 'GET' || req.method === 'HEAD') && u.pathname === '/api/ig-proxy') { const t = u.searchParams.get('t'); const p = igProxyVerify(t); if (!p) { console.log('[ig-proxy] verify failed len=' + String(t || '').length); recordIgProxyFail('verify', 'len=' + String(t || '').length); res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('forbidden'); } return handleIgProxy(req, res, p); }
     // IG 短链合流（ytfix19）：mint 时载荷已存，手机只带 16 位 id 来取，避开长 URL 发送被改坏
     if ((req.method === 'GET' || req.method === 'HEAD') && u.pathname === '/api/ig-file') { const p = await igFileResolve(u.searchParams.get('id')); if (!p) { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('gone'); } return handleIgProxy(req, res, p); }
@@ -9365,13 +9535,14 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && u.pathname === '/api/activate') {
+      touchRequest('activate');
       const b = await readBody(req); const card = findCard(b.card);
       const cIp = clientIpOf(req), cModel = typeof b.model === 'string' ? b.model : '', cOs = typeof b.os === 'string' ? b.os : '';
-      if (!card) return json(res, 404, { ok: false, error: '卡密不存在，请检查后重试' });
-      if (card.status === 'revoked') return json(res, 403, { ok: false, error: '该卡密已被作废，请联系卖家' });
+      if (!card) { traceRecord({ platform: 'shortcut', stage: 'activate', ok: false, detail: 'card-not-found' }); return json(res, 404, { ok: false, error: '卡密不存在，请检查后重试' }); }
+      if (card.status === 'revoked') { traceRecord({ platform: 'shortcut', stage: 'activate', ok: false, detail: 'revoked' }); return json(res, 403, { ok: false, error: '该卡密已被作废，请联系卖家' }); }
       // ytfix52：一卡一设备——设备号由 App 提供（稳定不变），服务器不再生成/轮换设备码
       const reqDeviceId = String(b.deviceId || '').trim().slice(0, 128);
-      if (!reqDeviceId) return json(res, 400, { ok: false, error: '设备信息不完整，请重新打开指令再试' });
+      if (!reqDeviceId) { traceRecord({ platform: 'shortcut', stage: 'activate', ok: false, detail: 'no-device' }); return json(res, 400, { ok: false, error: '设备信息不完整，请重新打开指令再试' }); }
       const firstActivation = !card.activatedAt;
       if (!card.activatedAt) {
         card.activatedAt = new Date().toISOString();
@@ -9383,20 +9554,23 @@ const server = http.createServer(async (req, res) => {
         card.deviceId = reqDeviceId;
         card.prevDeviceId = null; card.deviceRotatedAt = Date.now(); card.shareSuspect = false; card.lastCurrentIp = null;
       } else if (card.deviceId !== reqDeviceId && card.prevDeviceId !== reqDeviceId) {
+        traceRecord({ platform: 'shortcut', stage: 'activate', ok: false, detail: 'bound-other' });
         return json(res, 403, { ok: false, error: '这张卡已绑定其他设备，换设备请联系客服' });
       }
       touchCardMeta(card, { ip: cIp, model: cModel, os: cOs });
-      const v = validateCard(b, cIp); if (v.error) return json(res, v.code, { ok: false, error: v.error, expiresAt: v.expiresAt, daysLeft: v.daysLeft });
+      const v = validateCard(b, cIp); if (v.error) { traceRecord({ platform: 'shortcut', stage: 'activate', ok: false, detail: 'validate-fail' }); return json(res, v.code, { ok: false, error: v.error, expiresAt: v.expiresAt, daysLeft: v.daysLeft }); }
       saveData(data);
       recordUsage({ kind: 'activate', card: card.key, deviceId: card.deviceId, ok: true, ip: cIp, model: cModel, os: cOs });
+      traceRecord({ platform: 'shortcut', stage: 'activate', ok: true, detail: 'first=' + (firstActivation ? 1 : 0) });
       return json(res, 200, { ok: true, deviceId: card.deviceId, activatedAt: card.activatedAt, expiresAt: card.expiresAt, daysLeft: daysLeftOf(card), firstActivation: firstActivation ? 1 : 0, message: `激活成功，年卡剩余 ${daysLeftOf(card)} 天` });
     }
     if (req.method === 'POST' && u.pathname === '/api/check') {
+      touchRequest('check');
       const b = await readBody(req);
       const cIp = clientIpOf(req), cModel = typeof b.model === 'string' ? b.model : '', cOs = typeof b.os === 'string' ? b.os : '';
       const v = validateCard(b, cIp);
-      if (v.error) return json(res, v.code, { ok: false, error: v.error, daysLeft: v.daysLeft ?? null, expiresAt: v.expiresAt ?? null });
-      if (!v.card.activatedAt) return json(res, 403, { ok: false, error: '卡密尚未激活，请先激活' });
+      if (v.error) { traceRecord({ platform: 'shortcut', stage: 'check', ok: false, detail: 'validate-fail' }); return json(res, v.code, { ok: false, error: v.error, daysLeft: v.daysLeft ?? null, expiresAt: v.expiresAt ?? null }); }
+      if (!v.card.activatedAt) { traceRecord({ platform: 'shortcut', stage: 'check', ok: false, detail: 'not-activated' }); return json(res, 403, { ok: false, error: '卡密尚未激活，请先激活' }); }
       const out = { ok: true, expiresAt: v.card.expiresAt, daysLeft: daysLeftOf(v.card), latestVer: (data.appConfig && data.appConfig.latestVer) || 0, updateNote: '', updateUrl: mintUpdateUrl(req, v.card, b.deviceId), tier: normTier(v.card.tier), tierLabel: tierLabel(v.card.tier) };
       // ytfix52：设备码轮换退役——设备号由 App 稳定持有，服务器不再换码。
       // 仅保留旧授权文件时代的宽限码自愈：出示上一代设备码时回 newDeviceId=当前绑定码，存量买家平滑迁移。
@@ -9404,9 +9578,11 @@ const server = http.createServer(async (req, res) => {
       // ytfix54：updateUrl 已是签名更新链接（见 mintUpdateUrl），更新口令退役，不再下发 updateCode。
       touchCardMeta(v.card, { ip: cIp, model: cModel, os: cOs });
       recordUsage({ kind: 'check', card: v.card.key, deviceId: b.deviceId || v.card.deviceId, ok: true, ip: cIp, model: cModel, os: cOs });
+      traceRecord({ platform: 'shortcut', stage: 'check', ok: true });
       return json(res, 200, out);
     }
     if (req.method === 'POST' && u.pathname === '/api/parse') {
+      touchRequest('parse');
       const parseT0 = Date.now();
       const b = await readBody(req);
       const cIp = clientIpOf(req), cModel = typeof b.model === 'string' ? b.model : '', cOs = typeof b.os === 'string' ? b.os : '';
@@ -9416,18 +9592,18 @@ const server = http.createServer(async (req, res) => {
       const pCard = v.card ? v.card.key : String(b.card || '');
       const pDev = b.deviceId || (v.card && v.card.deviceId) || '';
       if (v.card) touchCardMeta(v.card, { ip: cIp, model: cModel, os: cOs });
-      if (v.error) { recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: false, ms: Date.now() - parseT0, error: v.error }); return json(res, v.code, { ok: false, error: v.error, daysLeft: v.daysLeft ?? null }); }
-      if (!v.card.activatedAt) { recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: false, ms: Date.now() - parseT0, error: '卡密尚未激活，请先激活' }); return json(res, 403, { ok: false, error: '卡密尚未激活，请先激活' }); }
-      if (!appGateOk(b)) { recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: false, ms: Date.now() - parseT0, error: 'appGate 验签未过' }); return json(res, 403, { ok: false, error: '请先安装 LU Moment 后再使用' }); }
+      if (v.error) { recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: false, ms: Date.now() - parseT0, error: v.error }); traceRecord({ platform: pPlat || 'shortcut', stage: 'parse-gate', ok: false, detail: 'validate-fail' }); return json(res, v.code, { ok: false, error: v.error, daysLeft: v.daysLeft ?? null });  }
+      if (!v.card.activatedAt) { recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: false, ms: Date.now() - parseT0, error: '卡密尚未激活，请先激活' }); traceRecord({ platform: pPlat || 'shortcut', stage: 'parse-gate', ok: false, detail: 'not-activated' }); return json(res, 403, { ok: false, error: '卡密尚未激活，请先激活' });  }
+      if (!appGateOk(b)) { recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: false, ms: Date.now() - parseT0, error: 'appGate 验签未过' }); traceRecord({ platform: pPlat || 'shortcut', stage: 'parse-gate', ok: false, detail: 'app-gate' }); return json(res, 403, { ok: false, error: '请先安装 LU Moment 后再使用' });  }
       // 档位拦截：小红书拒绝优先（与 parseMedia 内一致）；再按卡档位判平台归属，越界直接拒绝，不调用任何解析通道（不花钱）
       const purl = purl0;
-      if (/xiaohongshu\.com|xhslink\.com|xhslink\.cn|rednote\.com/i.test(purl)) { recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: 'xiaohongshu', ok: false, ms: Date.now() - parseT0, error: '暂不支持小红书链接' }); return json(res, 422, { ok: false, error: '暂不支持小红书链接' }); }
+      if (/xiaohongshu\.com|xhslink\.com|xhslink\.cn|rednote\.com/i.test(purl)) { recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: 'xiaohongshu', ok: false, ms: Date.now() - parseT0, error: '暂不支持小红书链接' }); traceRecord({ platform: pPlat || 'shortcut', stage: 'parse-gate', ok: false, detail: 'xhs-reject' }); return json(res, 422, { ok: false, error: '暂不支持小红书链接' });  }
       const ctier = normTier(v.card.tier), cchan = channelOfUrl(purl);
-      if (ctier === 'cn' && cchan === 'global') { recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: false, ms: Date.now() - parseT0, error: '该链接是海外平台，国内版不包含海外保存；升级通用版即可使用，可联系卖家补差价换卡' }); return json(res, 403, { ok: false, error: '该链接是海外平台，国内版不包含海外保存；升级通用版即可使用，可联系卖家补差价换卡' }); }
-      if (ctier === 'global' && cchan === 'cn') { recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: false, ms: Date.now() - parseT0, error: '该链接是国内平台，海外版不包含国内保存；升级通用版即可使用，可联系卖家补差价换卡' }); return json(res, 403, { ok: false, error: '该链接是国内平台，海外版不包含国内保存；升级通用版即可使用，可联系卖家补差价换卡' }); }
+      if (ctier === 'cn' && cchan === 'global') { recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: false, ms: Date.now() - parseT0, error: '该链接是海外平台，国内版不包含海外保存；升级通用版即可使用，可联系卖家补差价换卡' }); traceRecord({ platform: pPlat, stage: 'parse-gate', ok: false, detail: 'tier-cn' }); return json(res, 403, { ok: false, error: '该链接是海外平台，国内版不包含海外保存；升级通用版即可使用，可联系卖家补差价换卡' }); }
+      if (ctier === 'global' && cchan === 'cn') { recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: false, ms: Date.now() - parseT0, error: '该链接是国内平台，海外版不包含国内保存；升级通用版即可使用，可联系卖家补差价换卡' }); traceRecord({ platform: pPlat, stage: 'parse-gate', ok: false, detail: 'tier-global' }); return json(res, 403, { ok: false, error: '该链接是国内平台，海外版不包含国内保存；升级通用版即可使用，可联系卖家补差价换卡' }); }
       // 成本封顶（ytfix32）：每日请求上限（门禁后计数）；超限回风控口径，绝不提我方上限
       const capDaily = await capDailyCheck(v.card);
-      if (!capDaily.ok) { recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: false, ms: Date.now() - parseT0, error: CAP_DAILY_MSG }); ledgerEmit({ kind: 'parse', capOnly: 'daily', url: purl, card: pCard, platform: pPlat, tier: ctier, ok: false, ms: Date.now() - parseT0, calls: [] }); return json(res, 429, { ok: false, error: CAP_DAILY_MSG }); }
+      if (!capDaily.ok) { recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: false, ms: Date.now() - parseT0, error: CAP_DAILY_MSG }); ledgerEmit({ kind: 'parse', capOnly: 'daily', url: purl, card: pCard, platform: pPlat, tier: ctier, ok: false, ms: Date.now() - parseT0, calls: [] }); traceRecord({ platform: pPlat, stage: 'parse-gate', ok: false, detail: 'cap-daily' }); return json(res, 429, { ok: false, error: CAP_DAILY_MSG }); }
       const cap = await capBegin(v.card);
       const ledCtx = { calls: [], cacheHit: false, cap };
       try {
@@ -9938,6 +10114,12 @@ const server = http.createServer(async (req, res) => {
       if (u.pathname === '/api/admin/import') { data = b; normalizeData(); saveData(data); sessions.clear(); return json(res, 200, { ok: true }); }
     }
     return json(res, 404, { ok: false, error: 'not found' });
-  } catch (e) { return json(res, 500, { ok: false, error: String(e.message || e) }); }
+  } catch (e) {
+    if (u.pathname === '/api/activate' || u.pathname === '/api/check' || u.pathname === '/api/parse' || u.pathname === '/api/comments') {
+      try { traceRecord({ platform: 'shortcut', stage: u.pathname.slice(5), ok: false, detail: 'internal:' + String(e.message || e).slice(0, 120) }); } catch {}
+      return json(res, 500, { ok: false, error: '系统繁忙，请稍后重试' });
+    }
+    return json(res, 500, { ok: false, error: String(e.message || e) });
+  }
 });
 initData().finally(() => server.listen(PORT, () => console.log('listening on ' + PORT + ', store=' + (USE_REDIS && redisReady ? 'redis' : 'file'))));
