@@ -117,7 +117,7 @@ function parseUrlExpiry(rawUrl, nowSec) {
   try { u = new URL(rawUrl); } catch { return { exp: null, signed: false }; }
   // 本站代理令牌地址（/api/yt-proxy、/api/bili-proxy、/api/ig-proxy、/api/ig-file）：
   // 令牌签发后 2 小时有效，解析时刻即签发时刻
-  if (/\/(yt|bili|ig)-proxy$/.test(u.pathname) || /\/ig-file$/.test(u.pathname)) {
+  if (/\/(yt|bili|ig)-proxy(\/|$)/.test(u.pathname) || /\/ig-file$/.test(u.pathname)) {
     return { exp: nowSec + PARSE_CACHE_PROXY_TTL_SEC, signed: true };
   }
   const q = u.searchParams;
@@ -339,7 +339,11 @@ function imgProxyUrl(rawUrl, directFallback) {
 // douyinpic/快手 yximgs/B站 hdslb/皮皮虾 byteimg/公众号 qpic)。微博 sinaimg 无
 // Referer 必 403 回 HTML,直下会把错误页当图存,绝不入列;fbcdn/cdninstagram/twimg
 // 未实测裸下,不入列,失败仍占位。
-const IMG_DIRECT_OK = /(douyinpic|douyinvod|byteimg|pstatp|snssdk|tiktokcdn|hdslb|biliimg|yximgs|qpic)\./i;
+// ytfix122: cdninstagram/fbcdn 图片一并允许 .d 直下兜底——IG 图片帖真机失败时
+// 代理上游若被 IG CDN 拦(Render 机房 IP),回占位图必被指令判失败;302 让手机
+// 直下签名原图至少多一条路(视频直下失败不等于图片直下失败,签名图床通常裸下
+// 200)。评论附图不带 .d,不受影响。
+const IMG_DIRECT_OK = /(douyinpic|douyinvod|byteimg|pstatp|snssdk|tiktokcdn|hdslb|biliimg|yximgs|qpic|cdninstagram|fbcdn)\./i;
 function imgDirectOk(rawUrl) {
   try { return IMG_DIRECT_OK.test(new URL(String(rawUrl || '')).hostname); } catch { return false; }
 }
@@ -375,7 +379,7 @@ function rewriteImgProxyMedia(result) {
         let host = '';
         try { host = new URL(u).hostname; } catch { return u; }
         if (!/(^|\.)(cdninstagram\.com|fbcdn\.net)$/i.test(host)) return u;
-        return SITE_BASE + '/api/ig-proxy?t=' + igProxySign(u, '');
+        return igProxyUrl(u, ''); // ytfix122: 短ID+.mp4,弃长令牌
       };
       const outV = { ...m, url: wrapIg(m.url) };
       if (Array.isArray(m.variants)) outV.variants = m.variants.map(v => (v && typeof v === 'object') ? { ...v, url: wrapIg(v.url) } : v);
@@ -462,6 +466,15 @@ let imgProxyFailCount = 0;
 // 扩展名门拦下」与「代理根本没被请求」;验签失败此前静默回占位图不计数,一并记录。
 let imgProxyHitCount = 0;
 let imgProxyOkCount = 0;
+// ytfix122: ig-proxy 同款诊断挂 healthz(不含签名地址/令牌),区分验签失败/上游失败/已吐字节
+let igProxyHitCount = 0;
+let igProxyOkCount = 0;
+let igProxyFailCount = 0;
+let lastIgProxyFail = null;
+function recordIgProxyFail(stage, detail) {
+  igProxyFailCount++;
+  lastIgProxyFail = { at: new Date().toISOString(), stage: String(stage).slice(0, 40), detail: String(detail).slice(0, 200) };
+}
 function recordImgProxyFail(target, detail) {
   try {
     let host = '?'; try { host = new URL(target).hostname; } catch {}
@@ -507,7 +520,9 @@ async function handleImgProxy(req, res, uParam, sParam) {
   const rule = imgProxyRuleFor(target);
   // ytfix93: 不再按图床白名单拒发——签名/短 ID 才是门, 只有服务器签过/存过的地址能过,
   // 不是开放代理; 评论附图全走本站后, 白名单外图床(快手/YouTube 等)也不会被拒成文稿占位。
-  const proxyReferer = /tiktokcdn/i.test(target) ? 'https://www.tiktok.com/' : (rule && rule.referer) ? rule.referer : (/douyin|toutiao|byteimg|pstatp/i.test(target) ? 'https://www.douyin.com/' : /hdslb|bilibili/i.test(target) ? 'https://www.bilibili.com/' : /twimg/i.test(target) ? 'https://x.com/' : /kuaishou|kwai|yximgs/i.test(target) ? 'https://www.kuaishou.com/' : 'https://www.google.com/');
+  // ytfix122: IG/FB 图床 Referer 给 instagram.com(此前规则 referer 为空落到
+  // google.com,IG CDN 对异站 Referer 可能 403)。
+  const proxyReferer = /tiktokcdn/i.test(target) ? 'https://www.tiktok.com/' : (rule && rule.referer) ? rule.referer : (/cdninstagram|fbcdn/i.test(target) ? 'https://www.instagram.com/' : /douyin|toutiao|byteimg|pstatp/i.test(target) ? 'https://www.douyin.com/' : /hdslb|bilibili/i.test(target) ? 'https://www.bilibili.com/' : /twimg/i.test(target) ? 'https://x.com/' : /kuaishou|kwai|yximgs/i.test(target) ? 'https://www.kuaishou.com/' : 'https://www.google.com/');
   imgProxyHitCount++;
   // ytfix111: 带 .d 且图床手机可直下时,代理失败 302 回原图让手机直下(快捷指令
   // 获取 URL 内容跟随重定向);不带 .d(评论附图)或图床需 Referer(微博)仍回占位图。
@@ -531,6 +546,9 @@ async function handleImgProxy(req, res, uParam, sParam) {
     // ytfix110: 上游按请求头拦截时(抖音图床对机房IP/Referer敏感)换头重试再判失败——
     // 此前一次403就回68字节占位图,指令按<=512字节判失败(成功0失败1),且后台无记录。
     const headerVariants = [
+      // ytfix122: IG/FB 图床先走 IG 安卓 UA + IG Referer(与 ig-proxy 视频转发同款
+      // 阶梯),再落通用浏览器头。
+      ...(/cdninstagram|fbcdn/i.test(target) ? [{ 'User-Agent': IG_ANDROID_UA, 'Referer': 'https://www.instagram.com/', 'Accept': 'image/*,*/*;q=0.8' }] : []),
       { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36', 'Referer': proxyReferer, 'Accept': 'image/jpeg,image/png;q=0.9,image/webp;q=0.8,*/*;q=0.5' },
       { 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1', 'Accept': 'image/*,*/*;q=0.8' },
       { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36', 'Accept': '*/*' },
@@ -6150,6 +6168,32 @@ function igProxyVerify(t) {
   } catch { return null; }
 }
 
+// ytfix122: ig-proxy 下发改短 ID(与 ytfix113 img-proxy 同因):旧地址
+// /api/ig-proxy?t=<base64url长令牌>.<sig> 数百字符且大小写敏感,经指令文本/URL
+// 处理改坏即验签 403,指令在「获取媒体链接内容」步通用报错;且地址无 .mp4 后缀,
+// 过不了指令扩展名门。新地址 /api/ig-proxy/<32位小写hex>.mp4,载荷存内存+Redis
+// 6h,ID 大小写不敏感(入站先小写化)。旧 ?t= 地址仍兼容验签。
+const igProxyIdMem = new Map();
+function igProxyUrl(v, a) {
+  const payload = JSON.stringify({ v: String(v), a: String(a || '') });
+  const id = crypto.createHmac('sha256', proxySecret()).update('ig-proxy-id:' + payload).digest('hex').slice(0, 32);
+  if (igProxyIdMem.size > 5000) igProxyIdMem.clear();
+  igProxyIdMem.set(id, { payload, exp: Date.now() + 6 * 3600 * 1000 });
+  if (USE_REDIS && redisReady) redisCmd(['SET', 'igproxy:' + id, payload, 'EX', String(6 * 3600)]).catch(() => {});
+  return SITE_BASE + '/api/ig-proxy/' + id + '.mp4';
+}
+async function igProxyResolveId(rawId) {
+  const id = String(rawId || '').toLowerCase().replace(/\.mp4$/, '');
+  if (!/^[a-f0-9]{32}$/.test(id)) return null;
+  const parse = raw => { try { const p = JSON.parse(raw); if (p && typeof p.v === 'string' && /^https:\/\//i.test(p.v)) return { v: p.v, a: typeof p.a === 'string' ? p.a : '' }; } catch {} return null; };
+  const m = igProxyIdMem.get(id);
+  if (m && m.exp > Date.now()) { const p = parse(m.payload); if (p) return p; }
+  if (USE_REDIS && redisReady) {
+    try { const raw = await redisCmd(['GET', 'igproxy:' + id]); if (raw) return parse(raw); } catch {}
+  }
+  return null;
+}
+
 // ig-file 短链存储（ytfix19）：内存 Map 兜底 + Redis 主存（服务重启不丢）
 const igFileMem = new Map();
 async function igFileResolve(id) {
@@ -6481,7 +6525,7 @@ async function parseInstagramViaSession(url) {
     try {
       const vi = media.findIndex(m => m.type === 'video');
       if (vi >= 0) {
-        media[vi] = { ...media[vi], url: SITE_BASE + '/api/ig-proxy?t=' + igProxySign(dashPick.v, dashPick.a || '') };
+        media[vi] = { ...media[vi], url: igProxyUrl(dashPick.v, dashPick.a || '') };
         console.log('[ig-session] dash wins ' + dashPick.vw + 'x' + dashPick.vh + ' over progressive top area=' + progTop + ' — serving via ig-proxy (audio=' + (dashPick.a ? 'yes' : 'no') + ')');
       }
     } catch (e) { console.log('[ig-session] dash proxy setup failed: ' + (e && e.message ? e.message : String(e)).slice(0, 120)); }
@@ -7085,7 +7129,7 @@ function probeReferer(u) {
 async function verifyMedia(media) {
   const check = async (m) => {
     // 本站合流代理链接不能探测：一探就会白白启动一次 ffmpeg 合流，直接放行
-    if (m && typeof m.url === 'string' && (m.url.includes('/api/bili-proxy?') || m.url.includes('/api/ig-proxy?') || m.url.includes('/api/ig-file?') || m.url.includes('/api/img-proxy?'))) return true;
+    if (m && typeof m.url === 'string' && (m.url.includes('/api/bili-proxy?') || m.url.includes('/api/ig-proxy?') || m.url.includes('/api/ig-proxy/') || m.url.includes('/api/ig-file?') || m.url.includes('/api/img-proxy?'))) return true;
     try {
       const ctl = new AbortController();
       const to = setTimeout(() => ctl.abort(), 4000); // ytfix40: 探测超时 8s→4s，配合总时限
@@ -8515,7 +8559,7 @@ function handleBiliProxy(req, res, t) {
       return send502('spawn threw synchronously');
     }
     ff.stdout.on('data', chunk => {
-      if (!sent) { sent = true; res.writeHead(200, { 'Content-Type': 'video/mp4', 'Cache-Control': 'no-store' }); }
+      if (!sent) { sent = true; igProxyOkCount++; res.writeHead(200, { 'Content-Type': 'video/mp4', 'Cache-Control': 'no-store' }); }
       if (!res.write(chunk)) { ff.stdout.pause(); res.once('drain', () => { try { ff.stdout.resume(); } catch {} }); }
     });
     ff.stderr.on('data', d => { errBuf = (errBuf + d.toString()).slice(-2048); });
@@ -8560,6 +8604,7 @@ function handleBiliProxy(req, res, t) {
 // ② 音频轨可缺省（清单无音频轨时令牌 a 为空串）——此时单输入只合视频一条。
 let igRemuxActive = 0;
 function handleIgProxy(req, res, p) {
+  igProxyHitCount++;
   // 诊断版 502 与 bili-proxy 同格式：remux failed [<diag>] 且 <600 字
   let errBuf = '', spawnErr = '', exitInfo = '', timedOut = false, responded = false;
   const send502 = why => {
@@ -8573,11 +8618,12 @@ function handleIgProxy(req, res, p) {
     let body = 'remux failed [' + parts.join(' | ') + ']';
     if (body.length > 580) body = body.slice(0, 580);
     console.log('[ig-proxy] ' + body);
+    recordIgProxyFail('remux', body.slice(0, 200));
     if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
     try { res.end(body); } catch {}
   };
   if (!FFMPEG_BIN) return send502('no usable ffmpeg on this host');
-  if (igRemuxActive >= 3) { res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('busy, retry later'); }
+  if (igRemuxActive >= 3) { recordIgProxyFail('busy', 'concurrency>=3'); res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('busy, retry later'); }
   igRemuxActive++;
   const cookie = igCookieMerged();
   const os = require('os');
@@ -8619,6 +8665,40 @@ function handleIgProxy(req, res, p) {
       if (total >= 0 && start >= total) return;
       if (total < 0 && got < CHUNK) return; // 无总量信息：短块即最后一块
     }
+  }
+  // ytfix122: 无音频轨=单文件渐进档,不再过 ffmpeg 合流(少一个失败面,原文件
+  // 字节直通,含音轨的渐进档声音原样保留)。上游取流走表头阶梯:带cookie安卓UA
+  // →无cookie安卓UA→浏览器UA,任一 200 即直通;全挂记诊断回 502。
+  if (!p.a) {
+    (async () => {
+      const ladder = [
+        fetchHeaders,
+        { 'User-Agent': IG_ANDROID_UA },
+        { 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1', 'Referer': 'https://www.instagram.com/' },
+      ];
+      const seen = new Set(); const tries = ladder.filter(h => { const k = JSON.stringify(h); if (seen.has(k)) return false; seen.add(k); return true; });
+      let lastErr = '';
+      for (const h of tries) {
+        try {
+          const r = await fetch(p.v, { headers: h, signal: ctl.signal });
+          if (r.status !== 200 || !r.body) { lastErr = 'HTTP ' + r.status; try { await r.body?.cancel(); } catch {} continue; }
+          const len = r.headers.get('content-length');
+          res.writeHead(200, { 'Content-Type': 'video/mp4', 'Cache-Control': 'no-store', ...(len ? { 'Content-Length': len } : {}) });
+          igProxyOkCount++;
+          let bytes = 0;
+          for await (const c of Readable.fromWeb(r.body)) { bytes += c.length; if (!res.write(c)) await once(res, 'drain'); }
+          clearTimeout(watchdog); finish();
+          if (bytes === 0) recordIgProxyFail('passthrough-empty', 'upstream 200 but 0 bytes');
+          try { res.end(); } catch {}
+          return;
+        } catch (e) {
+          if (done) return;
+          lastErr = emsg(e);
+        }
+      }
+      return fail('passthrough fetch failed: ' + lastErr);
+    })().catch(e => { try { fail('passthrough internal: ' + emsg(e)); } catch {} });
+    return;
   }
   (async () => {
     // 第一步（仅有音频轨时）：音频完整下载到临时文件（与 bili-proxy 同款上限 80MB）
@@ -8943,7 +9023,7 @@ const server = http.createServer(async (req, res) => {
       return res.end(abuf);
     }
     if (req.method === 'GET' && u.pathname === '/admin') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(ADMIN_HTML); }
-    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix121', lastDouyinCoverUpgrade, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
+    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix122', lastDouyinCoverUpgrade, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
     if (req.method === 'GET' && u.pathname === '/') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(homePageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/platforms') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(platformsPageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/update') {
@@ -8976,7 +9056,8 @@ const server = http.createServer(async (req, res) => {
     // YouTube 分离流合流代理（同款：签名令牌即凭证，无需卡密）
     if (req.method === 'GET' && u.pathname === '/api/yt-proxy') return handleYtProxy(req, res, u.searchParams.get('t'));
     // Instagram DASH 分离流合流代理（同款：签名令牌即凭证，无需卡密）
-    if (req.method === 'GET' && u.pathname === '/api/ig-proxy') { const t = u.searchParams.get('t'); const p = igProxyVerify(t); if (!p) { console.log('[ig-proxy] verify failed len=' + String(t || '').length); res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('forbidden'); } return handleIgProxy(req, res, p); }
+    if (req.method === 'GET' && u.pathname.startsWith('/api/ig-proxy/')) { const p = await igProxyResolveId(u.pathname.slice('/api/ig-proxy/'.length)); if (!p) { recordIgProxyFail('bad-id', 'len=' + u.pathname.length); res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('gone'); } return handleIgProxy(req, res, p); }
+    if (req.method === 'GET' && u.pathname === '/api/ig-proxy') { const t = u.searchParams.get('t'); const p = igProxyVerify(t); if (!p) { console.log('[ig-proxy] verify failed len=' + String(t || '').length); recordIgProxyFail('verify', 'len=' + String(t || '').length); res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('forbidden'); } return handleIgProxy(req, res, p); }
     // IG 短链合流（ytfix19）：mint 时载荷已存，手机只带 16 位 id 来取，避开长 URL 发送被改坏
     if (req.method === 'GET' && u.pathname === '/api/ig-file') { const p = await igFileResolve(u.searchParams.get('id')); if (!p) { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('gone'); } return handleIgProxy(req, res, p); }
     // 图片防盗链代理（ytfix34）：签名即凭证，无需卡密；签名/白名单不过一律 404
@@ -9481,7 +9562,7 @@ const server = http.createServer(async (req, res) => {
       const igCdnOk = s => { try { const x = new URL(String(s || '')); return x.protocol === 'https:' && /(^|\.)(cdninstagram\.com|fbcdn\.net)$/.test(x.hostname); } catch { return false; } };
       if (!igCdnOk(b.v)) return json(res, 200, { ok: false, error: '视频地址不在 IG CDN 白名单' });
       if (b.a && !igCdnOk(b.a)) return json(res, 200, { ok: false, error: '音频地址不在 IG CDN 白名单' });
-      const url = SITE_BASE + '/api/ig-proxy?t=' + igProxySign(String(b.v), String(b.a || ''));
+      const url = igProxyUrl(String(b.v), String(b.a || ''));
       // 短链（ytfix19）：约 1400 字的令牌 URL 经手机「获取 URL 的内容」发送会被
       // 改坏——2026-12-08 实测同一令牌 VM 直请求 200 合流成功、手机请求 403。
       // 改为载荷存 Redis+内存双写，url 字段回短链 /api/ig-file?id=…（约 60 字）；
