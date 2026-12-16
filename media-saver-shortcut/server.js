@@ -480,7 +480,7 @@ let lastParseRewrite = null; // ytfix123 诊断:最近一次下发改写类型(�
 let igProxyOkCount = 0;
 let igProxyFailCount = 0;
 let lastIgProxyFail = null;
-let lastIgProxyBytes = null; // ytfix124 诊断:最近一次直通完整字节数/上游长度(不含地址)
+let lastIgProxyBytes = null; let lastIgProxyCodec = null; // ytfix124 诊断:最近一次直通完整字节数/上游长度(不含地址)
 let lastIgVariant = null; // ytfix125 诊断:最近一次 IG 选档 w/h/bitrate/bytes(不含地址)
 
 // ===== ytfix126: 一次定位诊断 + 平台健康自检(Jn 2026-12-17:不要反复真机测) =====
@@ -566,7 +566,7 @@ async function runSelftest(onlyId) {
   const list = PLATFORMS.filter(p => p.id !== 'other' && (!onlyId || p.id === onlyId));
   const results = [];
   for (const p of list) results.push(await selftestOne(p));
-  return { at: new Date().toISOString(), build: 'ytfix126', results,
+  return { at: new Date().toISOString(), build: 'ytfix127', results,
     summary: { ok: results.filter(r => r.status === '正常').length, bad: results.filter(r => r.status === '异常').length, pending: results.filter(r => r.status === '待测').length } };
 }
 function recordIgProxyFail(stage, detail) {
@@ -8751,7 +8751,7 @@ let igRemuxActive = 0;
 function handleIgProxy(req, res, p) {
   igProxyHitCount++;
   // ytfix124: HEAD 探活只回头,不取流不合流(此前 HEAD 落空回 404)。
-  if (req.method === 'HEAD') { res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Disposition': 'attachment; filename="video.mp4"', 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-store' }); return res.end(); }
+  if (req.method === 'HEAD') { res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Disposition': 'inline; filename="video.mp4"', 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-store' }); return res.end(); }
   // 诊断版 502 与 bili-proxy 同格式：remux failed [<diag>] 且 <600 字
   let errBuf = '', spawnErr = '', exitInfo = '', timedOut = false, responded = false;
   const send502 = why => {
@@ -8842,18 +8842,41 @@ function handleIgProxy(req, res, p) {
           if (bytes <= 512) throw new Error('passthrough too small: ' + bytes);
           if (upLen && bytes !== upLen) throw new Error('passthrough truncated: ' + bytes + '/' + upLen);
           if (head.subarray(4, 8).toString('latin1') !== 'ftyp') throw new Error('passthrough not mp4 (no ftyp)');
-          lastIgProxyBytes = { at: new Date().toISOString(), bytes, upstreamLen: upLen || null, mode: 'passthrough' };
+          // ytfix127: 相册拒收 VP9/AV1 等编码(通用报错)。下发前探编码,
+          // 非 h264/hevc 转 H.264+AAC faststart 再发;探不到不拦,原样下发。
+          let serveFile = tmp;
+          try {
+            const codec = await new Promise(resolve => {
+              if (!FFMPEG_BIN) return resolve('');
+              let err = ''; const ff = spawn(FFMPEG_BIN, ['-hide_banner', '-i', tmp]);
+              ff.stderr.on('data', d => { err += d.toString(); });
+              ff.on('error', () => resolve(''));
+              ff.on('close', () => { const m = err.match(/Video:\s*([a-z0-9]+)/i); resolve(m ? m[1].toLowerCase() : ''); });
+            });
+            lastIgProxyCodec = { at: new Date().toISOString(), codec: codec || 'unknown' };
+            if (codec && codec !== 'h264' && codec !== 'hevc') {
+              const tmp2 = tmp.replace(/\.mp4$/, '-h264.mp4');
+              await new Promise((resolve, reject) => {
+                const ff = spawn(FFMPEG_BIN, ['-hide_banner', '-loglevel', 'error', '-y', '-i', tmp, '-map', '0:v:0', '-map', '0:a?', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-movflags', '+faststart', tmp2]);
+                ff.on('error', reject);
+                ff.on('close', code => code === 0 ? resolve() : reject(new Error('transcode exit ' + code)));
+              });
+              const st = fs.statSync(tmp2);
+              if (st.size > 512) { serveFile = tmp2; bytes = st.size; }
+            }
+          } catch (e) { lastIgProxyCodec = { at: new Date().toISOString(), codec: 'probe/transcode-fail:' + emsg(e) }; }
+          lastIgProxyBytes = { at: new Date().toISOString(), bytes, upstreamLen: upLen || null, mode: serveFile === tmp ? 'passthrough' : 'passthrough-transcoded' };
           if (lastIgVariant) lastIgVariant = { ...lastIgVariant, bytes }; // ytfix125 选档诊断补实际字节
           const range = /^bytes=(\d+)-(\d*)$/.exec(String(req.headers.range || ''));
           let start = 0, end = bytes - 1, status = 200;
           if (range) { start = Math.min(Number(range[1]), bytes - 1); end = range[2] ? Math.min(Number(range[2]), bytes - 1) : bytes - 1; if (end >= start) status = 206; else { start = 0; end = bytes - 1; } }
-          const headers = { 'Content-Type': 'video/mp4', 'Content-Disposition': 'attachment; filename="video.mp4"', 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-store', 'Content-Length': String(end - start + 1) };
+          const headers = { 'Content-Type': 'video/mp4', 'Content-Disposition': 'inline; filename="video.mp4"', 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-store', 'Content-Length': String(end - start + 1) };
           if (status === 206) headers['Content-Range'] = 'bytes ' + start + '-' + end + '/' + bytes;
           res.writeHead(status, headers);
-          await pipeline(fs.createReadStream(tmp, { start, end }), res);
+          await pipeline(fs.createReadStream(serveFile, { start, end }), res);
           igProxyOkCount++;
           clearTimeout(watchdog); finish();
-          fs.unlink(tmp, () => {});
+          fs.unlink(tmp, () => {}); if (serveFile !== tmp) fs.unlink(serveFile, () => {});
           return;
         } catch (e) {
           fs.unlink(tmp, () => {});
@@ -9188,7 +9211,7 @@ const server = http.createServer(async (req, res) => {
       return res.end(abuf);
     }
     if (req.method === 'GET' && u.pathname === '/admin') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(ADMIN_HTML); }
-    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix126', platformHealth, lastTraces: traceRing.slice(-10), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
+    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix127', platformHealth, lastTraces: traceRing.slice(-10), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, lastIgProxyCodec, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
     if (req.method === 'GET' && u.pathname === '/') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(homePageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/platforms') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(platformsPageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/update') {
