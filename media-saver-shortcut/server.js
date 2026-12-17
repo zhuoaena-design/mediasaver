@@ -334,7 +334,7 @@ function imgProxyUrl(rawUrl, directFallback) {
   if (existing) return existing;
   const extM = String(rawUrl).match(/\.(jpe?g|png|webp|heic|heif|gif|avif)(?:[?#]|$)/i);
   // webp/heic/avif 代理端转 jpeg 下发,扩展名同步写 jpg,别让文件名与字节对不上。
-  const ext = extM ? ({ jpeg: 'jpg', webp: 'jpg', heic: 'jpg', heif: 'jpg', avif: 'jpg' }[extM[1].toLowerCase()] || extM[1].toLowerCase()) : 'jpg';
+  const ext = extM ? ({ jpeg: 'jpg', webp: 'png', heic: 'png', heif: 'png', avif: 'png' }[extM[1].toLowerCase()] || extM[1].toLowerCase()) : 'jpg'; // ytfix142 webp/heic/avif代理转PNG保像素,扩展名同步png;jpeg/png/gif原文件直存不转
   return SITE_BASE + '/api/img-proxy/' + imgProxyMintId(rawUrl) + (directFallback ? '.d' : '') + '.' + ext;
 }
 // ytfix111: 手机裸下实测 200 的图床才允许直下兜底(与上方白名单注释同批实测:抖音
@@ -441,27 +441,47 @@ function imgMagicFormat(buf) {
   if (/^ftyp(avif|avis)/.test(brand)) return 'avif';
   return '';
 }
-function transcodeImageToJpeg(buf) {
-  return new Promise(resolve => {
-    if (!FFMPEG_BIN || !buf || !buf.length) return resolve(null);
-    let done = false;
-    const finish = v => { if (!done) { done = true; resolve(v); } };
-    let ff;
-    try { ff = spawn(FFMPEG_BIN, ['-v', 'error', '-i', 'pipe:0', '-frames:v', '1', '-q:v', '2', '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1']); }
-    catch { return finish(null); }
-    const chunks = []; let total = 0;
-    const to = setTimeout(() => { try { ff.kill('SIGKILL'); } catch {} finish(null); }, 20000);
-    ff.stdout.on('data', d => { total += d.length; if (total > 30 * 1024 * 1024) { try { ff.kill('SIGKILL'); } catch {} finish(null); } else chunks.push(d); });
-    ff.stderr.on('data', () => {});
-    ff.on('error', () => { clearTimeout(to); finish(null); });
-    ff.on('close', code => {
-      clearTimeout(to);
-      const out = Buffer.concat(chunks);
-      finish(code === 0 && imgMagicFormat(out) === 'jpeg' ? out : null);
-    });
-    ff.stdin.on('error', () => {});
-    ff.stdin.end(buf);
+// ytfix142: Jn澄清"原图就行"——jpeg/png/gif原文件字节直存不转码(JPEG转PNG不会
+// 变清晰、只是变大,不是原图);只有相册存不了的webp/heic/avif(及视频封面抽帧)
+// 转PNG保像素不二次压缩。转换落盘+并发=1排队+成品磁盘缓存6h,内存只留上游
+// 缓冲(<=30MB既有上限),PNG成品流式下发不整文件进内存。ffmpeg已在服(封面/
+// IG/拼图同路),无新依赖(sharp未装,不引入)。
+let lastImgPng = null; // ytfix142诊断:最近一次转PNG fmt/字节/耗时/缓存命中,healthz可见
+let imgPngChain = Promise.resolve();
+function transcodeImageToPngFile(buf, fmt) {
+  if (!FFMPEG_BIN || !buf || !buf.length) return Promise.resolve(null);
+  const key = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 32);
+  const dst = '/tmp/lu-png-' + key + '.png';
+  const job = imgPngChain.then(async () => {
+    const t0 = Date.now();
+    try { const st = fs.statSync(dst); if (st.size > 512 && Date.now() - st.mtimeMs < 6 * 3600 * 1000) { lastImgPng = { at: new Date().toISOString(), fmt: fmt || '', inBytes: buf.length, outBytes: st.size, ms: Date.now() - t0, cache: 1 }; return { file: dst, size: st.size }; } } catch {}
+    const src = '/tmp/lu-png-in-' + key + '-' + process.pid;
+    const tmpOut = dst + '.tmp' + process.pid;
+    try {
+      fs.writeFileSync(src, buf);
+      await new Promise((resolve, reject) => {
+        let ff;
+        try { ff = spawn(FFMPEG_BIN, ['-v', 'error', '-y', '-threads', '1', '-i', src, '-frames:v', '1', '-compression_level', '4', '-f', 'image2', '-vcodec', 'png', tmpOut]); }
+        catch (e) { return reject(e); }
+        const to = setTimeout(() => { try { ff.kill('SIGKILL'); } catch {} reject(new Error('png timeout')); }, 60000);
+        ff.stderr.on('data', () => {});
+        ff.on('error', e => { clearTimeout(to); reject(e); });
+        ff.on('close', code => { clearTimeout(to); code === 0 ? resolve() : reject(new Error('png exit ' + code)); });
+      });
+      const fd = fs.openSync(tmpOut, 'r'); const head = Buffer.alloc(12); fs.readSync(fd, head, 0, 12, 0); fs.closeSync(fd);
+      if (imgMagicFormat(head) !== 'png') throw new Error('png magic mismatch');
+      fs.renameSync(tmpOut, dst);
+      const st = fs.statSync(dst);
+      lastImgPng = { at: new Date().toISOString(), fmt: fmt || '', inBytes: buf.length, outBytes: st.size, ms: Date.now() - t0, cache: 0 };
+      return { file: dst, size: st.size };
+    } catch (e) {
+      try { fs.unlinkSync(tmpOut); } catch {}
+      console.log('[img-proxy] png transcode FAIL fmt=' + fmt + ' ' + String((e && e.message) || e).slice(0, 80));
+      return null;
+    } finally { try { fs.unlinkSync(src); } catch {} }
   });
+  imgPngChain = job.catch(() => {});
+  return job;
 }
 // ytfix110: img-proxy 失败此前只进 Render 控制台日志,后台看不到,封面成功0失败1无法定位
 // (指令有效性门:下载<=512字节或扩展名不在白名单即失败,占位图68字节必触发)。
@@ -595,7 +615,7 @@ async function runSelftest(onlyId) {
   const list = PLATFORMS.filter(p => p.id !== 'other' && (!onlyId || p.id === onlyId));
   const results = [];
   for (const p of list) results.push(await selftestOne(p));
-  return { at: new Date().toISOString(), build: 'ytfix141', results,
+  return { at: new Date().toISOString(), build: 'ytfix142', results,
     summary: { ok: results.filter(r => r.status === '正常').length, bad: results.filter(r => r.status === '异常').length, pending: results.filter(r => r.status === '待测').length } };
 }
 function recordIgProxyFail(stage, detail) {
@@ -738,19 +758,24 @@ async function handleImgProxy(req, res, uParam, sParam) {
       bodyBuf = Buffer.concat(chunks);
     }
     const fmt = imgMagicFormat(bodyBuf);
-    if (!fmt) {
-      // ytfix119: 封面地址实际是视频文件(IG reel封面给mp4)时抽首帧转jpeg下发,
-      // 不再回68字节占位图让指令判成功0失败1。抽帧失败维持原失败路径。
-      const frame = await transcodeImageToJpeg(bodyBuf);
-      if (frame) { console.log('[img-proxy] video cover first-frame ' + bodyBuf.length + '->' + frame.length); bodyBuf = frame; ct = 'image/jpeg'; }
-      else { console.log('[img-proxy] upstream not image bytes ct=' + ct + ' len=' + bodyBuf.length); return failOut('not image bytes ct=' + ct + ' len=' + bodyBuf.length); }
-    }
-    if (fmt === 'webp' || fmt === 'heic' || fmt === 'avif') {
-      const jpg = await transcodeImageToJpeg(bodyBuf);
-      if (jpg) { console.log('[img-proxy] transcoded ' + fmt + '->jpeg ' + bodyBuf.length + '->' + jpg.length); bodyBuf = jpg; ct = 'image/jpeg'; }
-      else { console.log('[img-proxy] transcode FAIL fmt=' + fmt + ' ffmpeg=' + (FFMPEG_BIN ? 'yes' : 'none') + ', serving original'); recordImgProxyFail(target, 'transcode FAIL fmt=' + fmt + ' ffmpeg=' + (FFMPEG_BIN ? 'yes' : 'none')); }
+    // ytfix142: jpeg/png/gif原文件直存(字节不动);webp/heic/avif转PNG保像素;
+    // 视频封面抽首帧转PNG。转PNG成品落盘流式下发。
+    let pngOut = null;
+    if (!fmt || fmt === 'webp' || fmt === 'heic' || fmt === 'avif') {
+      pngOut = await transcodeImageToPngFile(bodyBuf, fmt || 'video-frame');
+      if (pngOut) { console.log('[img-proxy] transcoded ' + (fmt || 'video-frame') + '->png ' + bodyBuf.length + '->' + pngOut.size); ct = 'image/png'; }
+      else if (!fmt) { console.log('[img-proxy] upstream not image bytes ct=' + ct + ' len=' + bodyBuf.length); return failOut('not image bytes ct=' + ct + ' len=' + bodyBuf.length); }
+      else { console.log('[img-proxy] png transcode FAIL fmt=' + fmt + ' ffmpeg=' + (FFMPEG_BIN ? 'yes' : 'none') + ', serving original'); recordImgProxyFail(target, 'png transcode FAIL fmt=' + fmt + ' ffmpeg=' + (FFMPEG_BIN ? 'yes' : 'none')); ct = 'image/' + fmt; }
     } else {
       ct = 'image/' + (fmt === 'jpeg' ? 'jpeg' : fmt);
+    }
+    if (pngOut) {
+      let disp = 'image.png';
+      try { const base = decodeURIComponent(new URL(target).pathname.split('/').filter(Boolean).pop() || 'image'); disp = (base.replace(/\.[A-Za-z0-9]{2,5}$/, '').replace(/[^A-Za-z0-9._-]/g, '_') || 'image') + '.png'; } catch {}
+      imgProxyOkCount++;
+      res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'public, max-age=86400', 'Content-Length': pngOut.size, 'Content-Disposition': 'inline; filename="' + disp + '"' });
+      if (req.method === 'HEAD') return res.end();
+      return fs.createReadStream(pngOut.file).pipe(res);
     }
     const headers = { 'Content-Type': ct, 'Cache-Control': 'public, max-age=86400', 'Content-Length': bodyBuf.length };
     // ytfix37：补文件名+扩展名，快捷指令靠它给下载文件定型（代理地址本身无扩展名）。
@@ -2065,7 +2090,7 @@ async function ensurePreviewItem(result, rawUrl, platId) {
       }
       vids.sort((a, b) => ((a.w * a.h) || 9e12) - ((b.w * b.h) || 9e12));
       const pick = vids.find(v => Math.min(v.w, v.h) >= 360) || vids[0];
-      if (pick && FFMPEG_BIN) pv = { url: SITE_BASE + '/api/preview-grid/' + imgProxyMintId('previewgrid:' + pick.url) + '.jpg', type: 'image', role: 'preview', generated: 1 };
+      if (pick && FFMPEG_BIN) pv = { url: SITE_BASE + '/api/preview-grid/' + imgProxyMintId('previewgrid:' + pick.url) + '.png', type: 'image', role: 'preview', generated: 1 };
     }
     if (pv && !result.media.find(m => m.url === pv.url)) result = { ...result, media: [...result.media, pv] };
     lastPreview = { at: new Date().toISOString(), platform: platId, count: result.media.filter(m => m && m.role === 'preview').length, source: pv ? (pv.generated ? 'ffmpeg-tile' : 'share-page') : 'none', fetchStatus, htmlLen: diag.htmlLen || 0, hasKey: !!diag.hasKey, uriOnly: !!diag.uriOnly, candCount: diag.candCount || 0, btCount: diag.btCount || 0, jsonParsed: diag.jsonParsed || 0 };
@@ -2095,7 +2120,7 @@ function previewGridProbe(file) {
 }
 async function generatePreviewGridFile(videoUrl, id) {
   const src = '/tmp/lu-preview-' + id + '.mp4';
-  const dst = '/tmp/lu-preview-' + id + '.jpg';
+  const dst = '/tmp/lu-preview-' + id + '.png';
   const t0 = Date.now();
   try {
     const ctl = new AbortController();
@@ -2127,7 +2152,7 @@ async function generatePreviewGridFile(videoUrl, id) {
     await new Promise((resolve, reject) => {
       const ff = spawn(FFMPEG_BIN, ['-hide_banner', '-loglevel', 'error', '-y', '-threads', '1', '-i', src,
         '-vf', 'fps=' + fps + ',scale=' + cellW + ':-2,tile=5x5:margin=4:padding=4',
-        '-frames:v', '1', '-q:v', '3', dst]);
+        '-frames:v', '1', '-compression_level', '4', '-vcodec', 'png', dst]); // ytfix142 拼图PNG保像素
       const timer = setTimeout(() => { try { ff.kill('SIGKILL'); } catch {} reject(new Error('tile timeout')); }, 60000);
       ff.on('error', e => { clearTimeout(timer); reject(e); });
       ff.on('close', code => { clearTimeout(timer); code === 0 ? resolve() : reject(new Error('tile exit ' + code)); });
@@ -2145,12 +2170,12 @@ async function generatePreviewGridFile(videoUrl, id) {
   } finally { try { fs.unlinkSync(src); } catch {} }
 }
 async function handlePreviewGrid(req, res, rawId) {
-  const id = String(rawId || '').toLowerCase().replace(/\.jpg$/, '');
+  const id = String(rawId || '').toLowerCase().replace(/\.(jpg|png)$/, ''); // ytfix142 旧.jpg地址兼容,下发PNG
   if (!/^[a-f0-9]{32}$/.test(id)) { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('gone'); }
-  const dst = '/tmp/lu-preview-' + id + '.jpg';
+  const dst = '/tmp/lu-preview-' + id + '.png';
   const serve = () => {
     const st = fs.statSync(dst);
-    res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Content-Length': st.size, 'Cache-Control': 'public, max-age=3600', 'Content-Disposition': 'inline; filename="preview.jpg"' });
+    res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': st.size, 'Cache-Control': 'public, max-age=3600', 'Content-Disposition': 'inline; filename="preview.png"' });
     if (req.method === 'HEAD') return res.end();
     return fs.createReadStream(dst).pipe(res);
   };
@@ -9943,7 +9968,7 @@ const server = http.createServer(async (req, res) => {
       return res.end(abuf);
     }
     if (req.method === 'GET' && u.pathname === '/admin') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(ADMIN_HTML); }
-    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix141', lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, lastPreview, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, lastIgProxyCodec, lastIgUpstream, lastIgAudio, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
+    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix142', lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, lastPreview, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, lastIgProxyCodec, lastIgUpstream, lastIgAudio, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, lastImgPng, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
     if (req.method === 'GET' && u.pathname === '/') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(homePageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/platforms') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(platformsPageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/update') {
