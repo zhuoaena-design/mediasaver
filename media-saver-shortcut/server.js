@@ -109,7 +109,7 @@ function parseCacheKey(rawUrl, farmat, platId) {
   let f = String(farmat || '').toLowerCase().trim();
   if (platId === 'youtube') f = ['144', '240', '360', '480', '720', '1080', '1440', '2160', 'mp3'].includes(f) ? f : '1080';
   // ytfix125: IG 选档逻辑变更,只升 IG 缓存键版本作废旧小档结果,其它平台缓存不动
-  const cacheVer = (platId === 'instagram' ? 'v10' : 'v8') // ytfix143 IG轮播掉图结果作废 + (f === 'preview' ? 'pv3' : ''); // ytfix136 ytfix134无拼图结果曾按preview键缓存,升版作废
+  const cacheVer = (platId === 'instagram' ? 'v12' : platId === 'douyin' ? 'v9' : 'v8') + (f === 'preview' ? 'pv3' : ''); // ytfix144 douyin cache bump
   return 'mediasaver:parsecache:' + cacheVer + ':' + crypto.createHash('sha256').update(u + '|' + f).digest('hex');
 }
 
@@ -572,7 +572,7 @@ function mediaTraceSummary(media) {
   const rewrite = u.includes('/api/ig-proxy/') ? 'ig-proxy-short' : u.includes('/api/img-proxy/') ? 'img-proxy-short'
     : u.includes('/api/ig-file') ? 'ig-file' : u.includes('?t=') ? 'LONG-TOKEN' : 'direct';
   return { type: m.type || '', w: m.width || 0, h: m.height || 0, bitrate: m.bitrate || m.bandwidth || 0, rewrite,
-    count: (media || []).length, cover: (media || []).some(x => x && x.role === 'cover'), preview: (media || []).filter(x => x && x.role === 'preview').length };
+    types: (media || []).map(x => (x.type||'?') + (x.role ? ':' + x.role : '')).join(','), count: (media || []).length, cover: (media || []).some(x => x && x.role === 'cover'), preview: (media || []).filter(x => x && x.role === 'preview').length };
 }
 const SELFTEST_SAMPLES = {
   instagram: 'https://www.instagram.com/reel/DfEpTEyyB5z/',
@@ -620,7 +620,7 @@ async function runSelftest(onlyId) {
   const list = PLATFORMS.filter(p => p.id !== 'other' && (!onlyId || p.id === onlyId));
   const results = [];
   for (const p of list) results.push(await selftestOne(p));
-  return { at: new Date().toISOString(), build: 'ytfix143', results,
+  return { at: new Date().toISOString(), build: 'ytfix146', results,
     summary: { ok: results.filter(r => r.status === '正常').length, bad: results.filter(r => r.status === '异常').length, pending: results.filter(r => r.status === '待测').length } };
 }
 function recordIgProxyFail(stage, detail) {
@@ -1870,12 +1870,12 @@ function luStamp(d) {
 }
 function luFileName(text, platId) {
   let cn = (text && text.platformCn) || ((PLATFORMS.find(x => x.id === platId) || {}).name || '') || '帖子'; cn = cn.replace(/（[^）]*）/g, '').trim(); if (cn === 'Bilibili') cn = 'B站';
-  let title = String((text && text.title) || '').replace(/[\/\\:*?"<>|\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+  let title = String((text && (text.title || String(text.body || '').split(/\r?\n/)[0] || text.author)) || '').replace(/[\/\\:*?"<>|\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
   title = Array.from(title).slice(0, 40).join('').trim();
   return 'LU' + cn + (title ? '-' + title : '') + LU_SIG + '-' + luStamp();
 }
 function luMemoText(text, url) {
-  if (!text) return '';
+  if (!text || (!text.title && !text.body && !text.author)) return ''; // ytfix145 全空不下发空备忘录
   const cn = text.platformCn || '';
   const lines = ['【' + cn + '】' + (text.title || '')];
   if (text.author) lines.push('作者：' + text.author);
@@ -2244,7 +2244,7 @@ function coverCandsFrom(node, bonus, weight) {
   if (Array.isArray(node)) { for (const e of node) out.push(...coverCandsFrom(e, bonus, weight)); return out; }
   if (typeof node === 'object') {
     if (node.img_x_len != null || node.img_y_len != null || node.img_num != null) return out; // ytfix103 雪碧图条目
-    const w = Number(node.width) || 0, h = Number(node.height) || 0;
+    const w = Number(node.width || node.config_width || node.original_width) || 0, h = Number(node.height || node.config_height || node.original_height) || 0; // ytfix146 display_resources用config_*
     if (Array.isArray(node.url_list)) for (const e of node.url_list) {
       if (typeof e === 'string') out.push({ url: e, width: w, height: h, bonus, weight });
       else if (e && typeof e.url === 'string') out.push({ url: e.url, width: Number(e.width) || w, height: Number(e.height) || h, bonus, weight });
@@ -2300,6 +2300,26 @@ async function upgradeCoverInResult(result) {
   try {
     if (!result || !Array.isArray(result.media)) return result;
     result.media = result.media.filter(x => !(x && x.role === 'cover' && isSpriteGridUrl(x.url))); // ytfix103 旧缓存里的雪碧图封面直接剔除
+    // ytfix146: IG正文图升档——选中档URL带_s/_p尺寸token且宽<1440时,试
+    // coverUpgradeCands的去尺寸档候选,探活字节更大才替换(签名失效403自动保留
+    // 原档)。每图至多2次Range探活,结果memo;只动cdninstagram/fbcdn图。
+    for (let i = 0; i < result.media.length; i++) {
+      const m = result.media[i];
+      if (!m || m.type !== 'image' || typeof m.url !== 'string' || !/(cdninstagram\.com|fbcdn\.net)/i.test(m.url)) continue;
+      if (!/[_](?:s|p)\d{3,4}x\d{3,4}/i.test(m.url)) continue;
+      if (coverUpgradeMemo.has(m.url)) { const v = coverUpgradeMemo.get(m.url); if (v && v !== m.url) result.media[i] = { ...m, url: v }; continue; }
+      const cands = coverUpgradeCands(m.url);
+      if (!cands.length) continue;
+      const curSize = await probeImageSize(m.url);
+      let swapped = '';
+      for (const cand of cands) {
+        const sz = await probeImageSize(cand);
+        if (sz > 1 && curSize > 1 && sz > curSize) { swapped = cand; break; }
+      }
+      if (coverUpgradeMemo.size > 1000) coverUpgradeMemo.clear();
+      coverUpgradeMemo.set(m.url, swapped || m.url);
+      if (swapped) { result.media[i] = { ...m, url: swapped }; console.log('[parse] ig image upgraded', m.url.slice(0, 60), '->', swapped.slice(0, 60)); }
+    }
     let coverIdxs = result.media.map((x, i) => (x && x.role === 'cover' && typeof x.url === 'string') ? i : -1).filter(i => i >= 0);
     if (!coverIdxs.length) {
       // ytfix106: 无cover项时指令保存封面必失败(成功0失败1)——用正文最佳图补一条cover(与图文帖封面=首图行为一致)
@@ -2388,12 +2408,14 @@ function collectMedia(node, out) {
       if (Array.isArray(vl.arr) && vl.arr.length) {
         // ytfix125: video_versions 走 IG 选档(面积→码率→type,剔音频型),其余版本表不变
         const igBest = (vl.kind === 'video' && vl.arr === node.video_versions) ? igPickVideoVersion(vl.arr, 'collectMedia') : null;
+        const dimOf = c => { const w = Number(c.width || c.config_width || c.original_width) || 0, h = Number(c.height || c.config_height || c.original_height) || 0; return (w && h) ? w * h : coverEstArea(c.url || c.src, w, h); }; // ytfix146
         const sorted = igBest ? [igBest] : vl.arr.filter(c => c && typeof (c.url || c.src) === 'string')
-          .sort((a, b) => (((Number(b.width) || 0) * (Number(b.height) || 0)) || coverEstArea(b.url || b.src, b.width, b.height)) - (((Number(a.width) || 0) * (Number(a.height) || 0)) || coverEstArea(a.url || a.src, a.width, a.height)));
+          .sort((a, b) => dimOf(b) - dimOf(a));
         if (sorted.length && !isPlaceholderImg(sorted[0].url || sorted[0].src)) {
           const it = { url: sorted[0].url || sorted[0].src, type: vl.kind };
-          if (Number(sorted[0].width)) it.width = Number(sorted[0].width);
-          if (Number(sorted[0].height)) it.height = Number(sorted[0].height);
+          const sw = Number(sorted[0].width || sorted[0].config_width || sorted[0].original_width) || 0, sh = Number(sorted[0].height || sorted[0].config_height || sorted[0].original_height) || 0; // ytfix146
+          if (sw) it.width = sw;
+          if (sh) it.height = sh;
           out.push(it);
         }
       }
@@ -3099,7 +3121,21 @@ async function parseViaSaver(url, farmat) {
     if (!prev) byUrl.set(m.url, m);
     else { for (const k of ['width', 'height', 'size', 'quality']) if (!prev[k] && m[k]) prev[k] = m[k]; }
   }
-  const media = [...byUrl.values()];
+  let media = [...byUrl.values()];
+  // ytfix146: Saver IG同图多档(medias含多尺寸+download_url低档)按pathname分组
+  // 只留面积最大一档,避免低档排队首被保存/同图重复下发。不同图pathname不同,不误杀轮播。
+  if (/instagram\.com/i.test(url)) {
+    const groups = new Map();
+    for (const m of media) {
+      if (m.type !== 'image') continue;
+      let key = m.url; try { const u = new URL(m.url); key = u.hostname + u.pathname; } catch {}
+      const area = (Number(m.width) || 0) * (Number(m.height) || 0) || (() => { const mm = String(m.url).match(/[_](?:s|p)(\d{3,4})x(\d{3,4})/i); return mm ? (+mm[1]) * (+mm[2]) : 0; })();
+      const prev = groups.get(key);
+      if (!prev || area > prev.area) groups.set(key, { m, area });
+    }
+    const keep = new Set([...groups.values()].map(g => g.m));
+    media = media.filter(m => m.type !== 'image' || keep.has(m));
+  }
   // TikTok 图文帖（2026-12-07 扩容）：付费通道对图文帖的返回形态不稳（medias 可能漏图或只给
   // 视频式条目）。载荷里若带 aweme 同系的 image_post_info，按备用通道同一规则逐张补齐原图。
   if (/tiktok\.com/i.test(url)) {
@@ -3313,10 +3349,16 @@ async function ytBestCover(vid){
 }
 function makeText(parts, url) {
   if (!parts) return null;
-  const title = capStr(toPlain(parts.title), 500);
+  let title = capStr(toPlain(parts.title), 500);
   const body = capStr(parts.bodyIsHtml ? htmlToText(parts.body) : toPlain(parts.body), 50000);
-  if (!title && !body) return null;
-  return { title, body, author: capStr(toPlain(parts.author), 200), url: String(url || ''), platform: platformOf(url).id, platformCn: platformOf(url).name };
+  const author = capStr(toPlain(parts.author), 200);
+  // ytfix145: IG 等平台只有 caption 进 body、title 恒空——指令文件名读 text.title,
+  // 恒空就落「未命名帖子」。标题回退正文首行,再回退作者;只有作者也保留 text
+  // (platformCn 随之一起下发,不再整块为 null 丢平台名)。
+  if (!title && body) title = capStr(body.split(/\r?\n/)[0].trim(), 500);
+  if (!title && author) title = author;
+  if (!title && !body && !author) return null;
+  return { title, body, author, url: String(url || ''), platform: platformOf(url).id, platformCn: platformOf(url).name };
 }
 
 // 在详情数据里按候选字段名找第一个非空字符串（复用 deepFind 的递归查找）
@@ -4266,6 +4308,24 @@ function extractDouyin(data) {
         }
       }
     }
+  }
+  // ytfix144: 图文帖图片可能只在 image_post_info.images,aw.images 为空——此前只取
+  // ipiFirst 作封面,正文图永不下发,media=封面+音乐,指令保存图片过滤 role!=cover
+  // 后为空,提示没有这类内容且零下载(imgProxy 计数不动实证)。补取 ipi 全部正文图。
+  const ipiImgs = aw.image_post_info && Array.isArray(aw.image_post_info.images) ? aw.image_post_info.images : [];
+  if (ipiImgs.length) {
+    const keyOf = (u) => { try { return new URL(u).pathname.replace(/~[^/]*$/, '').replace(/\.(jpe?g|png|webp|heic|avif)$/i, ''); } catch { return u; } };
+    const have = new Set(out.filter(x => x.type === 'image' && x.role !== 'cover').map(x => keyOf(x.url)));
+    for (const im of ipiImgs) {
+      const u = pickBestCover([...coverCandsFrom(im && im.origin_image, 10), ...coverCandsFrom(im && im.display_image), ...coverCandsFrom(im)]) || (im && im.url_list && im.url_list[0]);
+      if (u && !have.has(keyOf(u))) { have.add(keyOf(u)); out.push({ url: u, type: 'image' }); }
+    }
+  }
+  // ytfix144 兜底:无视频、无正文图、只有封面时(未知图文形态),封面复制一份作正文图,
+  // 保存图片/一键全存才有内容;视频帖不触发,保存封面仍走 role=cover 那份。
+  if (!out.some(x => x.type === 'video') && !out.some(x => x.type === 'image' && x.role !== 'cover')) {
+    const cov = out.find(x => x.type === 'image' && x.role === 'cover');
+    if (cov) out.push({ url: cov.url, type: 'image' });
   }
   // 作品原声 BGM（2026-12-07 扩容）：aweme 详情自带 music.play_url（原声/配乐的音频地址），
   // 与已收条目不同址时追加一条 audio——指令的音频模式会把它和视频提取音一并存下（已知且接受的副作用）。
@@ -6358,11 +6418,43 @@ async function parseTikTokViaTikHub(url) {
 }
 
 // ---- Instagram（备用）：v2 fetch_post_info 取 media info（video_versions 按面积选最大档，冲 1080p）----
+// ytfix146: IG图片选最高档。旧igBestImageUrl只认width*height:display_resources
+// 用config_width、部分口味候选无尺寸字段,全档同分保留原序,display_url中档
+// (真机990x700)压过image_versions2大档;pickBestCover对未知尺寸给1.2e6默认
+// 估算,同样压过已知1080档。新口径:尺寸字段(width/config_*/original_*)→
+// URL档位(stp的_s1080x1080/_p1080x1350/c0.x.y.z裁切框)→面积→宽→体积;
+// 裁切档(_p/c0.)降权,同面积优先完整图;全无尺寸才保留原序首条。
+function igImgDims(c) {
+  if (!c || typeof c !== 'object') return { w: 0, h: 0 };
+  return { w: Number(c.width || c.config_width || c.original_width || c.w) || 0, h: Number(c.height || c.config_height || c.original_height || c.h) || 0 };
+}
+function igImgUrlDims(u) {
+  const x = String(u || '');
+  let m = x.match(/[_](?:s|p)(\d{3,4})x(\d{3,4})(?=[_&]|$)/i) || x.match(/stp=[^&]*?(\d{3,4})x(\d{3,4})/i);
+  if (m) return { w: +m[1], h: +m[2] };
+  m = x.match(/c[\d.]+\.(\d{3,4})\.(\d{3,4})a?[_/]/i);
+  if (m) return { w: +m[1], h: +m[2] };
+  return { w: 0, h: 0 };
+}
+function igPickImageCand(cands) {
+  const list = (Array.isArray(cands) ? cands : []).filter(c => c && typeof (c.url || c.src) === 'string' && /^https?:\/\//i.test(c.url || c.src) && !isPlaceholderImg(c.url || c.src));
+  if (!list.length) return null;
+  const score = c => {
+    const d = igImgDims(c); const ud = (d.w && d.h) ? d : igImgUrlDims(c.url || c.src);
+    let area = ud.w * ud.h;
+    if (/[_]p\d{3,4}x\d{3,4}|\/c[\d.]+\./i.test(String(c.url || c.src))) area *= 0.8; // 裁切/补边档
+    return [area, ud.w, Number(c.size || c.filesize || c.file_size || c.content_length) || 0];
+  };
+  const sorted = list.map((c, i) => ({ c, i, sc: score(c) })).sort((a, b) => {
+    for (let k = 0; k < 3; k++) if (b.sc[k] !== a.sc[k]) return b.sc[k] - a.sc[k];
+    return a.i - b.i;
+  });
+  const best = sorted[0].c; const d = igImgDims(best); const ud = (d.w && d.h) ? d : igImgUrlDims(best.url || best.src);
+  return { url: best.url || best.src, width: ud.w, height: ud.h, candCount: list.length };
+}
 function igBestImageUrl(cands) {
-  if (!Array.isArray(cands)) return '';
-  const s = cands.filter(c => c && typeof (c.url || c.src) === 'string')
-    .sort((a, b) => (Number(b.width) || 0) * (Number(b.height) || 0) - (Number(a.width) || 0) * (Number(a.height) || 0));
-  return s.length ? (s[0].url || s[0].src) : '';
+  const b = igPickImageCand(cands);
+  return b ? b.url : '';
 }
 
 // ytfix125: IG video_versions 选档。旧版只按 width*height 排序:载荷缺尺寸(或尺寸
@@ -6451,19 +6543,23 @@ function extractIgNode(node, out, st) {
   // GraphQL 形态（shortcode_media）：display_url / video_url / 轮播子节点
   if (typeof node.display_url === 'string' || typeof node.video_url === 'string') {
     // ytfix100: display_url常是中档,display_resources/image_versions2里可能有更大档,一并评分取最大
-    const dispBest = pickBestCover([
-      ...coverCandsFrom(node.display_url),
-      ...(Array.isArray(node.display_resources) ? node.display_resources.flatMap(t => coverCandsFrom(t)) : []),
-      ...(node.image_versions2 && Array.isArray(node.image_versions2.candidates) ? node.image_versions2.candidates.flatMap(t => coverCandsFrom(t)) : []),
-      ...coverCandsFrom(node.thumbnail_src),
+    // ytfix146: IG专用选档(见igPickImageCand),不再用pickBestCover的未知尺寸默认估算
+    const dispPick = igPickImageCand([
+      ...(typeof node.display_url === 'string' ? [{ url: node.display_url, ...igImgDims(node.dimensions || {}) }] : []),
+      ...(Array.isArray(node.display_resources) ? node.display_resources : []),
+      ...((node.image_versions2 && Array.isArray(node.image_versions2.candidates)) ? node.image_versions2.candidates : []),
+      ...((node.image_versions && Array.isArray(node.image_versions.candidates)) ? node.image_versions.candidates : []),
+      ...(typeof node.thumbnail_src === 'string' ? [{ url: node.thumbnail_src }] : []),
     ]);
+    const dispBest = dispPick ? dispPick.url : '';
+    if (dispPick) { try { traceRecord({ platform: 'instagram', stage: 'ig-image', ok: true, w: dispPick.width, h: dispPick.height, detail: 'cands=' + dispPick.candCount + ' pick=' + dispPick.width + 'x' + dispPick.height }); } catch {} }
     if (node.is_video && typeof node.video_url === 'string' && /^https?:\/\//i.test(node.video_url)) {
       out.push({ url: node.video_url, type: 'video' });
       if (dispBest) {
-        if (!st.coverUsed) { out.push({ url: dispBest, type: 'image', role: 'cover' }); st.coverUsed = true; }
-        else out.push({ url: dispBest, type: 'image' });
+        if (!st.coverUsed) { out.push({ url: dispBest, type: 'image', role: 'cover', width: dispPick.width, height: dispPick.height }); st.coverUsed = true; }
+        else out.push({ url: dispBest, type: 'image', width: dispPick.width, height: dispPick.height });
       }
-    } else if (dispBest) out.push({ url: dispBest, type: 'image' });
+    } else if (dispBest) out.push({ url: dispBest, type: 'image', width: dispPick.width, height: dispPick.height });
     const edges = node.edge_sidecar_to_children && Array.isArray(node.edge_sidecar_to_children.edges) ? node.edge_sidecar_to_children.edges : [];
     for (const e of edges) extractIgNode(e && e.node, out, st);
     return;
@@ -6472,17 +6568,17 @@ function extractIgNode(node, out, st) {
   if (Array.isArray(node.carousel_media) && node.carousel_media.length) { node.carousel_media.forEach(ch => extractIgNode(ch, out, st)); return; }
   const vv = Array.isArray(node.video_versions) ? node.video_versions : [];
   const vbest = igPickVideoVersion(vv, 'video_versions'); // ytfix125 面积→码率→type 选档
-  const ibest = igBestImageUrl(node.image_versions2 && node.image_versions2.candidates);
+  const ipick = igPickImageCand([...((node.image_versions2 && node.image_versions2.candidates) || []), ...((node.image_versions && node.image_versions.candidates) || [])]); const ibest = ipick ? ipick.url : ''; // ytfix146
   if (vbest) {
     const vit = { url: vbest.url || vbest.src, type: 'video' };
     if (Number(vbest.width)) vit.width = Number(vbest.width);
     if (Number(vbest.height)) vit.height = Number(vbest.height);
     out.push(vit);
     if (ibest) {
-      if (!st.coverUsed) { out.push({ url: ibest, type: 'image', role: 'cover' }); st.coverUsed = true; }
-      else out.push({ url: ibest, type: 'image' });
+      if (!st.coverUsed) { out.push({ url: ibest, type: 'image', role: 'cover', width: ipick.width, height: ipick.height }); st.coverUsed = true; }
+      else out.push({ url: ibest, type: 'image', width: ipick.width, height: ipick.height });
     }
-  } else if (ibest) out.push({ url: ibest, type: 'image' });
+  } else if (ibest) { out.push({ url: ibest, type: 'image', width: ipick.width, height: ipick.height }); try { traceRecord({ platform: 'instagram', stage: 'ig-image', ok: true, w: ipick.width, h: ipick.height, detail: 'cands=' + ipick.candCount + ' pick=' + ipick.width + 'x' + ipick.height }); } catch {} }
 }
 // 快拍/精选载荷里的 story 条目收集：自带 video_versions 或 image_versions2 的对象即一条
 function igStoryItems(data) {
@@ -7423,6 +7519,24 @@ async function parseInstagramViaSession(url) {
     }
     try { traceRecord({ platform: 'instagram', stage: 'ig-carousel', ok: media.length > 2, detail: 'children=' + node.carousel_media.length + ' media=' + media.length }); } catch {}
   }
+  // ytfix146: 图片帖口味竞争——旧版只比video_versions面积,图片帖全口味0分恒用
+  // 网页口味,其image_versions2可能只有中档(真机990x700)。无视频时各已抓口味
+  // (网页/App/claimed/legacy,均已付费/免费抓回,不新增调用)提取后按图片总面积
+  // 选,张数多者优先(轮播完整性),面积同取先到。
+  if (!media.some(m => m.type === 'video')) {
+    const imgScore = arr => arr.filter(m => m.type === 'image' && m.role !== 'cover')
+      .reduce((s, m) => s + ((Number(m.width) || 0) * (Number(m.height) || 0) || (() => { const d = igImgUrlDims(m.url); return d.w * d.h; })()), 0);
+    let bestScore = imgScore(media), bestCount = media.filter(m => m.type === 'image' && m.role !== 'cover').length;
+    for (const cand of [appNode, claimedNode, legacyNode]) {
+      if (!cand || cand === srcNode) continue;
+      const cm = extractDedup(cand);
+      if (!cm.length || cm.some(m => m.type === 'video')) continue;
+      const cc = cm.filter(m => m.type === 'image' && m.role !== 'cover').length;
+      const cs = imgScore(cm);
+      if (cc > bestCount || (cc === bestCount && cs > bestScore)) { media = cm; bestCount = cc; bestScore = cs; }
+    }
+    try { traceRecord({ platform: 'instagram', stage: 'ig-image-flavour', ok: bestScore > 0, detail: 'imgs=' + bestCount + ' area=' + bestScore }); } catch {}
+  }
   if (!media.length) throw new Error('IG 会话通道没有返回媒体');
   const vv = Array.isArray(node.video_versions) ? node.video_versions : [];
   const topV = vv.reduce((mx, c) => Math.max(mx, (Number(c && c.width) || 0) * (Number(c && c.height) || 0)), 0);
@@ -7460,8 +7574,10 @@ async function parseInstagramViaSession(url) {
       if (vi2 >= 0) media[vi2] = { ...media[vi2], url: igProxyUrl(media[vi2].url, dashAudio, url) };
     } catch {}
   }
-  const cap = node.caption && typeof node.caption === 'object' ? node.caption.text : '';
-  const usr = node.user && typeof node.user === 'object' ? node.user : null;
+  const cap = node.caption && typeof node.caption === 'object' ? node.caption.text
+    : (typeof node.caption === 'string' ? node.caption : (typeof node.caption_text === 'string' ? node.caption_text : '')); // ytfix145
+  const usr = (node.user && typeof node.user === 'object' ? node.user : null)
+    || (node.owner && typeof node.owner === 'object' ? node.owner : null); // ytfix145
   const text = makeText({ body: typeof cap === 'string' ? cap : '', author: usr ? (usr.username || usr.full_name || '') : '' }, url);
   return { media, text, dashAudio, dashAudioSource: deepAudio ? deepAudio.source : '' };
 }
@@ -10008,7 +10124,7 @@ const server = http.createServer(async (req, res) => {
       return res.end(abuf);
     }
     if (req.method === 'GET' && u.pathname === '/admin') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(ADMIN_HTML); }
-    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix143', lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, lastPreview, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, lastIgProxyCodec, lastIgUpstream, lastIgAudio, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, lastImgPng, lastImgServe, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
+    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix146', lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, lastPreview, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, lastIgProxyCodec, lastIgUpstream, lastIgAudio, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, lastImgPng, lastImgServe, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
     if (req.method === 'GET' && u.pathname === '/') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(homePageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/platforms') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(platformsPageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/update') {
@@ -10242,8 +10358,14 @@ const server = http.createServer(async (req, res) => {
         recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: true, ms: Date.now() - parseT0 });
         ledgerEmit({ url: String(b.url || ''), card: pCard, platform: pPlat, tier: ctier, ok: true, ms: Date.now() - parseT0, calls: ledCtx.calls, cacheHit: ledCtx.cacheHit, capBudgetBlocked: cap.blockedPaid });
         traceRecord({ platform: pPlat, stage: 'parse', ok: true, ...mediaTraceSummary(r.media), detail: 'cacheHit=' + (ledCtx.cacheHit ? 1 : 0) + ' farmat=' + String(b.farmat || '') + ' media=' + (r.media || []).length + ' preview=' + (r.media || []).filter(m => m && m.role === 'preview').length }); // ytfix136
-        const resp = { ok: true, ui: LU_UI, fileName: luFileName(r.text, pPlat), memoText: luMemoText(r.text, purl), copyText: luCopyText(r.text), media: r.media, platform: pPlat, daysLeft: daysLeftOf(v.card), expiresAt: v.card.expiresAt };
-        if (r.text) resp.text = r.text; // 帖子正文（备忘录备份用）：没正文就不带这个字段，老版指令无感
+        // ytfix145: 下发层补齐 text——旧缓存/某口味 caption 没抓到时 text 为 null 或
+        // title/platformCn 为空,指令文件名就成 LU-未命名帖子。平台名按链接补,
+        // 标题回退正文首行/作者;克隆后改,不污染缓存对象。
+        const rText = r.text ? { ...r.text } : { title: '', body: '', author: '', url: purl, platform: pPlat, platformCn: '' };
+        if (!rText.platformCn) rText.platformCn = (PLATFORMS.find(x => x.id === pPlat) || {}).name || '';
+        if (!rText.platform) rText.platform = pPlat;
+        if (!rText.title) rText.title = String(rText.body || '').split(/\r?\n/)[0].trim() || rText.author || '';
+        const resp = { ok: true, ui: LU_UI, fileName: luFileName(rText, pPlat), memoText: luMemoText(rText, purl), copyText: luCopyText(rText), media: r.media, platform: pPlat, daysLeft: daysLeftOf(v.card), expiresAt: v.card.expiresAt, text: rText };
         return json(res, 200, resp);
       } catch (e) {
         // 解析失败自动记录（断链侦测）：能走到这里的都是真正尝试过解析的失败（通道报错/业务错误/没返回可用媒体/质检全灭）。
