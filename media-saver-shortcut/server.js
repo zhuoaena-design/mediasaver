@@ -594,7 +594,7 @@ async function runSelftest(onlyId) {
   const list = PLATFORMS.filter(p => p.id !== 'other' && (!onlyId || p.id === onlyId));
   const results = [];
   for (const p of list) results.push(await selftestOne(p));
-  return { at: new Date().toISOString(), build: 'ytfix136', results,
+  return { at: new Date().toISOString(), build: 'ytfix137', results,
     summary: { ok: results.filter(r => r.status === '正常').length, bad: results.filter(r => r.status === '异常').length, pending: results.filter(r => r.status === '待测').length } };
 }
 function recordIgProxyFail(stage, detail) {
@@ -1925,15 +1925,30 @@ function previewSpriteFrom(root) {
 // 只认tos-*-p-*预览桶/big_thumbs字样地址,永不拿封面冒充。
 let lastPreview = null;
 function previewSpriteFromHtml(html) {
+  // ytfix137: 136真机复测仍source=none(2026-12-17 21:20抖音preview=0),同轮封面
+  // 分享页可达(area-gate)——136只扫明文URL,分享页内嵌JSON常为URL编码
+  // (RENDER_DATA)或\u002F转义,big_thumbs在编码块内会被整段漏扫。
+  // 先生成解码变体(转义还原+URL解码)再扫;仍只认预览桶/big_thumbs地址,
+  // 永不拿封面冒充。diag供healthz一轮区分:页内无键/有键无URL/抓页失败。
+  const raw = String(html || '');
+  const variants = [raw];
+  try { variants.push(raw.replace(/\\u002[fF]/g, '/').replace(/\\\//g, '/')); } catch {}
+  try { variants.push(decodeURIComponent(raw)); } catch { try { variants.push(raw.replace(/%[0-9a-fA-F]{2}/g, m => { try { return decodeURIComponent(m); } catch { return m; } })); } catch {} }
   const unesc = u => { let v; try { v = JSON.parse('"' + u + '"'); } catch { v = u.replace(/\\u002F/gi, '/').replace(/\\\//g, '/'); } return v.replace(/&amp;/gi, '&').replace(/&#x26;/gi, '&'); };
   let best = null, bestScore = -1; const seenU = new Set();
-  for (const m of String(html || '').matchAll(/https?:\\?\/\\?\/[^"'\s<>]+?(?:douyinpic|byteimg|pstatp|tiktokcdn|snssdk)[^"'\s<>]*/gi)) {
-    const u = unesc(m[0]);
-    if (!/tos-[a-z]{2}-p-\d+|big[_-]?thumbs?|storyboard|sprite/i.test(u) || seenU.has(u)) continue;
-    seenU.add(u);
-    const score = coverEstArea(u) + u.length;
-    if (score >= bestScore) { bestScore = score; best = { url: u, type: 'image', role: 'preview' }; }
+  let hasKey = false, uriOnly = false;
+  for (const text of variants) {
+    if (/big[_-]?thumbs?|storyboard/i.test(text)) hasKey = true;
+    if (/"uri"\s*:\s*"tos-[a-z]{2}-p-\d+/i.test(text)) uriOnly = true;
+    for (const m of text.matchAll(/https?:\\?\/\\?\/[^"'\s<>\\]+?(?:douyinpic|byteimg|pstatp|tiktokcdn|snssdk)[^"'\s<>\\]*/gi)) {
+      const u = unesc(m[0]);
+      if (!/tos-[a-z]{2}-p-\d+|big[_-]?thumbs?|storyboard|sprite/i.test(u) || seenU.has(u)) continue;
+      seenU.add(u);
+      const score = coverEstArea(u) + u.length;
+      if (score >= bestScore) { bestScore = score; best = { url: u, type: 'image', role: 'preview' }; }
+    }
   }
+  previewSpriteFromHtml.diag = { htmlLen: raw.length, hasKey, uriOnly, candCount: seenU.size };
   return best;
 }
 async function ensurePreviewItem(result, rawUrl, platId) {
@@ -1943,15 +1958,17 @@ async function ensurePreviewItem(result, rawUrl, platId) {
     if (has) { lastPreview = { at: new Date().toISOString(), platform: platId, count: result.media.filter(m => m && m.role === 'preview').length, source: 'payload' }; return result; }
     if (!/^(douyin|tiktok|xigua|toutiao)$/.test(String(platId || ''))) { lastPreview = { at: new Date().toISOString(), platform: platId, count: 0, source: 'unsupported-platform' }; return result; }
     const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 8000);
-    let html = '';
+    let html = '', fetchStatus = 0;
     try {
       const r = await fetch(rawUrl, { redirect: 'follow', signal: ctl.signal, headers: { 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1', 'Accept-Language': 'zh-CN,zh;q=0.9' } });
+      fetchStatus = r.status;
       if (r.ok) html = (await r.text()).slice(0, 1500000);
     } finally { clearTimeout(to); }
     const pv = previewSpriteFromHtml(html);
     if (pv && !result.media.find(m => m.url === pv.url)) result = { ...result, media: [...result.media, pv] };
-    lastPreview = { at: new Date().toISOString(), platform: platId, count: result.media.filter(m => m && m.role === 'preview').length, source: pv ? 'share-page' : 'none' };
-    traceRecord({ platform: platId, stage: 'preview', ok: !!pv, detail: 'preview=' + lastPreview.count + ' source=' + lastPreview.source });
+    const diag = previewSpriteFromHtml.diag || {};
+    lastPreview = { at: new Date().toISOString(), platform: platId, count: result.media.filter(m => m && m.role === 'preview').length, source: pv ? 'share-page' : 'none', fetchStatus, htmlLen: diag.htmlLen || 0, hasKey: !!diag.hasKey, uriOnly: !!diag.uriOnly, candCount: diag.candCount || 0 };
+    traceRecord({ platform: platId, stage: 'preview', ok: !!pv, detail: 'preview=' + lastPreview.count + ' source=' + lastPreview.source + ' fetch=' + fetchStatus + ' htmlLen=' + lastPreview.htmlLen + ' hasKey=' + (lastPreview.hasKey ? 1 : 0) + ' uriOnly=' + (lastPreview.uriOnly ? 1 : 0) + ' cand=' + lastPreview.candCount });
   } catch (e) { lastPreview = { at: new Date().toISOString(), platform: platId, count: 0, source: 'error' }; }
   return result;
 }
@@ -9725,7 +9742,7 @@ const server = http.createServer(async (req, res) => {
       return res.end(abuf);
     }
     if (req.method === 'GET' && u.pathname === '/admin') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(ADMIN_HTML); }
-    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix136', lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, lastPreview, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, lastIgProxyCodec, lastIgUpstream, lastIgAudio, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
+    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix137', lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, lastPreview, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, lastIgProxyCodec, lastIgUpstream, lastIgAudio, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
     if (req.method === 'GET' && u.pathname === '/') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(homePageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/platforms') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(platformsPageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/update') {
