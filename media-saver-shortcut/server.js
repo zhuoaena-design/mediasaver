@@ -109,7 +109,7 @@ function parseCacheKey(rawUrl, farmat, platId) {
   let f = String(farmat || '').toLowerCase().trim();
   if (platId === 'youtube') f = ['144', '240', '360', '480', '720', '1080', '1440', '2160', 'mp3'].includes(f) ? f : '1080';
   // ytfix125: IG 选档逻辑变更,只升 IG 缓存键版本作废旧小档结果,其它平台缓存不动
-  const cacheVer = platId === 'instagram' ? 'v9' : 'v8';
+  const cacheVer = (platId === 'instagram' ? 'v9' : 'v8') + (f === 'preview' ? 'pv2' : ''); // ytfix136 ytfix134无拼图结果曾按preview键缓存,升版作废
   return 'mediasaver:parsecache:' + cacheVer + ':' + crypto.createHash('sha256').update(u + '|' + f).digest('hex');
 }
 
@@ -546,7 +546,7 @@ function mediaTraceSummary(media) {
   const rewrite = u.includes('/api/ig-proxy/') ? 'ig-proxy-short' : u.includes('/api/img-proxy/') ? 'img-proxy-short'
     : u.includes('/api/ig-file') ? 'ig-file' : u.includes('?t=') ? 'LONG-TOKEN' : 'direct';
   return { type: m.type || '', w: m.width || 0, h: m.height || 0, bitrate: m.bitrate || m.bandwidth || 0, rewrite,
-    count: (media || []).length, cover: (media || []).some(x => x && x.role === 'cover') };
+    count: (media || []).length, cover: (media || []).some(x => x && x.role === 'cover'), preview: (media || []).filter(x => x && x.role === 'preview').length };
 }
 const SELFTEST_SAMPLES = {
   instagram: 'https://www.instagram.com/reel/DfEpTEyyB5z/',
@@ -594,7 +594,7 @@ async function runSelftest(onlyId) {
   const list = PLATFORMS.filter(p => p.id !== 'other' && (!onlyId || p.id === onlyId));
   const results = [];
   for (const p of list) results.push(await selftestOne(p));
-  return { at: new Date().toISOString(), build: 'ytfix134', results,
+  return { at: new Date().toISOString(), build: 'ytfix136', results,
     summary: { ok: results.filter(r => r.status === '正常').length, bad: results.filter(r => r.status === '异常').length, pending: results.filter(r => r.status === '待测').length } };
 }
 function recordIgProxyFail(stage, detail) {
@@ -814,7 +814,7 @@ function douyinCoverNeedsReparse(media) {
 // 只缓存 parseMedia 的成功返回值 {media, text}；抛错/空结果天然不进缓存
 // （异常从 parseMedia 直接冒泡，走到处理器既有 catch，失败记录逻辑不变）。
 async function parseMediaCached(rawUrl, farmat, platId) {
-  if (PARSE_CACHE_OFF) return rewriteImgProxyMedia(await upgradeCoverInResult(await parseMediaYtRetry(rawUrl, farmat, platId)), rawUrl, String(farmat) === 'preview');
+  if (PARSE_CACHE_OFF) return rewriteImgProxyMedia(await upgradeCoverInResult(await parseMediaYtRetry(rawUrl, farmat, platId)), rawUrl, String(farmat || '').trim().toLowerCase() === 'preview');
   const key = parseCacheKey(rawUrl, farmat, platId);
   const hit = await parseCacheGet(key).catch(() => null);
   if (hit && Array.isArray(hit.media) && hit.media.length) {
@@ -851,15 +851,18 @@ async function parseMediaCached(rawUrl, farmat, platId) {
         console.log('[parse-cache] douyin cover ' + (dyCovSmall ? 'small' : 'dead') + ' on hit, reparse once', String(rawUrl).slice(0, 80));
         parseCacheMem.delete(key);
       } else {
-        return rewriteImgProxyMedia(hitOut, rawUrl, String(farmat) === 'preview');
+        const hitFinal = String(farmat || '').trim().toLowerCase() === 'preview' ? await ensurePreviewItem(hitOut, rawUrl, platId) : hitOut; // ytfix136 命中无拼图也免费补取
+        return rewriteImgProxyMedia(hitFinal, rawUrl, String(farmat || '').trim().toLowerCase() === 'preview');
       }
     }
     console.log('[parse-cache] youtube hit expired, reparse', String(rawUrl).slice(0, 80));
     parseCacheMem.delete(key);
   }
-  const r = await upgradeCoverInResult(await parseMediaYtRetry(rawUrl, farmat, platId));
+  let r = await upgradeCoverInResult(await parseMediaYtRetry(rawUrl, farmat, platId));
+  if (String(farmat || '').trim().toLowerCase() === 'preview') r = await ensurePreviewItem(r, rawUrl, platId); // ytfix136
   // ytfix40: 完整性校验不过的结果（r.noCache，如公众号残缺）只下发不缓存，下次重解析
-  if (r && r.noCache) console.log('[parse-cache] skip incomplete plat=' + platId);
+  if (String(farmat || '').trim().toLowerCase() === 'preview' && !(r && Array.isArray(r.media) && r.media.some(m => m && m.role === 'preview'))) console.log('[parse-cache] skip preview-miss plat=' + platId); // ytfix136 无拼图不缓存,重试可再补取
+  else if (r && r.noCache) console.log('[parse-cache] skip incomplete plat=' + platId);
   else if (r && Array.isArray(r.media) && r.media.length) {
     try {
       const plan = parseCachePlanFor(r.media, platId);
@@ -882,7 +885,7 @@ async function parseMediaCached(rawUrl, farmat, platId) {
   console.log('[parse-cache] miss plat=' + platId, String(rawUrl).slice(0, 80));
   if (platId === 'douyin' && r) { const c = (r.media || []).find(x => x && x.role === 'cover'); console.log('[parse] douyin cover final(miss)', c ? c.url.slice(0, 140) : 'NONE'); }
   if (r) postMetaSet(rawUrl, platId, r.text);
-  return rewriteImgProxyMedia(r, rawUrl, String(farmat) === 'preview');
+  return rewriteImgProxyMedia(r, rawUrl, String(farmat || '').trim().toLowerCase() === 'preview');
 }
 
 // ---------- 解析成本账本（为后台经营看板备数据；只记账，绝不影响解析响应） ----------
@@ -1886,24 +1889,71 @@ function isSpriteGridUrl(u) { return typeof u === 'string' && SPRITE_GRID_RE.tes
 // ytfix134: 视频预览拼图(big_thumbs/storyboard雪碧图)单独role=preview下发,永不作封面。
 // 递归找big_thumbs/storyboard键,按帧数*单帧面积选最大一张;无则null。
 function previewSpriteFrom(root) {
+  // ytfix136: ytfix134只扫aw.video且只认url_list,真机抖音1996帖拼图为空——
+  // TikHub web载荷big_thumbs可能不在video下/条目形状不一。深扫整包+多形状。
   let best = null, bestScore = -1; const seen = new Set();
+  const urlsOf = (e) => {
+    const out = [];
+    const push = (u) => { if (typeof u === 'string' && /^https?:\/\//i.test(u)) out.push(u); else if (u && typeof u === 'object') { push(u.url); push(u.uri); } };
+    if (typeof e === 'string') push(e);
+    else if (e && typeof e === 'object') {
+      for (const k of ['url_list', 'urls', 'url', 'img_url', 'image_url', 'uri']) {
+        const v = e[k]; if (Array.isArray(v)) v.forEach(push); else push(v);
+      }
+    }
+    return out;
+  };
   const walk = (o, depth) => {
-    if (!o || typeof o !== 'object' || depth > 8 || seen.has(o)) return;
+    if (!o || typeof o !== 'object' || depth > 10 || seen.has(o)) return;
     seen.add(o);
     if (Array.isArray(o)) { for (const e of o) walk(e, depth + 1); return; }
     for (const [k, v] of Object.entries(o)) {
-      if (/^(big[_-]?thumbs?|storyboard|thumb[_-]?grid|seek[_-]?thumbs?)$/i.test(k)) {
+      if (/^(big[_-]?thumbs?|storyboard([_-]?thumbs?)?|thumb[_-]?grid|grid[_-]?thumbs?|seek[_-]?thumbs?|scrub[_-]?thumbs?|sprite([_-]?thumbs?)?|thumb[_-]?sprite|preview[_-]?sprite)$/i.test(k)) {
         const entries = Array.isArray(v) ? v : [v];
         for (const e of entries) {
-          const urls = e && Array.isArray(e.url_list) ? e.url_list : (typeof e === 'string' ? [e] : []);
-          const score = (Number(e && e.img_x_len) || 0) * (Number(e && e.img_y_len) || 0) * (Number(e && e.img_num) || 1);
-          for (const u of urls) if (typeof u === 'string' && /^https?:\/\//i.test(u) && score >= bestScore) { bestScore = score; best = { url: u, type: 'image', role: 'preview', width: Number(e && e.img_x_len) || 0, height: Number(e && e.img_y_len) || 0 }; }
+          const score = ((Number(e && (e.img_x_len || e.width)) || 0) * (Number(e && (e.img_y_len || e.height)) || 0) * (Number(e && e.img_num) || 1)) || 1;
+          for (const u of urlsOf(e)) if (score >= bestScore) { bestScore = score; best = { url: u, type: 'image', role: 'preview', width: Number(e && (e.img_x_len || e.width)) || 0, height: Number(e && (e.img_y_len || e.height)) || 0 }; }
         }
       } else walk(v, depth + 1);
     }
   };
   walk(root, 0);
   return best;
+}
+// ytfix136: 雪碧图实证来源是分享页内嵌big_thumbs(ytfix102封面误存网格/ytfix103分享页
+// 排除雪碧图),TikHub web载荷未必带。farmat=preview且载荷无拼图时免费抓分享页补取,
+// 只认tos-*-p-*预览桶/big_thumbs字样地址,永不拿封面冒充。
+let lastPreview = null;
+function previewSpriteFromHtml(html) {
+  const unesc = u => { let v; try { v = JSON.parse('"' + u + '"'); } catch { v = u.replace(/\\u002F/gi, '/').replace(/\\\//g, '/'); } return v.replace(/&amp;/gi, '&').replace(/&#x26;/gi, '&'); };
+  let best = null, bestScore = -1; const seenU = new Set();
+  for (const m of String(html || '').matchAll(/https?:\\?\/\\?\/[^"'\s<>]+?(?:douyinpic|byteimg|pstatp|tiktokcdn|snssdk)[^"'\s<>]*/gi)) {
+    const u = unesc(m[0]);
+    if (!/tos-[a-z]{2}-p-\d+|big[_-]?thumbs?|storyboard|sprite/i.test(u) || seenU.has(u)) continue;
+    seenU.add(u);
+    const score = coverEstArea(u) + u.length;
+    if (score >= bestScore) { bestScore = score; best = { url: u, type: 'image', role: 'preview' }; }
+  }
+  return best;
+}
+async function ensurePreviewItem(result, rawUrl, platId) {
+  try {
+    if (!result || !Array.isArray(result.media)) return result;
+    const has = result.media.some(m => m && m.role === 'preview');
+    if (has) { lastPreview = { at: new Date().toISOString(), platform: platId, count: result.media.filter(m => m && m.role === 'preview').length, source: 'payload' }; return result; }
+    if (!/^(douyin|tiktok|xigua|toutiao)$/.test(String(platId || ''))) { lastPreview = { at: new Date().toISOString(), platform: platId, count: 0, source: 'unsupported-platform' }; return result; }
+    const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 8000);
+    let html = '';
+    try {
+      const r = await fetch(rawUrl, { redirect: 'follow', signal: ctl.signal, headers: { 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1', 'Accept-Language': 'zh-CN,zh;q=0.9' } });
+      if (r.ok) html = (await r.text()).slice(0, 1500000);
+    } finally { clearTimeout(to); }
+    const pv = previewSpriteFromHtml(html);
+    if (pv && !result.media.find(m => m.url === pv.url)) result = { ...result, media: [...result.media, pv] };
+    lastPreview = { at: new Date().toISOString(), platform: platId, count: result.media.filter(m => m && m.role === 'preview').length, source: pv ? 'share-page' : 'none' };
+    traceRecord({ platform: platId, stage: 'preview', ok: !!pv, detail: 'preview=' + lastPreview.count + ' source=' + lastPreview.source });
+  } catch (e) { lastPreview = { at: new Date().toISOString(), platform: platId, count: 0, source: 'error' }; }
+  return result;
 }
 function pickBestCover(cands) {
   // ytfix107: 有静态jpg/png候选时,webp/heic/avif/动态封面一律不入围——抖音横屏视频
@@ -2875,7 +2925,9 @@ async function parseViaSaver(url, farmat) {
     const tTitle = st ? String(st.title || '') : '';
     if (media.some(m => /static\.cdninstagram\.com/i.test(m.url)) || /登录/.test(tTitle)) throw new Error('Threads 返回的是登录页，未拿到帖子内容');
   }
-  return { media, text: makeText(st || {}, url) };
+  // ytfix135: IG 时深扫载荷音轨随返回值带出(media 不动);无声预备兜底合流用
+  const igAudioHit = /instagram\.com/i.test(url) ? igDeepAudioUrl(d) : null;
+  return { media, text: makeText(st || {}, url), ...(igAudioHit ? { audioUrl: igAudioHit.url, audioSource: igAudioHit.source } : {}) };
 }
 
 // ===== 国内解析通道（TikHub）：抖音/小红书/快手/B站/微博/西瓜/头条/皮皮虾/知乎/公众号，失败自动回落到免费解析 =====
@@ -3909,7 +3961,7 @@ function extractDouyin(data) {
       ...(ipiFirst ? [...coverCandsFrom(ipiFirst.origin_image, 10), ...coverCandsFrom(ipiFirst.display_image)] : []),
     ]);
     if (cu && !out.find(x => x.url === cu)) out.push({ url: cu, type: 'image', role: 'cover' });
-    const pv = previewSpriteFrom(aw.video); if (pv && !out.find(x => x.url === pv.url)) out.push(pv); // ytfix134
+    const pv = previewSpriteFrom(data); // ytfix136 深扫整包,不只aw.video if (pv && !out.find(x => x.url === pv.url)) out.push(pv); // ytfix134
   }
   if (Array.isArray(aw.images)) {
     // 图文同图去重（ytfix35）：同一张图会以 noop/q75 两档处理后缀各出现一次
@@ -6274,7 +6326,7 @@ function parseIgDashManifest(mpd) {
       while ((rm = repRe.exec(set.body))) {
         const attrs = rm[1] || rm[2] || '';
         const body = rm[3] || '';
-        const mime = igMpdAttr(attrs, 'mimeType') || setMime;
+        const mime = igMpdAttr(attrs, 'mimeType') || setMime || (igMpdAttr(set.attrs, 'contentType') ? igMpdAttr(set.attrs, 'contentType') + '/x' : '') || (/^mp4a/i.test(igMpdAttr(attrs, 'codecs')) ? 'audio/x' : ''); // ytfix135 contentType/codecs兜底判音轨
         const url = igMpdBaseUrl(body) || setBase;
         if (!url || !/^https?:\/\//i.test(url)) continue;
         const bw = Number(igMpdAttr(attrs, 'bandwidth')) || 0;
@@ -6308,6 +6360,52 @@ function igNodeDashPick(node) {
   if (!node || typeof node !== 'object') return null;
   if (Array.isArray(node.carousel_media) && node.carousel_media.length) return null;
   return igDashPick(parseIgDashManifest(node.video_dash_manifest));
+}
+// ytfix135: 音轨深扫。ytfix133 只认 node.video_dash_manifest 且 igDashPick 要求
+// 视频轨带尺寸、igDashWins 要求清单面积>=渐进档——清单面积更小/只有音轨/
+// 字段名不同(dash_manifest)/audio_versions/Saver audio条目 时音轨全被丢,
+// 真机 lastIgAudio=none 四连。深扫整包载荷:MPD字符串(任意键)>audio_versions>
+// type=audio条目>original_sound_info.progressive_download_url(原声;授权音乐
+// music_info 只有歌、会盖掉对白,绝不取)。返回 {url,source} 或 null。
+function igManifestAudioUrl(mpd) {
+  const parsed = parseIgDashManifest(mpd);
+  if (!parsed || !parsed.audios.length) return '';
+  return [...parsed.audios].sort((a, b) => (b.bandwidth || 0) - (a.bandwidth || 0))[0].url;
+}
+function igDeepAudioUrl(root) {
+  const found = [];
+  const seen = new Set();
+  const walk = (node, depth, key) => {
+    if (!node || depth > 9 || seen.has(node) || found.length > 40) return;
+    if (typeof node === 'string') {
+      if (node.indexOf('<MPD') >= 0) { const u = igManifestAudioUrl(node); if (u) found.push({ url: u, pri: 1, source: 'mpd:' + (key || '?') }); }
+      return;
+    }
+    if (typeof node !== 'object') return;
+    seen.add(node);
+    if (Array.isArray(node)) { node.forEach(n => walk(n, depth + 1, key)); return; }
+    if (Array.isArray(node.audio_versions)) {
+      const cands = node.audio_versions.filter(c => c && typeof (c.url || c.src) === 'string' && /^https?:\/\//i.test(c.url || c.src))
+        .sort((a, b) => (Number(b.bandwidth || b.bitrate || b.bit_rate) || 0) - (Number(a.bandwidth || a.bitrate || a.bit_rate) || 0));
+      if (cands.length) found.push({ url: cands[0].url || cands[0].src, pri: 2, source: 'audio_versions' });
+    }
+    const t = String(node.type || node.media_type || '').toLowerCase();
+    const u = node.download_url || node.url || node.src;
+    if ((t === 'audio' || t.includes('audio')) && typeof u === 'string' && /^https?:\/\//i.test(u) && !/\.m3u8(\?|&|$)/i.test(u))
+      found.push({ url: u, pri: 3, source: 'audio-item' });
+    for (const [k, v] of Object.entries(node)) {
+      if (k === 'music_info' || k === 'music_asset_info') continue;
+      if (k === 'original_sound_info' && v && typeof v === 'object') {
+        const pu = v.progressive_download_url || (v.audio_asset_info && v.audio_asset_info.progressive_download_url);
+        if (typeof pu === 'string' && /^https?:\/\//i.test(pu)) found.push({ url: pu, pri: 4, source: 'original_sound' });
+      }
+      walk(v, depth + 1, k);
+    }
+  };
+  walk(root, 0, '');
+  if (!found.length) return null;
+  found.sort((a, b) => a.pri - b.pri);
+  return found[0];
 }
 // DASH 胜出条件：清单最高轨面积大于渐进档最高面积；同档时若清单带音频轨也走合流
 // （ytfix118：渐进档可能是只有画面的文件，同档合流不降画质且能把声音合回来；
@@ -6483,16 +6581,38 @@ function igProbeStreams(file) {
   });
 }
 let lastIgAudio = null; // ytfix133 最近 IG 音轨结论(present/absent/merged/none)healthz可见
+let lastIgAudioDetail = ''; // ytfix135 无音轨时具体卡在哪(session/saver原因),healthz/trace可见
+const igAudioMemo = new Map(); // ytfix135 同帖去重:4个variant预备曾各重解析会话5口味=20请求
 async function igFindDashAudio(postUrl) {
-  // 无声渐进档兜底:会话通道重解析帖子找 DASH 音轨(免费,不花付费调用)
-  try {
-    const r = await parseInstagramViaSession(postUrl);
-    for (const m of (r.media || [])) {
-      const mm = String(m.url || '').match(/\/api\/ig-proxy\/([a-f0-9]{32})\.mp4/i);
-      if (mm) { const p = await igProxyResolveId(mm[1]); if (p && p.a) return p.a; }
-    }
-  } catch {}
-  return '';
+  const hit = igAudioMemo.get(postUrl);
+  if (hit && hit.exp > Date.now()) return hit.promise;
+  const promise = (async () => {
+    const reasons = [];
+    // ① 会话通道(免费):音轨不再被 igDashWins 面积门槛丢弃,session 直接回 dashAudio
+    try {
+      const r = await parseInstagramViaSession(postUrl);
+      if (r.dashAudio) { lastIgAudioDetail = 'session:' + (r.dashAudioSource || 'dash'); return r.dashAudio; }
+      for (const m of (r.media || [])) {
+        const mm = String(m.url || '').match(/\/api\/ig-proxy\/([a-f0-9]{32})\.mp4/i);
+        if (mm) { const p = await igProxyResolveId(mm[1]); if (p && p.a) { lastIgAudioDetail = 'session:proxy-a'; return p.a; } }
+      }
+      reasons.push('session:no-audio-in-payload');
+    } catch (e) { reasons.push('session:' + String((e && e.message) || e).slice(0, 60)); }
+    // ② SaverAPI(包月零边际):all-in-one 载荷深扫 audio 条目/manifest
+    try {
+      const r2 = await parseViaSaver(postUrl, '');
+      if (r2.audioUrl) { lastIgAudioDetail = 'saver:' + (r2.audioSource || 'audio'); return r2.audioUrl; }
+      reasons.push('saver:no-audio-in-payload');
+    } catch (e) { reasons.push('saver:' + String((e && e.message) || e).slice(0, 60)); }
+    // TikHub 付费重解析不在此自动触发(每帖一次付费,需 Jn 批准);主解析已走
+    // TikHub 时其载荷音轨在 parseInstagramViaTikHub 内已深扫挂载。
+    lastIgAudioDetail = reasons.join(' | ');
+    return '';
+  })();
+  if (igAudioMemo.size > 500) igAudioMemo.clear();
+  igAudioMemo.set(postUrl, { exp: Date.now() + 6 * 3600 * 1000, promise });
+  promise.then(u => { if (!u) igAudioMemo.delete(postUrl); }, () => igAudioMemo.delete(postUrl));
+  return promise;
 }
 function igProbeCodec(file) {
   return new Promise(resolve => {
@@ -6649,7 +6769,7 @@ function igPrepare(id, v, postUrl, audioUrl) {
             traceRecord({ platform: 'instagram', stage: 'ig-audio', ok: true, detail: 'absent->dash-audio downloaded' });
           } catch (e) { audioFile = ''; traceRecord({ platform: 'instagram', stage: 'ig-audio', ok: false, detail: 'dash-audio download fail ' + String((e && e.message) || e).slice(0, 60) }); }
         }
-        if (!audioFile) { lastIgAudio = { at: new Date().toISOString(), state: 'none' }; traceRecord({ platform: 'instagram', stage: 'ig-audio', ok: false, detail: 'absent, no dash audio anywhere' }); }
+        if (!audioFile) { lastIgAudio = { at: new Date().toISOString(), state: 'none', detail: lastIgAudioDetail }; traceRecord({ platform: 'instagram', stage: 'ig-audio', ok: false, detail: 'absent, no dash audio anywhere [' + lastIgAudioDetail + ']' }); }
       } else if (probe0.hasAudio === true) {
         lastIgAudio = { at: new Date().toISOString(), state: 'present' };
         traceRecord({ platform: 'instagram', stage: 'ig-audio', ok: true, detail: 'present' });
@@ -7041,6 +7161,11 @@ async function parseInstagramViaSession(url) {
   const dashClaimed = claimedDashPick;
   const dashLegacy = legacyDashPick;
   const dashPick = [dashWeb, dashApp, dashPage, dashClaimed, dashLegacy].filter(Boolean).sort((a, b) => b.area - a.area)[0] || null;
+  // ytfix135: 任一口味清单/节点带音轨即留用,不再被 igDashWins 面积门槛丢弃
+  const dashAudioHit = [dashWeb, dashApp, dashPage, dashClaimed, dashLegacy].find(d => d && d.a);
+  const deepAudio = dashAudioHit ? { url: dashAudioHit.a, source: 'dash-manifest' }
+    : (igDeepAudioUrl(node) || igDeepAudioUrl(appNode) || igDeepAudioUrl(claimedNode) || igDeepAudioUrl(legacyNode));
+  const dashAudio = deepAudio ? deepAudio.url : '';
   if (igDashWins(dashPick, progTop) && FFMPEG_BIN) {
     try {
       const vi = media.findIndex(m => m.type === 'video');
@@ -7050,10 +7175,16 @@ async function parseInstagramViaSession(url) {
       }
     } catch (e) { console.log('[ig-session] dash proxy setup failed: ' + (e && e.message ? e.message : String(e)).slice(0, 120)); }
   }
+  if (!igDashWins(dashPick, progTop) && dashAudio && FFMPEG_BIN) {
+    try {
+      const vi2 = media.findIndex(m => m.type === 'video' && /^https?:\/\//i.test(m.url || '') && !String(m.url).includes('/api/ig-proxy'));
+      if (vi2 >= 0) media[vi2] = { ...media[vi2], url: igProxyUrl(media[vi2].url, dashAudio, url) };
+    } catch {}
+  }
   const cap = node.caption && typeof node.caption === 'object' ? node.caption.text : '';
   const usr = node.user && typeof node.user === 'object' ? node.user : null;
   const text = makeText({ body: typeof cap === 'string' ? cap : '', author: usr ? (usr.username || usr.full_name || '') : '' }, url);
-  return { media, text };
+  return { media, text, dashAudio, dashAudioSource: deepAudio ? deepAudio.source : '' };
 }
 
 async function parseInstagramViaTikHub(url) {
@@ -7094,9 +7225,10 @@ async function parseInstagramViaTikHub(url) {
   // ytfix133: TikHub 节点带 DASH 清单且有音轨时走合流预备(渐进档可能无声,真机实证)
   try {
     const dp = igNodeDashPick(node);
-    if (dp && dp.a && FFMPEG_BIN) {
+    const deepA = (dp && dp.a) ? { url: dp.a, source: 'dash-manifest' } : igDeepAudioUrl(data);
+    if (deepA && FFMPEG_BIN) {
       const vi = media.findIndex(m => m.type === 'video');
-      if (vi >= 0) media[vi] = { ...media[vi], url: igProxyUrl(dp.v, dp.a, url) };
+      if (vi >= 0) media[vi] = { ...media[vi], url: igProxyUrl((dp && dp.a) ? dp.v : media[vi].url, deepA.url, url) };
     }
   } catch {}
   const cap = node && node.caption && typeof node.caption === 'object' ? node.caption.text
@@ -9593,7 +9725,7 @@ const server = http.createServer(async (req, res) => {
       return res.end(abuf);
     }
     if (req.method === 'GET' && u.pathname === '/admin') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(ADMIN_HTML); }
-    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix134', lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, lastIgProxyCodec, lastIgUpstream, lastIgAudio, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
+    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix136', lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, lastPreview, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, lastIgProxyCodec, lastIgUpstream, lastIgAudio, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
     if (req.method === 'GET' && u.pathname === '/') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(homePageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/platforms') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(platformsPageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/update') {
@@ -9824,7 +9956,7 @@ const server = http.createServer(async (req, res) => {
         v.card.useCount++; v.card.lastUsedAt = new Date().toISOString(); saveData(data);
         recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: true, ms: Date.now() - parseT0 });
         ledgerEmit({ url: String(b.url || ''), card: pCard, platform: pPlat, tier: ctier, ok: true, ms: Date.now() - parseT0, calls: ledCtx.calls, cacheHit: ledCtx.cacheHit, capBudgetBlocked: cap.blockedPaid });
-        traceRecord({ platform: pPlat, stage: 'parse', ok: true, ...mediaTraceSummary(r.media), detail: 'cacheHit=' + (ledCtx.cacheHit ? 1 : 0) });
+        traceRecord({ platform: pPlat, stage: 'parse', ok: true, ...mediaTraceSummary(r.media), detail: 'cacheHit=' + (ledCtx.cacheHit ? 1 : 0) + ' farmat=' + String(b.farmat || '') + ' media=' + (r.media || []).length + ' preview=' + (r.media || []).filter(m => m && m.role === 'preview').length }); // ytfix136
         const resp = { ok: true, media: r.media, platform: pPlat, daysLeft: daysLeftOf(v.card), expiresAt: v.card.expiresAt };
         if (r.text) resp.text = r.text; // 帖子正文（备忘录备份用）：没正文就不带这个字段，老版指令无感
         return json(res, 200, resp);
