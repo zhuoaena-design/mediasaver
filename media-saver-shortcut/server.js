@@ -595,7 +595,7 @@ async function runSelftest(onlyId) {
   const list = PLATFORMS.filter(p => p.id !== 'other' && (!onlyId || p.id === onlyId));
   const results = [];
   for (const p of list) results.push(await selftestOne(p));
-  return { at: new Date().toISOString(), build: 'ytfix138', results,
+  return { at: new Date().toISOString(), build: 'ytfix141', results,
     summary: { ok: results.filter(r => r.status === '正常').length, bad: results.filter(r => r.status === '异常').length, pending: results.filter(r => r.status === '待测').length } };
 }
 function recordIgProxyFail(stage, detail) {
@@ -1806,6 +1806,69 @@ function appGateOk(body) {
   const expect = crypto.createHmac('sha256', process.env.APP_GATE_SECRET)
     .update(`${body.card}|${body.deviceId}|${String(body.url || '')}|${ts}`).digest('hex');
   return expect.length === parts[1].length && crypto.timingSafeEqual(Buffer.from(expect), Buffer.from(parts[1]));
+}
+
+
+// ===== ytfix139 防改署名:菜单/排版/文件名/通知文案服务器下发 =====
+// 指令只收结果:菜单项、备忘录正文、文件名、通知文字都由服务器拼好,指令里不留可改的署名/排版文本。
+// 纯附加字段,旧指令不读 ui/fileName/memoText/copyText 完全无感;已验收解析/下载线路不动。
+const LU_SIG = '@Yelan516_';
+const LU_UI = {
+  v: 1,
+  menuTitle: 'LU保存助手为你：',
+  menuItems: ['📥 一键全存','📁 存到文件','🖼️ 保存图片','🎬 保存视频','🌅 保存封面','🎵 提取音频','📄 复制文案','📝 备份到备忘录','🎞️ 视频预览拼图 · 分镜网格','💬 热门评论','✨ 实况照片','🛠️ 反馈'],
+  menuItemsText: '📥 一键全存\n📁 存到文件\n🖼️ 保存图片\n🎬 保存视频\n🌅 保存封面\n🎵 提取音频\n📄 复制文案\n📝 备份到备忘录\n🎞️ 视频预览拼图 · 分镜网格\n💬 热门评论\n✨ 实况照片\n🛠️ 反馈',
+  sig: LU_SIG,
+  notify: {
+    title: 'LU保存助手',
+    downloading: '下载中…',
+    saved: '已保存 ✅',
+    savedCount: '✅ 成功 {ok} 个',
+    failedCount: '⚠️ 成功 {ok} 个，失败 {fail} 个，请稍后重试',
+    noContent: '这条帖子里没有这类内容，换个模式试试',
+    copied: '文案已复制到剪贴板 ✅',
+    memoSaved: '已备份到备忘录 ✅',
+    commentsSaved: '热门评论已存到备忘录 ✅',
+    noLink: '🔗 请先复制帖子链接再运行',
+  },
+};
+function luStamp(d) {
+  const t = new Date((d || new Date()).getTime() + 8 * 3600 * 1000); // Asia/Shanghai
+  const p2 = n => String(n).padStart(2, '0');
+  return '' + t.getUTCFullYear() + p2(t.getUTCMonth() + 1) + p2(t.getUTCDate()) + '-' + p2(t.getUTCHours()) + p2(t.getUTCMinutes()) + p2(t.getUTCSeconds());
+}
+function luFileName(text, platId) {
+  let cn = (text && text.platformCn) || ((PLATFORMS.find(x => x.id === platId) || {}).name || '') || '帖子'; cn = cn.replace(/（[^）]*）/g, '').trim(); if (cn === 'Bilibili') cn = 'B站';
+  let title = String((text && text.title) || '').replace(/[\/\\:*?"<>|\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+  title = Array.from(title).slice(0, 40).join('').trim();
+  return 'LU' + cn + (title ? '-' + title : '') + LU_SIG + '-' + luStamp();
+}
+function luMemoText(text, url) {
+  if (!text) return '';
+  const cn = text.platformCn || '';
+  const lines = ['【' + cn + '】' + (text.title || '')];
+  if (text.author) lines.push('作者：' + text.author);
+  if (text.body) lines.push('', text.body);
+  lines.push('', '原文链接：' + (text.url || url || ''), '', '#' + cn + ' #LU保存助手', '— LU保存助手 ' + LU_SIG);
+  return lines.join('\n');
+}
+function luCopyText(text) {
+  if (!text) return '';
+  return [text.title, text.body].filter(Boolean).join('\n\n');
+}
+function luCommentsMemo(r) {
+  const post = (r && r.post) || {};
+  const list = (r && Array.isArray(r.comments)) ? r.comments : [];
+  const lines = ['💬 热门评论' + (post.title ? ' · ' + post.title : ''), '作者：' + (post.author || '') + ' · 共' + list.length + '条', ''];
+  list.forEach((c, i) => {
+    const likes = (c && (c.likes != null ? c.likes : c.likeCount)) || 0;
+    lines.push((i + 1) + '. ' + ((c && c.author) || '') + (likes ? ' ❤️' + likes : ''));
+    if (c && c.text) lines.push(String(c.text));
+    lines.push('');
+  });
+  if (post.url) lines.push('原文链接：' + post.url);
+  lines.push('— LU保存助手 ' + LU_SIG);
+  return lines.join('\n');
 }
 
 // ===== ytfix54 服务器签名更新链接（取消更新口令）=====
@@ -9880,7 +9943,7 @@ const server = http.createServer(async (req, res) => {
       return res.end(abuf);
     }
     if (req.method === 'GET' && u.pathname === '/admin') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(ADMIN_HTML); }
-    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix138', lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, lastPreview, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, lastIgProxyCodec, lastIgUpstream, lastIgAudio, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
+    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix141', lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, lastPreview, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, lastIgProxyCodec, lastIgUpstream, lastIgAudio, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
     if (req.method === 'GET' && u.pathname === '/') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(homePageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/platforms') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(platformsPageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/update') {
@@ -10072,7 +10135,7 @@ const server = http.createServer(async (req, res) => {
       const v = validateCard(b, cIp);
       if (v.error) { traceRecord({ platform: 'shortcut', stage: 'check', ok: false, detail: 'validate-fail' }); return json(res, v.code, { ok: false, error: v.error, daysLeft: v.daysLeft ?? null, expiresAt: v.expiresAt ?? null }); }
       if (!v.card.activatedAt) { traceRecord({ platform: 'shortcut', stage: 'check', ok: false, detail: 'not-activated' }); return json(res, 403, { ok: false, error: '卡密尚未激活，请先激活' }); }
-      const out = { ok: true, expiresAt: v.card.expiresAt, daysLeft: daysLeftOf(v.card), latestVer: (data.appConfig && data.appConfig.latestVer) || 0, updateNote: '', updateUrl: mintUpdateUrl(req, v.card, b.deviceId), tier: normTier(v.card.tier), tierLabel: tierLabel(v.card.tier) };
+      const out = { ok: true, ui: LU_UI, expiresAt: v.card.expiresAt, daysLeft: daysLeftOf(v.card), latestVer: (data.appConfig && data.appConfig.latestVer) || 0, updateNote: '', updateUrl: mintUpdateUrl(req, v.card, b.deviceId), tier: normTier(v.card.tier), tierLabel: tierLabel(v.card.tier) };
       // ytfix52：设备码轮换退役——设备号由 App 稳定持有，服务器不再换码。
       // 仅保留旧授权文件时代的宽限码自愈：出示上一代设备码时回 newDeviceId=当前绑定码，存量买家平滑迁移。
       if (v.healDeviceId) out.newDeviceId = v.healDeviceId;
@@ -10114,7 +10177,7 @@ const server = http.createServer(async (req, res) => {
         recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: true, ms: Date.now() - parseT0 });
         ledgerEmit({ url: String(b.url || ''), card: pCard, platform: pPlat, tier: ctier, ok: true, ms: Date.now() - parseT0, calls: ledCtx.calls, cacheHit: ledCtx.cacheHit, capBudgetBlocked: cap.blockedPaid });
         traceRecord({ platform: pPlat, stage: 'parse', ok: true, ...mediaTraceSummary(r.media), detail: 'cacheHit=' + (ledCtx.cacheHit ? 1 : 0) + ' farmat=' + String(b.farmat || '') + ' media=' + (r.media || []).length + ' preview=' + (r.media || []).filter(m => m && m.role === 'preview').length }); // ytfix136
-        const resp = { ok: true, media: r.media, platform: pPlat, daysLeft: daysLeftOf(v.card), expiresAt: v.card.expiresAt };
+        const resp = { ok: true, ui: LU_UI, fileName: luFileName(r.text, pPlat), memoText: luMemoText(r.text, purl), copyText: luCopyText(r.text), media: r.media, platform: pPlat, daysLeft: daysLeftOf(v.card), expiresAt: v.card.expiresAt };
         if (r.text) resp.text = r.text; // 帖子正文（备忘录备份用）：没正文就不带这个字段，老版指令无感
         return json(res, 200, resp);
       } catch (e) {
@@ -10181,6 +10244,8 @@ const server = http.createServer(async (req, res) => {
         ledgerEmit({ kind: 'comments', url: inputUrl, card: pCard, platform: pPlat, tier: ctier, ok: true, ms: Date.now() - commentsT0, calls: ledCtx.calls, cacheHit: ledCtx.cacheHit, capBudgetBlocked: cap.blockedPaid });
         const resp = {
           ok: true,
+          ui: LU_UI,
+          memoText: luCommentsMemo(r),
           platform: r.platform,
           post: r.post,
           comments: r.comments,
@@ -10438,7 +10503,7 @@ const server = http.createServer(async (req, res) => {
       const payload = JSON.stringify({ v: String(b.v), a: String(b.a || '') });
       igFileMem.set(fid, { payload, exp: Date.now() + 2 * 3600 * 1000 });
       if (USE_REDIS && redisReady) redisCmd(['SET', 'igfile:' + fid, payload, 'EX', '7200']).catch(e => console.log('[ig-mint] redis store FAIL', e.message));
-      return json(res, 200, { ok: true, url: SITE_BASE + '/api/ig-file?id=' + fid, tokenUrl: url });
+      try{traceRecord({platform:'instagram',stage:'ig-mint',ok:true,detail:'ig-file issued'});}catch{} return json(res, 200, { ok: true, url: SITE_BASE + '/api/ig-file?id=' + fid, tokenUrl: url });
     }
     // admin
     if (req.method === 'POST' && u.pathname === '/api/admin/login') {
