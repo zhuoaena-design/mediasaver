@@ -109,7 +109,7 @@ function parseCacheKey(rawUrl, farmat, platId) {
   let f = String(farmat || '').toLowerCase().trim();
   if (platId === 'youtube') f = ['144', '240', '360', '480', '720', '1080', '1440', '2160', 'mp3'].includes(f) ? f : '1080';
   // ytfix125: IG 选档逻辑变更,只升 IG 缓存键版本作废旧小档结果,其它平台缓存不动
-  const cacheVer = (platId === 'instagram' ? 'v9' : 'v8') + (f === 'preview' ? 'pv3' : ''); // ytfix136 ytfix134无拼图结果曾按preview键缓存,升版作废
+  const cacheVer = (platId === 'instagram' ? 'v10' : 'v8') // ytfix143 IG轮播掉图结果作废 + (f === 'preview' ? 'pv3' : ''); // ytfix136 ytfix134无拼图结果曾按preview键缓存,升版作废
   return 'mediasaver:parsecache:' + cacheVer + ':' + crypto.createHash('sha256').update(u + '|' + f).digest('hex');
 }
 
@@ -281,7 +281,7 @@ function parseCacheSet(key, payload, ttlSec) {
 const IMG_PROXY_RULES = [
   { host: /(^|\.)sinaimg\.cn$/i, referer: 'https://weibo.com/' },
   { host: /(^|\.)weibo\.com$/i, referer: 'https://weibo.com/' },
-  { host: /(douyinpic|douyinvod|byteimg|pstatp|snssdk|tiktokcdn|hdslb|biliimg|twimg|fbcdn|cdninstagram)\./i, referer: '' },
+  { host: /(douyinpic|douyinvod|byteimg|pstatp|snssdk|tiktokcdn|hdslb|biliimg|twimg|fbcdn|cdninstagram|ibytedtos|zjcdn|bytecdn)\./i, referer: '' }, // ytfix143
 ];
 function imgProxyRuleFor(rawUrl) {
   try {
@@ -345,7 +345,7 @@ function imgProxyUrl(rawUrl, directFallback) {
 // 代理上游若被 IG CDN 拦(Render 机房 IP),回占位图必被指令判失败;302 让手机
 // 直下签名原图至少多一条路(视频直下失败不等于图片直下失败,签名图床通常裸下
 // 200)。评论附图不带 .d,不受影响。
-const IMG_DIRECT_OK = /(douyinpic|douyinvod|byteimg|pstatp|snssdk|tiktokcdn|hdslb|biliimg|yximgs|qpic|cdninstagram|fbcdn)\./i;
+const IMG_DIRECT_OK = /(douyinpic|douyinvod|byteimg|pstatp|snssdk|tiktokcdn|hdslb|biliimg|yximgs|qpic|cdninstagram|fbcdn|ibytedtos|zjcdn)\./i; // ytfix143
 function imgDirectOk(rawUrl) {
   try { return IMG_DIRECT_OK.test(new URL(String(rawUrl || '')).hostname); } catch { return false; }
 }
@@ -396,7 +396,11 @@ function rewriteImgProxyMedia(result, postUrl, wantPreview) { // ytfix134 wantPr
       if (Array.isArray(m.urls)) outV.urls = m.urls.map(wrapIg);
       return outV;
     }
-    const forceProxy = m.type === 'image' && ((m.role === 'cover' || m.role === 'preview') || /\.(webp|heic|avif)(\?|&|$)/i.test(String(m.url || '')));
+    // ytfix143: 所有图片一律走本站代理——抖音02:16真机一成一败,imgProxy仅2次
+    // 且lastImgPng=null:失败图未进代理(图床不在白名单如ibytedtos/zjcdn,或地址
+    // 无扩展名看不出webp),手机直下webp存不进相册。强制代理后格式嗅探+转PNG+
+    // 扩展名下发统一保证,缓存命中下发时同样生效,不用重解析。
+    const forceProxy = m.type === 'image';
     const out = { ...m, url: rw(m.url, forceProxy) };
     if (Array.isArray(m.variants)) out.variants = m.variants.map(v => (v && typeof v === 'object') ? { ...v, url: rw(v.url) } : v);
     if (Array.isArray(m.urls)) out.urls = m.urls.map(rw);
@@ -446,7 +450,8 @@ function imgMagicFormat(buf) {
 // 转PNG保像素不二次压缩。转换落盘+并发=1排队+成品磁盘缓存6h,内存只留上游
 // 缓冲(<=30MB既有上限),PNG成品流式下发不整文件进内存。ffmpeg已在服(封面/
 // IG/拼图同路),无新依赖(sharp未装,不引入)。
-let lastImgPng = null; // ytfix142诊断:最近一次转PNG fmt/字节/耗时/缓存命中,healthz可见
+let lastImgPng = null;
+let lastImgServe = null; // ytfix143 最近一次图片下发 fmt/bytes/host,healthz可见 // ytfix142诊断:最近一次转PNG fmt/字节/耗时/缓存命中,healthz可见
 let imgPngChain = Promise.resolve();
 function transcodeImageToPngFile(buf, fmt) {
   if (!FFMPEG_BIN || !buf || !buf.length) return Promise.resolve(null);
@@ -615,7 +620,7 @@ async function runSelftest(onlyId) {
   const list = PLATFORMS.filter(p => p.id !== 'other' && (!onlyId || p.id === onlyId));
   const results = [];
   for (const p of list) results.push(await selftestOne(p));
-  return { at: new Date().toISOString(), build: 'ytfix142', results,
+  return { at: new Date().toISOString(), build: 'ytfix143', results,
     summary: { ok: results.filter(r => r.status === '正常').length, bad: results.filter(r => r.status === '异常').length, pending: results.filter(r => r.status === '待测').length } };
 }
 function recordIgProxyFail(stage, detail) {
@@ -758,6 +763,7 @@ async function handleImgProxy(req, res, uParam, sParam) {
       bodyBuf = Buffer.concat(chunks);
     }
     const fmt = imgMagicFormat(bodyBuf);
+    lastImgServe = { at: new Date().toISOString(), fmt: fmt || 'unknown', bytes: bodyBuf.length, host: (() => { try { return new URL(target).hostname; } catch { return '?'; } })() }; // ytfix143
     // ytfix142: jpeg/png/gif原文件直存(字节不动);webp/heic/avif转PNG保像素;
     // 视频封面抽首帧转PNG。转PNG成品落盘流式下发。
     let pngOut = null;
@@ -2067,15 +2073,19 @@ async function ensurePreviewItem(result, rawUrl, platId) {
     if (!result || !Array.isArray(result.media)) return result;
     const has = result.media.some(m => m && m.role === 'preview');
     if (has) { lastPreview = { at: new Date().toISOString(), platform: platId, count: result.media.filter(m => m && m.role === 'preview').length, source: 'payload' }; return result; }
-    if (!/^(douyin|tiktok|xigua|toutiao)$/.test(String(platId || ''))) { lastPreview = { at: new Date().toISOString(), platform: platId, count: 0, source: 'unsupported-platform' }; return result; }
-    const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 8000);
+    // ytfix143: 拼图推广全平台——字节系先抓分享页雪碧图,其余平台(IG等)
+    // 直接走下方ffmpeg抽帧生成(旧版unsupported-platform,真机IG拼图为空)。
+    const byteDance = /^(douyin|tiktok|xigua|toutiao)$/.test(String(platId || ''));
     let html = '', fetchStatus = 0;
-    try {
-      const r = await fetch(rawUrl, { redirect: 'follow', signal: ctl.signal, headers: { 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1', 'Accept-Language': 'zh-CN,zh;q=0.9' } });
-      fetchStatus = r.status;
-      if (r.ok) html = (await r.text()).slice(0, 1500000);
-    } finally { clearTimeout(to); }
-    let pv = previewSpriteFromHtml(html);
+    if (byteDance) {
+      const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 8000);
+      try {
+        const r = await fetch(rawUrl, { redirect: 'follow', signal: ctl.signal, headers: { 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1', 'Accept-Language': 'zh-CN,zh;q=0.9' } });
+        fetchStatus = r.status;
+        if (r.ok) html = (await r.text()).slice(0, 1500000);
+      } finally { clearTimeout(to); }
+    }
+    let pv = byteDance ? previewSpriteFromHtml(html) : null;
     const diag = previewSpriteFromHtml.diag || {};
     // ytfix138: 分享页/载荷都拿不到雪碧图(137实证hasKey=1/cand=0)时不再回空——
     // 选最小够用视频档,下发本站 /api/preview-grid/<id>.jpg,手机下载时服务器
@@ -2086,7 +2096,13 @@ async function ensurePreviewItem(result, rawUrl, platId) {
       for (const m of result.media) {
         if (!m || m.type !== 'video') continue;
         const cands = (Array.isArray(m.variants) && m.variants.length) ? m.variants : [m];
-        for (const v of cands) if (v && typeof v.url === 'string' && /^https?:\/\//i.test(v.url) && !v.url.includes('/api/')) vids.push({ url: v.url, w: Number(v.width) || 0, h: Number(v.height) || 0 });
+        for (const v of cands) {
+          if (!v || typeof v.url !== 'string' || !/^https?:\/\//i.test(v.url)) continue;
+          if (!v.url.includes('/api/')) { vids.push({ url: v.url, w: Number(v.width) || 0, h: Number(v.height) || 0 }); continue; }
+          // ytfix143: IG视频下发前已被合流代理包装,解包短ID取源视频直链抽帧
+          const idm = v.url.match(/\/api\/ig-proxy\/([a-f0-9]{32})/i);
+          if (idm) { const pp = await igProxyResolveId(idm[1]); if (pp && pp.v) vids.push({ url: pp.v, w: Number(v.width) || 0, h: Number(v.height) || 0 }); }
+        }
       }
       vids.sort((a, b) => ((a.w * a.h) || 9e12) - ((b.w * b.h) || 9e12));
       const pick = vids.find(v => Math.min(v.w, v.h) >= 360) || vids[0];
@@ -2127,7 +2143,7 @@ async function generatePreviewGridFile(videoUrl, id) {
     const totalTo = setTimeout(() => ctl.abort(), 45000);
     let bytes = 0;
     try {
-      const r = await fetch(videoUrl, { redirect: 'follow', signal: ctl.signal, headers: { 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1', 'Referer': 'https://www.douyin.com/' } });
+      const r = await fetch(videoUrl, { redirect: 'follow', signal: ctl.signal, headers: { 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1', 'Referer': /cdninstagram|fbcdn/i.test(videoUrl) ? 'https://www.instagram.com/' : 'https://www.douyin.com/' } });
       if (!r.ok || !r.body) throw new Error('video HTTP ' + r.status);
       const ws = fs.createWriteStream(src);
       let stall = null;
@@ -6422,6 +6438,16 @@ function igPickVideoVersion(vv, source) {
 function extractIgNode(node, out, st) {
   if (!node || typeof node !== 'object') return;
   st = st || { coverUsed: false };
+  // ytfix143: 轮播优先——父节点常同时带display_url/image_versions2(首图),
+  // 旧版先走display_url分支return,carousel_media永不展开,轮播只剩1-2项
+  // (真机media=2 vs此前6)。子条目可能包一层{node}/{media}。
+  const carKids = Array.isArray(node.carousel_media) ? node.carousel_media : [];
+  const sideEdges = node.edge_sidecar_to_children && Array.isArray(node.edge_sidecar_to_children.edges) ? node.edge_sidecar_to_children.edges : [];
+  if (carKids.length || sideEdges.length) {
+    const kids = carKids.length ? carKids : sideEdges;
+    for (const k of kids) extractIgNode((k && (k.node || k.media)) || k, out, st);
+    return;
+  }
   // GraphQL 形态（shortcode_media）：display_url / video_url / 轮播子节点
   if (typeof node.display_url === 'string' || typeof node.video_url === 'string') {
     // ytfix100: display_url常是中档,display_resources/image_versions2里可能有更大档,一并评分取最大
@@ -7387,6 +7413,16 @@ async function parseInstagramViaSession(url) {
   };
   let media = extractDedup(srcNode);
   if (!media.length && srcNode !== node) media = extractDedup(node);
+  // ytfix143: 轮播完整性——口味竞争按视频面积选srcNode,胜出口味若非轮播
+  // 节点只剩video+cover=2项。各口味提取取媒体最多者(仅轮播帖,不动Reel线)。
+  if (isCarousel) {
+    for (const cand of [node, appNode, claimedNode]) {
+      if (!cand) continue;
+      const cm = extractDedup(cand);
+      if (cm.length > media.length) media = cm;
+    }
+    try { traceRecord({ platform: 'instagram', stage: 'ig-carousel', ok: media.length > 2, detail: 'children=' + node.carousel_media.length + ' media=' + media.length }); } catch {}
+  }
   if (!media.length) throw new Error('IG 会话通道没有返回媒体');
   const vv = Array.isArray(node.video_versions) ? node.video_versions : [];
   const topV = vv.reduce((mx, c) => Math.max(mx, (Number(c && c.width) || 0) * (Number(c && c.height) || 0)), 0);
@@ -7459,7 +7495,9 @@ async function parseInstagramViaTikHub(url) {
     return { media: mediaS, text: makeText({ author: authorS }, url) };
   }
   const data = await tikhub('/api/v1/instagram/v2/fetch_post_info?code_or_url=' + encodeURIComponent(url));
-  const node = deepFindWhere(data, o => o && typeof o === 'object' && (o.video_versions || (o.image_versions2 && o.image_versions2.candidates) || o.carousel_media || typeof o.display_url === 'string'));
+  // ytfix143: 先找轮播父节点,深搜首命中可能是轮播子条目,只剩一张图
+  const node = deepFindWhere(data, o => o && typeof o === 'object' && ((Array.isArray(o.carousel_media) && o.carousel_media.length) || (o.edge_sidecar_to_children && Array.isArray(o.edge_sidecar_to_children.edges) && o.edge_sidecar_to_children.edges.length)))
+    || deepFindWhere(data, o => o && typeof o === 'object' && (o.video_versions || (o.image_versions2 && o.image_versions2.candidates) || o.carousel_media || typeof o.display_url === 'string'));
   const out = [];
   if (node) extractIgNode(node, out);
   if (!out.length) collectMedia(data, out);
@@ -7549,7 +7587,9 @@ async function parseThreadsViaTikHub(url) {
   const codeM = String(url).match(/threads\.(?:net|com)\/(?:@[^/]+\/)?(?:post|t)\/([A-Za-z0-9_-]+)/i);
   const q = codeM ? 'post_id=' + encodeURIComponent(codeM[1]) : 'url=' + encodeURIComponent(url);
   const data = await tikhub('/api/v1/threads/web/fetch_post_detail_v2?' + q);
-  const node = deepFindWhere(data, o => o && typeof o === 'object' && (o.video_versions || (o.image_versions2 && o.image_versions2.candidates) || o.carousel_media || typeof o.display_url === 'string'));
+  // ytfix143: 先找轮播父节点,深搜首命中可能是轮播子条目,只剩一张图
+  const node = deepFindWhere(data, o => o && typeof o === 'object' && ((Array.isArray(o.carousel_media) && o.carousel_media.length) || (o.edge_sidecar_to_children && Array.isArray(o.edge_sidecar_to_children.edges) && o.edge_sidecar_to_children.edges.length)))
+    || deepFindWhere(data, o => o && typeof o === 'object' && (o.video_versions || (o.image_versions2 && o.image_versions2.candidates) || o.carousel_media || typeof o.display_url === 'string'));
   const out = [];
   if (node) extractIgNode(node, out);
   if (!out.length) collectMedia(data, out);
@@ -9968,7 +10008,7 @@ const server = http.createServer(async (req, res) => {
       return res.end(abuf);
     }
     if (req.method === 'GET' && u.pathname === '/admin') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(ADMIN_HTML); }
-    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix142', lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, lastPreview, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, lastIgProxyCodec, lastIgUpstream, lastIgAudio, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, lastImgPng, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
+    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix143', lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, lastPreview, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, lastIgProxyCodec, lastIgUpstream, lastIgAudio, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, lastImgPng, lastImgServe, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
     if (req.method === 'GET' && u.pathname === '/') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(homePageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/platforms') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(platformsPageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/update') {
