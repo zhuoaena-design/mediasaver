@@ -630,7 +630,7 @@ async function runSelftest(onlyId) {
   const list = PLATFORMS.filter(p => p.id !== 'other' && (!onlyId || p.id === onlyId));
   const results = [];
   for (const p of list) results.push(await selftestOne(p));
-  return { at: new Date().toISOString(), build: 'ytfix152', results,
+  return { at: new Date().toISOString(), build: 'ytfix153', results,
     summary: { ok: results.filter(r => r.status === '正常').length, bad: results.filter(r => r.status === '异常').length, pending: results.filter(r => r.status === '待测').length } };
 }
 function recordIgProxyFail(stage, detail) {
@@ -1858,8 +1858,10 @@ const LU_SIG = '@Yelan516_';
 const LU_UI = {
   v: 1,
   menuTitle: 'LU保存助手为你：',
-  menuItems: ['📥 一键全存','📁 存到文件','🖼️ 保存图片','🎬 保存视频','🌅 保存封面','🎵 提取音频','📄 复制文案','📝 备份到备忘录','🎞️ 视频预览拼图 · 分镜网格','💬 热门评论','✨ 实况照片','🛠️ 反馈'],
-  menuItemsText: '📥 一键全存\n📁 存到文件\n🖼️ 保存图片\n🎬 保存视频\n🌅 保存封面\n🎵 提取音频\n📄 复制文案\n📝 备份到备忘录\n🎞️ 视频预览拼图 · 分镜网格\n💬 热门评论\n✨ 实况照片\n🛠️ 反馈',
+  menuItems: ['🌸 一键全存 · 全部保存','💾 存到文件 · 文件归档','📸 保存图片 · 最高档直存','🎬 保存视频 · 最高画质','🖼️ 保存封面 · 高清大图','🎧 提取音频 · 原声提取','📋 复制文案 · 标题正文','◎ 实况照片 · 动态 Live 图','📥 备份到备忘录 · 整帖保存','🎞️ 视频预览拼图 · 分镜网格','💬 热门评论 · 点赞最高','💌 反馈给卖家'],
+  menuItemsText: '🌸 一键全存 · 全部保存\n💾 存到文件 · 文件归档\n📸 保存图片 · 最高档直存\n🎬 保存视频 · 最高画质\n🖼️ 保存封面 · 高清大图\n🎧 提取音频 · 原声提取\n📋 复制文案 · 标题正文\n◎ 实况照片 · 动态 Live 图\n📥 备份到备忘录 · 整帖保存\n🎞️ 视频预览拼图 · 分镜网格\n💬 热门评论 · 点赞最高\n💌 反馈给卖家',
+  // ytfix153: 菜单文字->保存模式 映射服务器下发,指令用两次获取字典值代替12个如果块;短版键保留兼容
+  menuMap: {'🌸 一键全存 · 全部保存': '全存', '💾 存到文件 · 文件归档': '文件', '📸 保存图片 · 最高档直存': '图片', '🎬 保存视频 · 最高画质': '视频', '🖼️ 保存封面 · 高清大图': '封面', '🎧 提取音频 · 原声提取': '音频', '📋 复制文案 · 标题正文': '文本', '◎ 实况照片 · 动态 Live 图': '实况', '📥 备份到备忘录 · 整帖保存': '备忘录', '🎞️ 视频预览拼图 · 分镜网格': '拼图', '💬 热门评论 · 点赞最高': '评论', '💌 反馈给卖家': '反馈', '📥 一键全存': '全存', '📁 存到文件': '文件', '🖼️ 保存图片': '图片', '🎬 保存视频': '视频', '🌅 保存封面': '封面', '🎵 提取音频': '音频', '📄 复制文案': '文本', '📝 备份到备忘录': '备忘录', '🎞️ 视频预览拼图 · 分镜网格': '拼图', '💬 热门评论': '评论', '✨ 实况照片': '实况', '🛠️ 反馈': '反馈'},
   sig: LU_SIG,
   notify: {
     title: 'LU保存助手',
@@ -10583,7 +10585,7 @@ const server = http.createServer(async (req, res) => {
       return res.end(abuf);
     }
     if (req.method === 'GET' && u.pathname === '/admin') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(ADMIN_HTML); }
-    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix152', lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, lastPreview, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, lastIgProxyCodec, lastIgUpstream, lastIgAudio, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, lastImgPng, lastImgServe, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
+    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix153', lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, lastPreview, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, lastIgProxyCodec, lastIgUpstream, lastIgAudio, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, lastImgPng, lastImgServe, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
     if (req.method === 'GET' && u.pathname === '/') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(homePageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/platforms') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(platformsPageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/update') {
