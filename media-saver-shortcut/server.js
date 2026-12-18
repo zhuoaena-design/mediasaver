@@ -109,7 +109,7 @@ function parseCacheKey(rawUrl, farmat, platId) {
   let f = String(farmat || '').toLowerCase().trim();
   if (platId === 'youtube') f = ['144', '240', '360', '480', '720', '1080', '1440', '2160', 'mp3'].includes(f) ? f : '1080';
   // ytfix125: IG 选档逻辑变更,只升 IG 缓存键版本作废旧小档结果,其它平台缓存不动
-  const cacheVer = (platId === 'instagram' ? 'v12' : platId === 'douyin' ? 'v9' : 'v8') + (f === 'preview' ? 'pv3' : ''); // ytfix144 douyin cache bump
+  const cacheVer = (platId === 'instagram' ? 'v13' : platId === 'douyin' ? 'v9' : 'v8') + (f === 'preview' ? 'pv3' : ''); // ytfix144 douyin cache bump
   return 'mediasaver:parsecache:' + cacheVer + ':' + crypto.createHash('sha256').update(u + '|' + f).digest('hex');
 }
 
@@ -620,7 +620,7 @@ async function runSelftest(onlyId) {
   const list = PLATFORMS.filter(p => p.id !== 'other' && (!onlyId || p.id === onlyId));
   const results = [];
   for (const p of list) results.push(await selftestOne(p));
-  return { at: new Date().toISOString(), build: 'ytfix146', results,
+  return { at: new Date().toISOString(), build: 'ytfix147', results,
     summary: { ok: results.filter(r => r.status === '正常').length, bad: results.filter(r => r.status === '异常').length, pending: results.filter(r => r.status === '待测').length } };
 }
 function recordIgProxyFail(stage, detail) {
@@ -2260,8 +2260,11 @@ function coverUpgradeCands(u) {
   if (/pbs\.twimg\.com\/media\//i.test(x)) add(x.replace(/([?&]name=)[^&]+/i, '$1orig') + (/[?&]name=/i.test(x) ? '' : (x.includes('?') ? '&' : '?') + 'name=orig'));
   if (/i\.pinimg\.com\/(236x|474x|564x|736x)\//i.test(x)) add(x.replace(/i\.pinimg\.com\/(236x|474x|564x|736x)\//i, 'i.pinimg.com/originals/'));
   if (/(fbcdn\.net|cdninstagram\.com)/i.test(x)) {
+    add(x.replace(/stp=[^&]*/i, 'stp=dst-jpg_e35_s1440x1440'));
+    add(x.replace(/stp=[^&]*/i, 'stp=dst-jpg_e35_s1080x1080'));
     add(x.replace(/_s\d+x\d+/gi, '').replace(/_p\d+x\d+/gi, '').replace(/stp=dst-jpg_[^&]*/i, 'stp=dst-jpg'));
     add(x.replace(/stp=[^&]*/i, 'stp=dst-jpg'));
+    add(x.replace(/([?&])stp=[^&]*&?/i, '$1').replace(/[?&]$/, ''));
   }
   if (/i\.vimeocdn\.com/i.test(x)) { add(x.replace(/_d_\d+x\d+/i, '_d_1920x1080').replace(/_(\d{2,4})(?=\.(jpe?g|png|webp))/i, '_1920')); add(x.replace(/_d_\d+x\d+/i, '_d_1280x720').replace(/_(\d{2,4})(?=\.(jpe?g|png|webp))/i, '_1280')); }
   if (/static-cdn\.jtvnw\.net/i.test(x)) add(x.replace(/-\d+x\d+(?=\.(jpe?g|png|webp))/i, '-1920x1080'));
@@ -2295,6 +2298,24 @@ async function probeImageSize(u) {
   } catch {}
   return 0;
 }
+function imgDimsFromBuf(buf){
+  try{
+    if(buf.length>24 && buf[0]===0x89 && buf[1]===0x50) return {w:buf.readUInt32BE(16),h:buf.readUInt32BE(20)};
+    if(buf.length>4 && buf[0]===0xff && buf[1]===0xd8){ let i=2; while(i+9<buf.length){ if(buf[i]!==0xff){i++;continue;} const mk=buf[i+1]; if(mk>=0xc0&&mk<=0xcf&&mk!==0xc4&&mk!==0xc8&&mk!==0xcc) return {h:buf.readUInt16BE(i+5),w:buf.readUInt16BE(i+7)}; const len=buf.readUInt16BE(i+2); if(len<2) break; i+=2+len; } }
+    if(buf.length>30 && buf.toString('ascii',0,4)==='RIFF' && buf.toString('ascii',12,16)==='VP8X') return {w:1+(buf[24]|buf[25]<<8|buf[26]<<16),h:1+(buf[27]|buf[28]<<8|buf[29]<<16)};
+  }catch{} return {w:0,h:0};
+}
+async function probeImageDims(u){
+  try{
+    const ctl=new AbortController(); const to=setTimeout(()=>ctl.abort(),4000); let r;
+    try{ r=await fetch(u,{signal:ctl.signal,redirect:'follow',headers:{'User-Agent':'Mozilla/5.0',Range:'bytes=0-262143',Referer:/cdninstagram|fbcdn/i.test(u)?'https://www.instagram.com/':'https://www.google.com/'}}); } finally{clearTimeout(to);}
+    const ct=(r.headers.get('content-type')||'').toLowerCase();
+    const cr=r.headers.get('content-range')||'';
+    const total=Number((cr.match(/\/(\d+)$/)||[])[1])||Number(r.headers.get('content-length'))||0;
+    const buf=Buffer.from(await r.arrayBuffer());
+    if((r.ok||r.status===206)&&ct.startsWith('image/')){ const d=imgDimsFromBuf(buf); return {bytes:total||buf.length,w:d.w,h:d.h}; }
+  }catch{} return {bytes:0,w:0,h:0};
+}
 const coverUpgradeMemo = new Map();
 async function upgradeCoverInResult(result) {
   try {
@@ -2306,19 +2327,21 @@ async function upgradeCoverInResult(result) {
     for (let i = 0; i < result.media.length; i++) {
       const m = result.media[i];
       if (!m || m.type !== 'image' || typeof m.url !== 'string' || !/(cdninstagram\.com|fbcdn\.net)/i.test(m.url)) continue;
-      if (!/[_](?:s|p)\d{3,4}x\d{3,4}/i.test(m.url)) continue;
+      // ytfix147: 不再要求尺寸token——实测990档URL可无token,旧门控使升档永不触发
       if (coverUpgradeMemo.has(m.url)) { const v = coverUpgradeMemo.get(m.url); if (v && v !== m.url) result.media[i] = { ...m, url: v }; continue; }
       const cands = coverUpgradeCands(m.url);
       if (!cands.length) continue;
-      const curSize = await probeImageSize(m.url);
-      let swapped = '';
+      const cur = await probeImageDims(m.url);
+      let swapped = '', swapDims = null;
       for (const cand of cands) {
-        const sz = await probeImageSize(cand);
-        if (sz > 1 && curSize > 1 && sz > curSize) { swapped = cand; break; }
+        const cd = await probeImageDims(cand);
+        if (cd.w && cur.w && cd.w * cd.h > cur.w * cur.h) { swapped = cand; swapDims = cd; break; }
+        if (!cd.w && cd.bytes > 1 && cur.bytes > 1 && cd.bytes > cur.bytes * 1.3) { swapped = cand; swapDims = cd; break; }
       }
+      try { traceRecord({ platform: 'instagram', stage: 'ig-image-upgrade', ok: !!swapped, w: (swapDims && swapDims.w) || cur.w, h: (swapDims && swapDims.h) || cur.h, bytes: (swapDims && swapDims.bytes) || cur.bytes, detail: 'cur=' + cur.w + 'x' + cur.h + '/' + cur.bytes + ' swapped=' + (swapped ? 1 : 0) }); } catch {}
       if (coverUpgradeMemo.size > 1000) coverUpgradeMemo.clear();
       coverUpgradeMemo.set(m.url, swapped || m.url);
-      if (swapped) { result.media[i] = { ...m, url: swapped }; console.log('[parse] ig image upgraded', m.url.slice(0, 60), '->', swapped.slice(0, 60)); }
+      if (swapped) { result.media[i] = { ...m, url: swapped, width: (swapDims && swapDims.w) || m.width, height: (swapDims && swapDims.h) || m.height }; console.log('[parse] ig image upgraded', m.url.slice(0, 60), '->', swapped.slice(0, 60)); }
     }
     let coverIdxs = result.media.map((x, i) => (x && x.role === 'cover' && typeof x.url === 'string') ? i : -1).filter(i => i >= 0);
     if (!coverIdxs.length) {
@@ -3206,7 +3229,7 @@ async function parseViaSaver(url, farmat) {
       body: (typeof src.caption === 'string' && src.caption) || (typeof src.description === 'string' && src.description) || (typeof src.desc === 'string' && src.desc) || (typeof src.text === 'string' && src.text) || '',
       author: (typeof src.author === 'string' && src.author) || (typeof src.username === 'string' && src.username) || (typeof src.nickname === 'string' && src.nickname) || '',
     };
-    if (parts.title || parts.body) { st = parts; break; }
+    if (parts.title || parts.body || parts.author) { st = parts; break; } // ytfix147 作者-only也保留
   }
   // TikTok 图文帖实测（2026-12-07）：通道载荷常缺作者，但链接本身带 @用户名——作者为空时
   // 拿它兜底（只兜底，载荷给了作者绝不覆盖）
@@ -3222,7 +3245,11 @@ async function parseViaSaver(url, farmat) {
   }
   // ytfix135: IG 时深扫载荷音轨随返回值带出(media 不动);无声预备兜底合流用
   const igAudioHit = /instagram\.com/i.test(url) ? igDeepAudioUrl(d) : null;
-  return { media, text: makeText(st || {}, url), ...(igAudioHit ? { audioUrl: igAudioHit.url, audioSource: igAudioHit.source } : {}) };
+  if (/instagram\.com/i.test(url)) { try { const im = media.find(m => m.type === 'image' && m.role !== 'cover'); traceRecord({ platform: 'instagram', stage: 'ig-image', ok: !!im, w: (im && im.width) || 0, h: (im && im.height) || 0, detail: 'via=saver media=' + media.length }); } catch {} }
+  const saverParts = st || {};
+  if (/instagram\.com/i.test(url) && !saverParts.body && !saverParts.title) saverParts.body = strFieldDeep(d, ['caption_text', 'caption']);
+  if (/instagram\.com/i.test(url) && !saverParts.author) saverParts.author = strFieldDeep(d, ['username']);
+  return { media, text: makeText(saverParts, url), ...(igAudioHit ? { audioUrl: igAudioHit.url, audioSource: igAudioHit.source } : {}) };
 }
 
 // ===== 国内解析通道（TikHub）：抖音/小红书/快手/B站/微博/西瓜/头条/皮皮虾/知乎/公众号，失败自动回落到免费解析 =====
@@ -10124,7 +10151,7 @@ const server = http.createServer(async (req, res) => {
       return res.end(abuf);
     }
     if (req.method === 'GET' && u.pathname === '/admin') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(ADMIN_HTML); }
-    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix146', lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, lastPreview, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, lastIgProxyCodec, lastIgUpstream, lastIgAudio, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, lastImgPng, lastImgServe, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
+    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix147', lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, lastPreview, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, lastIgProxyCodec, lastIgUpstream, lastIgAudio, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, lastImgPng, lastImgServe, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
     if (req.method === 'GET' && u.pathname === '/') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(homePageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/platforms') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(platformsPageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/update') {
@@ -10357,14 +10384,14 @@ const server = http.createServer(async (req, res) => {
         v.card.useCount++; v.card.lastUsedAt = new Date().toISOString(); saveData(data);
         recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: true, ms: Date.now() - parseT0 });
         ledgerEmit({ url: String(b.url || ''), card: pCard, platform: pPlat, tier: ctier, ok: true, ms: Date.now() - parseT0, calls: ledCtx.calls, cacheHit: ledCtx.cacheHit, capBudgetBlocked: cap.blockedPaid });
-        traceRecord({ platform: pPlat, stage: 'parse', ok: true, ...mediaTraceSummary(r.media), detail: 'cacheHit=' + (ledCtx.cacheHit ? 1 : 0) + ' farmat=' + String(b.farmat || '') + ' media=' + (r.media || []).length + ' preview=' + (r.media || []).filter(m => m && m.role === 'preview').length }); // ytfix136
+        traceRecord({ platform: pPlat, stage: 'parse', ok: true, ...mediaTraceSummary(r.media), detail: 'cacheHit=' + (ledCtx.cacheHit ? 1 : 0) + ' farmat=' + String(b.farmat || '') + ' media=' + (r.media || []).length + ' preview=' + (r.media || []).filter(m => m && m.role === 'preview').length + ' text=' + ((r.text && r.text.platformCn) || '') + '/' + (((r.text && r.text.title) || '').length) }); // ytfix147
         // ytfix145: 下发层补齐 text——旧缓存/某口味 caption 没抓到时 text 为 null 或
         // title/platformCn 为空,指令文件名就成 LU-未命名帖子。平台名按链接补,
         // 标题回退正文首行/作者;克隆后改,不污染缓存对象。
         const rText = r.text ? { ...r.text } : { title: '', body: '', author: '', url: purl, platform: pPlat, platformCn: '' };
         if (!rText.platformCn) rText.platformCn = (PLATFORMS.find(x => x.id === pPlat) || {}).name || '';
         if (!rText.platform) rText.platform = pPlat;
-        if (!rText.title) rText.title = String(rText.body || '').split(/\r?\n/)[0].trim() || rText.author || '';
+        if (!rText.title) rText.title = String(rText.body || '').split(/\r?\n/)[0].trim() || rText.author || (rText.platformCn ? rText.platformCn + '帖子' : '帖子'); // ytfix147 标题永不空
         const resp = { ok: true, ui: LU_UI, fileName: luFileName(rText, pPlat), memoText: luMemoText(rText, purl), copyText: luCopyText(rText), media: r.media, platform: pPlat, daysLeft: daysLeftOf(v.card), expiresAt: v.card.expiresAt, text: rText };
         return json(res, 200, resp);
       } catch (e) {
