@@ -109,7 +109,7 @@ function parseCacheKey(rawUrl, farmat, platId) {
   let f = String(farmat || '').toLowerCase().trim();
   if (platId === 'youtube') f = ['144', '240', '360', '480', '720', '1080', '1440', '2160', 'mp3'].includes(f) ? f : '1080';
   // ytfix125: IG 选档逻辑变更,只升 IG 缓存键版本作废旧小档结果,其它平台缓存不动
-  const cacheVer = (platId === 'instagram' ? 'v13' : platId === 'douyin' ? 'v9' : 'v8') + (f === 'preview' ? 'pv3' : ''); // ytfix144 douyin cache bump
+  const cacheVer = (platId === 'instagram' ? 'v14' : platId === 'douyin' ? 'v10' : (platId === 'zhihu' || platId === 'vimeo' || platId === 'twitch') ? 'v9' : 'v8') + (f === 'preview' ? 'pv3' : ''); // ytfix148 zhihu/vimeo/twitch v9; ytfix149 IG embed升档 v14; ytfix150 douyin图文构成修复 v10
   return 'mediasaver:parsecache:' + cacheVer + ':' + crypto.createHash('sha256').update(u + '|' + f).digest('hex');
 }
 
@@ -119,12 +119,12 @@ function parseUrlExpiry(rawUrl, nowSec) {
   try { u = new URL(rawUrl); } catch { return { exp: null, signed: false }; }
   // 本站代理令牌地址（/api/yt-proxy、/api/bili-proxy、/api/ig-proxy、/api/ig-file）：
   // 令牌签发后 2 小时有效，解析时刻即签发时刻
-  if (/\/(yt|bili|ig)-proxy(\/|$)/.test(u.pathname) || /\/ig-file$/.test(u.pathname)) {
+  if (/\/(yt|bili|ig|hls)-proxy(\/|$)/.test(u.pathname) || /\/ig-file$/.test(u.pathname)) { // ytfix148 hls-proxy 同 2h
     return { exp: nowSec + PARSE_CACHE_PROXY_TTL_SEC, signed: true };
   }
   const q = u.searchParams;
   const epochOf = (v) => { const n = Number(v); return Number.isFinite(n) && n > 1e9 && n < 4e9 ? Math.floor(n) : null; };
-  let exp = epochOf(q.get('expire')) ?? epochOf(q.get('expires')) ?? epochOf(q.get('exp'))
+  let exp = epochOf(q.get('expire')) ?? epochOf(q.get('expires')) ?? epochOf(q.get('exp')) ?? epochOf(q.get('expiration')) // ytfix148 知乎直链 expiration=epoch(约1h)
     ?? epochOf(q.get('x-expires')) ?? epochOf(q.get('deadline')) ?? epochOf(q.get('Expires'));
   if (!exp && q.get('oe')) { // fbcdn/cdninstagram 的 oe= 是十六进制 epoch
     const h = parseInt(q.get('oe'), 16);
@@ -392,6 +392,7 @@ function rewriteImgProxyMedia(result, postUrl, wantPreview) { // ytfix134 wantPr
         return igProxyUrl(u, '', postUrl); // ytfix122: 短ID+.mp4,弃长令牌
       };
       const outV = { ...m, url: wrapIg(m.url) };
+      if (!outV.role && outV.type) { outV.role = outV.type; changed = true; } // ytfix150 role显式下发,防指令角色变量残留上一项(cover)误过滤正文条目
       if (Array.isArray(m.variants)) outV.variants = m.variants.map(v => (v && typeof v === 'object') ? { ...v, url: wrapIg(v.url) } : v);
       if (Array.isArray(m.urls)) outV.urls = m.urls.map(wrapIg);
       return outV;
@@ -402,6 +403,7 @@ function rewriteImgProxyMedia(result, postUrl, wantPreview) { // ytfix134 wantPr
     // 扩展名下发统一保证,缓存命中下发时同样生效,不用重解析。
     const forceProxy = m.type === 'image';
     const out = { ...m, url: rw(m.url, forceProxy) };
+    if (!out.role && out.type) { out.role = out.type; changed = true; } // ytfix150 同上:抖音单图图文[cover,正文图无role]保存图片被过滤为0的修复
     if (Array.isArray(m.variants)) out.variants = m.variants.map(v => (v && typeof v === 'object') ? { ...v, url: rw(v.url) } : v);
     if (Array.isArray(m.urls)) out.urls = m.urls.map(rw);
     return out;
@@ -569,7 +571,7 @@ function traceRecord(e) {
 function mediaTraceSummary(media) {
   const m = (media || []).find(x => x && x.type === 'video') || (media || [])[0] || {};
   const u = String(m.url || '');
-  const rewrite = u.includes('/api/ig-proxy/') ? 'ig-proxy-short' : u.includes('/api/img-proxy/') ? 'img-proxy-short'
+  const rewrite = u.includes('/api/ig-proxy/') ? 'ig-proxy-short' : u.includes('/api/hls-proxy/') ? 'hls-proxy-short' : u.includes('/api/img-proxy/') ? 'img-proxy-short'
     : u.includes('/api/ig-file') ? 'ig-file' : u.includes('?t=') ? 'LONG-TOKEN' : 'direct';
   return { type: m.type || '', w: m.width || 0, h: m.height || 0, bitrate: m.bitrate || m.bandwidth || 0, rewrite,
     types: (media || []).map(x => (x.type||'?') + (x.role ? ':' + x.role : '')).join(','), count: (media || []).length, cover: (media || []).some(x => x && x.role === 'cover'), preview: (media || []).filter(x => x && x.role === 'preview').length };
@@ -620,7 +622,7 @@ async function runSelftest(onlyId) {
   const list = PLATFORMS.filter(p => p.id !== 'other' && (!onlyId || p.id === onlyId));
   const results = [];
   for (const p of list) results.push(await selftestOne(p));
-  return { at: new Date().toISOString(), build: 'ytfix147', results,
+  return { at: new Date().toISOString(), build: 'ytfix150', results,
     summary: { ok: results.filter(r => r.status === '正常').length, bad: results.filter(r => r.status === '异常').length, pending: results.filter(r => r.status === '待测').length } };
 }
 function recordIgProxyFail(stage, detail) {
@@ -846,7 +848,7 @@ function douyinCoverNeedsReparse(media) {
 // 只缓存 parseMedia 的成功返回值 {media, text}；抛错/空结果天然不进缓存
 // （异常从 parseMedia 直接冒泡，走到处理器既有 catch，失败记录逻辑不变）。
 async function parseMediaCached(rawUrl, farmat, platId) {
-  if (PARSE_CACHE_OFF) return rewriteImgProxyMedia(await upgradeCoverInResult(await parseMediaYtRetry(rawUrl, farmat, platId)), rawUrl, String(farmat || '').trim().toLowerCase() === 'preview');
+  if (PARSE_CACHE_OFF) return rewriteImgProxyMedia(await upgradeCoverInResult(await parseMediaYtRetry(rawUrl, farmat, platId), rawUrl), rawUrl, String(farmat || '').trim().toLowerCase() === 'preview');
   const key = parseCacheKey(rawUrl, farmat, platId);
   const hit = await parseCacheGet(key).catch(() => null);
   if (hit && Array.isArray(hit.media) && hit.media.length) {
@@ -867,7 +869,7 @@ async function parseMediaCached(rawUrl, farmat, platId) {
       // ytfix106: 缓存命中也要升抖音封面——旧缓存封面594x792,upgradeDouyinCover此前只在未命中解析时跑,
       // 命中永远小图。免费抓分享页,只在封面偏小/缺失时抓(函数内门控),不花付费调用。
       const hit2 = platId === 'douyin' ? { ...hit, media: await upgradeDouyinCover([...hit.media], rawUrl) } : hit;
-      const hitOut = await upgradeCoverInResult(hit2);
+      const hitOut = await upgradeCoverInResult(hit2, rawUrl);
       if (platId === 'douyin') { const c = (hitOut.media || []).find(x => x && x.role === 'cover'); console.log('[parse] douyin cover final(cache-hit)', c ? c.url.slice(0, 140) : 'NONE'); }
       // ytfix110: 抖音缓存封面探不活且分享页刷新也救不回时,同链接6小时内重解析一次拿新签名档,
       // 否则死封面被缓存钉住,img-proxy只能回68字节占位图,指令判成功0失败1。
@@ -890,7 +892,7 @@ async function parseMediaCached(rawUrl, farmat, platId) {
     console.log('[parse-cache] youtube hit expired, reparse', String(rawUrl).slice(0, 80));
     parseCacheMem.delete(key);
   }
-  let r = await upgradeCoverInResult(await parseMediaYtRetry(rawUrl, farmat, platId));
+  let r = await upgradeCoverInResult(await parseMediaYtRetry(rawUrl, farmat, platId), rawUrl);
   if (String(farmat || '').trim().toLowerCase() === 'preview') r = await ensurePreviewItem(r, rawUrl, platId); // ytfix136
   // ytfix40: 完整性校验不过的结果（r.noCache，如公众号残缺）只下发不缓存，下次重解析
   if (String(farmat || '').trim().toLowerCase() === 'preview' && !(r && Array.isArray(r.media) && r.media.some(m => m && m.role === 'preview'))) console.log('[parse-cache] skip preview-miss plat=' + platId); // ytfix136 无拼图不缓存,重试可再补取
@@ -2316,8 +2318,60 @@ async function probeImageDims(u){
     if((r.ok||r.status===206)&&ct.startsWith('image/')){ const d=imgDimsFromBuf(buf); return {bytes:total||buf.length,w:d.w,h:d.h}; }
   }catch{} return {bytes:0,w:0,h:0};
 }
+
+// ytfix149: IG免费大档路线(无新增付费调用)。stp改写被oh签名绑定必403(swapped=0实证),
+// 改拿IG自己签发的无尺寸档:公开embed页display_url的stp=dst-jpg_e35(无_s/_p)实测
+// 4096x2730(轮播样本Dg9-nFMEj4m,2026-12-18本地探活);media/?size=l重定向给签名的
+// s1080档作第二候选。全部探活真实尺寸、面积更大才替换,失败保留原档。
+function igEmbedParseCands(html) {
+  const out = []; const seen = new Map();
+  const clean = u => String(u || '').replace(/\\\//g, '/').replace(/\\u0026/gi, '&').replace(/&amp;/g, '&');
+  const add = u => {
+    u = clean(u);
+    if (!/^https:\/\//i.test(u) || !/(cdninstagram\.com|fbcdn\.net)/i.test(u)) return;
+    let key = u; try { const x = new URL(u); key = x.pathname; } catch { return; }
+    const stp = (u.match(/[?&]stp=([^&]*)/i) || [])[1] || '';
+    const score = (/(_s\d+x\d+|_p\d+x\d+|^c[\d.]+a?_)/i.test(stp) ? 0 : 2) + (/dst-jpg_e35/i.test(stp) ? 1 : 0);
+    const prev = seen.get(key);
+    if (prev) { if (score > prev.score) { prev.url = u; prev.score = score; } return; }
+    const item = { url: u, via: 'embed', score }; seen.set(key, item); out.push(item);
+  };
+  const norm = String(html || '').replace(/\\+\//g, '/').replace(/\\"/g, '"').replace(/\\u0026/gi, '&');
+  for (const m of norm.matchAll(/display_url":"(https:\/\/[^"]+)"/g)) add(m[1]);
+  for (const m of String(html || '').matchAll(/EmbeddedMediaImage"[^>]*\ssrc="([^"]+)"/g)) add(m[1]);
+  return out.sort((a, b) => b.score - a.score).slice(0, 12);
+}
+const igEmbedMemo = new Map();
+async function igFreeImageCands(rawUrl, single) {
+  const cm = String(rawUrl || '').match(/instagram\.com\/(?:p|reel|reels|tv)\/([A-Za-z0-9_-]+)/i);
+  if (!cm) return [];
+  const code = cm[1];
+  const hit = igEmbedMemo.get(code);
+  if (hit && Date.now() - hit.at < 10 * 60 * 1000) return hit.cands;
+  const cands = [];
+  try {
+    const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 6000);
+    try {
+      const r = await fetch('https://www.instagram.com/p/' + code + '/embed/captioned/', { signal: ctl.signal, headers: { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36', 'Accept-Language': 'en-US,en;q=0.9' } });
+      if (r.ok) cands.push(...igEmbedParseCands(await r.text()));
+    } finally { clearTimeout(to); }
+  } catch {}
+  if (single) {
+    try {
+      const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 4000);
+      try {
+        const r = await fetch('https://www.instagram.com/p/' + code + '/media/?size=l', { signal: ctl.signal, redirect: 'manual', headers: { 'User-Agent': 'Mozilla/5.0' } });
+        const loc = r.headers.get('location') || '';
+        if (/(cdninstagram\.com|fbcdn\.net)/i.test(loc)) cands.push({ url: loc, via: 'media-l', score: 1 });
+      } finally { clearTimeout(to); }
+    } catch {}
+  }
+  if (igEmbedMemo.size > 200) igEmbedMemo.clear();
+  igEmbedMemo.set(code, { at: Date.now(), cands });
+  return cands;
+}
 const coverUpgradeMemo = new Map();
-async function upgradeCoverInResult(result) {
+async function upgradeCoverInResult(result, rawUrl) {
   try {
     if (!result || !Array.isArray(result.media)) return result;
     result.media = result.media.filter(x => !(x && x.role === 'cover' && isSpriteGridUrl(x.url))); // ytfix103 旧缓存里的雪碧图封面直接剔除
@@ -2338,7 +2392,25 @@ async function upgradeCoverInResult(result) {
         if (cd.w && cur.w && cd.w * cd.h > cur.w * cur.h) { swapped = cand; swapDims = cd; break; }
         if (!cd.w && cd.bytes > 1 && cur.bytes > 1 && cd.bytes > cur.bytes * 1.3) { swapped = cand; swapDims = cd; break; }
       }
-      try { traceRecord({ platform: 'instagram', stage: 'ig-image-upgrade', ok: !!swapped, w: (swapDims && swapDims.w) || cur.w, h: (swapDims && swapDims.h) || cur.h, bytes: (swapDims && swapDims.bytes) || cur.bytes, detail: 'cur=' + cur.w + 'x' + cur.h + '/' + cur.bytes + ' swapped=' + (swapped ? 1 : 0) }); } catch {}
+      let swapVia = swapped ? 'stp' : 'none';
+      // ytfix149: stp改写全灭时走免费embed/media-l签发档(见igFreeImageCands)
+      if (!swapped && rawUrl && (!cur.w || cur.w < 1440)) {
+        const bodyImgs = result.media.filter(x => x && x.type === 'image' && x.role !== 'cover');
+        const single = bodyImgs.length <= 1;
+        const curBase = (String(m.url).match(/\/([0-9]+_[0-9]+_[0-9]+)_n\./) || [])[1] || '';
+        const free = await igFreeImageCands(rawUrl, single || bodyImgs[0] === m);
+        let bestFree = null;
+        for (const fc of free.slice(0, 8)) {
+          if (fc.url === m.url) continue;
+          const fb = (String(fc.url).match(/\/([0-9]+_[0-9]+_[0-9]+)_n\./) || [])[1] || '';
+          if (!single && curBase && fb && fb !== curBase) continue;
+          if (!single && !curBase) continue;
+          const fd = await probeImageDims(fc.url);
+          if (fd.w && cur.w && fd.w * fd.h > cur.w * cur.h && (!bestFree || fd.w * fd.h > bestFree.d.w * bestFree.d.h)) bestFree = { url: fc.url, via: fc.via, d: fd };
+        }
+        if (bestFree) { swapped = bestFree.url; swapDims = bestFree.d; swapVia = bestFree.via; }
+      }
+      try { traceRecord({ platform: 'instagram', stage: 'ig-image-upgrade', ok: !!swapped, w: (swapDims && swapDims.w) || cur.w, h: (swapDims && swapDims.h) || cur.h, bytes: (swapDims && swapDims.bytes) || cur.bytes, detail: 'cur=' + cur.w + 'x' + cur.h + '/' + cur.bytes + ' swapped=' + (swapped ? 1 : 0) + ' via=' + swapVia }); } catch {}
       if (coverUpgradeMemo.size > 1000) coverUpgradeMemo.clear();
       coverUpgradeMemo.set(m.url, swapped || m.url);
       if (swapped) { result.media[i] = { ...m, url: swapped, width: (swapDims && swapDims.w) || m.width, height: (swapDims && swapDims.h) || m.height }; console.log('[parse] ig image upgraded', m.url.slice(0, 60), '->', swapped.slice(0, 60)); }
@@ -4305,7 +4377,17 @@ function extractDouyin(data) {
     for (const img of aw.images) {
       const list = (img && img.url_list) || [];
       // 同一张图多档按估算面积取最高(jpeg小幅加分);不要用 download_url_list，那是带官方水印的版本
-      const u = pickBestCover(coverCandsFrom(img)) || list[0];
+      let u = pickBestCover(coverCandsFrom(img)) || list[0];
+      // ytfix150: 单图图文封面与正文图选到同一URL时,下发两条同址(img-proxy同ID),
+      // 指令保存图片过滤后为0(2026-12-18真机实证,media=2零下载)。正文图改取
+      // url_list里同处理档(~后缀相同)的异host地址:同档同图,地址不同。
+      const covItem = out.find(x => x.role === 'cover');
+      if (u && covItem && u === covItem.url) {
+        const suf = ((u.split('~')[1] || '').split('?')[0]).replace(/\.(jpe?g|png|webp|heic|avif)$/i, '');
+        const sameTier = x => typeof x === 'string' && x !== u && suf && ((x.split('~')[1] || '').split('?')[0]).replace(/\.(jpe?g|png|webp|heic|avif)$/i, '') === suf;
+        const alt = list.find(x => sameTier(x) && /\.jpe?g(\?|$)/i.test(x)) || list.find(sameTier); // 同档异址;正文图保留原档,封面换址(webp经代理转PNG保像素)
+        if (alt) covItem.url = alt;
+      }
       if (u) {
         const k = imgKey(u);
         const prev = seenImg.get(k);
@@ -4344,7 +4426,15 @@ function extractDouyin(data) {
     const keyOf = (u) => { try { return new URL(u).pathname.replace(/~[^/]*$/, '').replace(/\.(jpe?g|png|webp|heic|avif)$/i, ''); } catch { return u; } };
     const have = new Set(out.filter(x => x.type === 'image' && x.role !== 'cover').map(x => keyOf(x.url)));
     for (const im of ipiImgs) {
-      const u = pickBestCover([...coverCandsFrom(im && im.origin_image, 10), ...coverCandsFrom(im && im.display_image), ...coverCandsFrom(im)]) || (im && im.url_list && im.url_list[0]);
+      let u = pickBestCover([...coverCandsFrom(im && im.origin_image, 10), ...coverCandsFrom(im && im.display_image), ...coverCandsFrom(im)]) || (im && im.url_list && im.url_list[0]);
+      const covItem2 = out.find(x => x.role === 'cover'); // ytfix150 同上,ipi正文图与封面同址时换同档异址
+      if (u && covItem2 && u === covItem2.url) {
+        const suf2 = ((u.split('~')[1] || '').split('?')[0]).replace(/\.(jpe?g|png|webp|heic|avif)$/i, '');
+        const pool = [...(((im && im.origin_image) || {}).url_list || []), ...(((im && im.display_image) || {}).url_list || []), ...((im && im.url_list) || [])];
+        const sameTier2 = x => typeof x === 'string' && x !== u && suf2 && ((x.split('~')[1] || '').split('?')[0]).replace(/\.(jpe?g|png|webp|heic|avif)$/i, '') === suf2;
+        const alt2 = pool.find(x => sameTier2(x) && /\.jpe?g(\?|$)/i.test(x)) || pool.find(sameTier2);
+        if (alt2) covItem2.url = alt2;
+      }
       if (u && !have.has(keyOf(u))) { have.add(keyOf(u)); out.push({ url: u, type: 'image' }); }
     }
   }
@@ -5723,6 +5813,39 @@ async function parseZhihu(url) {
 // zvideo 只作为搜索的 vertical 出现）。只能抓 zvideo 页面本身：页面初始数据/HTML 里带 mp4 直链，
 // 扫出来即用；抓不到就明确报错，不再误报"没找到ID"。
 async function parseZhihuZvideo(url, id) {
+  // ytfix148: 免费官方 API 优先——旧页面扫描已死(zvideo 页 403 反爬 608B,2026-12-18 实测),
+  // api/v4/zvideos/<id> 免登录免签名回 title/封面/video.playlist(fhd/hd/ld 分档,含宽高/字节),
+  // 形态与 extractZhihu/zhihuRenditions 已兼容。直链 expiration 约 1 小时,缓存 TTL 由
+  // parseUrlExpiry 认 expiration 参数自适应(扣 20 分钟余量),不会下发死链。API 失败落回旧扫描。
+  try {
+    const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 12000);
+    let d = null;
+    try {
+      const r = await fetch('https://www.zhihu.com/api/v4/zvideos/' + encodeURIComponent(id), {
+        headers: { 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15', 'Accept-Language': 'zh-CN,zh;q=0.9' },
+        signal: ctl.signal,
+      });
+      if (r.ok) d = await r.json().catch(() => null);
+    } finally { clearTimeout(to); }
+    if (d && typeof d === 'object') {
+      const out = [];
+      extractZhihu(d, out);
+      const vid = out.find(x => x.type === 'video');
+      if (vid) {
+        const rends = zhihuRenditions(d);
+        const top = sortedRenditions(rends)[0] || {};
+        if (top.width) { vid.width = top.width; vid.height = top.height; }
+        traceRecord({ platform: 'zhihu', stage: 'zvideo-api', ok: true, type: 'video', w: top.width || 0, h: top.height || 0, detail: 'tiers=' + [...new Set(rends.map(x => (x.name || '?') + ':' + x.width + 'x' + x.height))].join(',') + ' media=' + out.length });
+        const author = (d.author && typeof d.author === 'object' && typeof d.author.name === 'string') ? d.author.name : '';
+        return { media: out, text: makeText({ title: typeof d.title === 'string' ? d.title : '', body: typeof d.description === 'string' ? d.description : '', author }, url) };
+      }
+      traceRecord({ platform: 'zhihu', stage: 'zvideo-api', ok: false, detail: 'api ok but no video media=' + out.length });
+    } else {
+      traceRecord({ platform: 'zhihu', stage: 'zvideo-api', ok: false, detail: 'api no data' });
+    }
+  } catch (e) {
+    traceRecord({ platform: 'zhihu', stage: 'zvideo-api', ok: false, detail: String((e && e.message) || e).slice(0, 80) });
+  }
   let html = '';
   try {
     const r = await fetch('https://www.zhihu.com/zvideo/' + encodeURIComponent(id), {
@@ -8215,7 +8338,7 @@ function probeReferer(u) {
 async function verifyMedia(media) {
   const check = async (m) => {
     // 本站合流代理链接不能探测：一探就会白白启动一次 ffmpeg 合流，直接放行
-    if (m && typeof m.url === 'string' && (m.url.includes('/api/bili-proxy?') || m.url.includes('/api/ig-proxy?') || m.url.includes('/api/ig-proxy/') || m.url.includes('/api/ig-file?') || m.url.includes('/api/img-proxy?'))) return true;
+    if (m && typeof m.url === 'string' && (m.url.includes('/api/bili-proxy?') || m.url.includes('/api/ig-proxy?') || m.url.includes('/api/ig-proxy/') || m.url.includes('/api/ig-file?') || m.url.includes('/api/img-proxy?') || m.url.includes('/api/hls-proxy/'))) return true; // ytfix148
     try {
       const ctl = new AbortController();
       const to = setTimeout(() => ctl.abort(), 4000); // ytfix40: 探测超时 8s→4s，配合总时限
@@ -8248,6 +8371,217 @@ async function verifyMedia(media) {
   return kept;
 }
 
+// ===== HLS 合流代理（ytfix148，Vimeo 非 DRM + Twitch VOD 共用）：与 ig-proxy 同款短 ID
+// （载荷存内存+Redis 6h，地址 /api/hls-proxy/<32位小写hex>.mp4）。铁律沿用 bili/ig-proxy：
+// 静态 ffmpeg 永不碰网络——Node 拉播放列表与分片，音轨落 /tmp、视频轨流式灌 stdin，
+// ffmpeg -c copy remux 成 frag MP4 边吐边下。DRM（EXT-X-KEY 非 NONE / skd:// / /drm/
+// 路径）一律拒绝不碰。并发上限 2（Render Free 512MB），看门狗 10 分钟，客户端断开
+// 杀 ffmpeg 删临时文件。分片总量上限 1GB，超限中止报错不拖死服务。
+const HLS_MAX_BYTES = 1024 * 1024 * 1024;
+const hlsProxyIdMem = new Map();
+let hlsRemuxActive = 0;
+function hlsProxyUrl(payloadObj) {
+  const payload = JSON.stringify(payloadObj);
+  const id = crypto.createHmac('sha256', proxySecret()).update('hls-proxy-id:' + payload).digest('hex').slice(0, 32);
+  if (hlsProxyIdMem.size > 5000) hlsProxyIdMem.clear();
+  hlsProxyIdMem.set(id, { payload, exp: Date.now() + 6 * 3600 * 1000 });
+  if (USE_REDIS && redisReady) redisCmd(['SET', 'hlsproxy:' + id, payload, 'EX', String(6 * 3600)]).catch(() => {});
+  return SITE_BASE + '/api/hls-proxy/' + id + '.mp4';
+}
+async function hlsProxyResolveId(rawId) {
+  const id = String(rawId || '').toLowerCase().replace(/\.mp4$/, '');
+  if (!/^[a-f0-9]{32}$/.test(id)) return null;
+  const parse = raw => { try { const p = JSON.parse(raw); if (p && typeof p.v === 'string' && /^https:\/\//i.test(p.v) && (p.k === 'vimeo' || p.k === 'twitch')) return p; } catch {} return null; };
+  const m = hlsProxyIdMem.get(id);
+  if (m && m.exp > Date.now()) { const p = parse(m.payload); if (p) return p; }
+  if (USE_REDIS && redisReady) {
+    try { const raw = await redisCmd(['GET', 'hlsproxy:' + id]); if (raw) return parse(raw); } catch {}
+  }
+  return null;
+}
+// 解析 HLS 播放列表：master 取 variant/audio 清单，media 取分片清单。
+// 返回 { variants:[{uri,w,h,bandwidth,codecs,audioGroup}], audios:[{uri,group}], segs:[url], map, dur, drm }
+function hlsParsePlaylist(text, baseUrl) {
+  const lines = String(text || '').split(/\r?\n/);
+  const out = { variants: [], audios: [], segs: [], map: '', dur: 0, drm: false };
+  const abs = u => { try { return new URL(u, baseUrl).toString(); } catch { return ''; } };
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    if (line.startsWith('#EXT-X-KEY')) {
+      const method = (line.match(/METHOD=([A-Za-z0-9-]+)/) || [])[1] || '';
+      if (method && method.toUpperCase() !== 'NONE') out.drm = true;
+      if (/skd:\/\//i.test(line)) out.drm = true;
+      continue;
+    }
+    if (line.startsWith('#EXT-X-MAP')) {
+      const uri = (line.match(/URI="([^"]+)"/) || [])[1] || '';
+      if (uri) out.map = abs(uri);
+      if (/\/drm\//i.test(uri)) out.drm = true;
+      continue;
+    }
+    if (line.startsWith('#EXT-X-MEDIA')) {
+      if (/TYPE=AUDIO/i.test(line)) {
+        const uri = (line.match(/URI="([^"]+)"/) || [])[1] || '';
+        const group = (line.match(/GROUP-ID="([^"]+)"/) || [])[1] || '';
+        if (uri) out.audios.push({ uri: abs(uri), group });
+      }
+      continue;
+    }
+    if (line.startsWith('#EXT-X-STREAM-INF')) {
+      const res = line.match(/RESOLUTION=(\d+)x(\d+)/);
+      const uri = (lines[i + 1] || '').trim();
+      if (uri && !uri.startsWith('#')) {
+        out.variants.push({
+          uri: abs(uri),
+          w: res ? Number(res[1]) : 0, h: res ? Number(res[2]) : 0,
+          bandwidth: Number((line.match(/BANDWIDTH=(\d+)/) || [])[1]) || 0,
+          codecs: (line.match(/CODECS="([^"]+)"/) || [])[1] || '',
+          audioGroup: (line.match(/AUDIO="([^"]+)"/) || [])[1] || '',
+        });
+        i++;
+      }
+      continue;
+    }
+    if (line.startsWith('#EXTINF')) { out.dur += Number((line.match(/#EXTINF:([\d.]+)/) || [])[1]) || 0; continue; }
+    if (!line.startsWith('#')) {
+      const u = abs(line);
+      if (u) { out.segs.push(u); if (/\/drm\//i.test(u)) out.drm = true; }
+    }
+  }
+  return out;
+}
+async function hlsFetchText(url, signal) {
+  const r = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36' }, signal });
+  if (!r.ok) throw new Error('playlist HTTP ' + r.status);
+  return r.text();
+}
+// 分片并行拉取（并发 6）：串行实测 92MB/51 片 186 秒，手机等不起。每片约 1-9MB，
+// 顺序消费释放，内存只留未轮到的在途片。任一片失败整轨失败。DRM/超 1GB 抛错。
+async function hlsFetchSegs(playlistUrl, budget, signal) {
+  const text = await hlsFetchText(playlistUrl, signal);
+  const pl = hlsParsePlaylist(text, playlistUrl);
+  if (pl.drm) throw new Error('drm playlist refused');
+  const urls = [...(pl.map ? [pl.map] : []), ...pl.segs];
+  if (!urls.length) throw new Error('empty playlist');
+  const bufs = new Array(urls.length);
+  let next = 0, bytes = 0, firstErr = null;
+  const worker = async () => {
+    while (!firstErr) {
+      const i = next++;
+      if (i >= urls.length) return;
+      try {
+        const r = await fetch(urls[i], { headers: { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36' }, signal });
+        if (!r.ok) throw new Error('segment HTTP ' + r.status);
+        const buf = Buffer.from(await r.arrayBuffer());
+        bytes += buf.length; budget.used += buf.length;
+        if (budget.used > HLS_MAX_BYTES) throw new Error('hls exceeds 1GB cap');
+        bufs[i] = buf;
+      } catch (e) { if (!firstErr) firstErr = e; return; }
+    }
+  };
+  const all = Promise.all(Array.from({ length: Math.min(6, urls.length) }, worker));
+  return { urls, bufs, all, getErr: () => firstErr, getBytes: () => bytes };
+}
+// 音轨落盘版（音轨小，先下完再 spawn）
+async function hlsDownloadTrack(playlistUrl, dst, budget, signal) {
+  const t = await hlsFetchSegs(playlistUrl, budget, signal);
+  const ws = fs.createWriteStream(dst);
+  try {
+    for (let i = 0; i < t.urls.length; i++) {
+      while (!t.bufs[i] && !t.getErr()) await new Promise(r => setTimeout(r, 30));
+      if (t.getErr()) throw t.getErr();
+      if (!ws.write(t.bufs[i])) await new Promise(r => ws.once('drain', r));
+      t.bufs[i] = null;
+    }
+  } finally { try { ws.end(); } catch {} }
+  await t.all;
+  if (t.getErr()) throw t.getErr();
+  await new Promise((resolve, reject) => { ws.on('finish', resolve); ws.on('error', reject); });
+  return t.getBytes();
+}
+// 视频轨流式版：按序灌 ffmpeg stdin，首字节不用等整轨下完
+async function hlsStreamTrack(playlistUrl, writable, budget, signal) {
+  const t = await hlsFetchSegs(playlistUrl, budget, signal);
+  for (let i = 0; i < t.urls.length; i++) {
+    while (!t.bufs[i] && !t.getErr()) await new Promise(r => setTimeout(r, 30));
+    if (t.getErr()) throw t.getErr();
+    if (!writable.write(t.bufs[i])) await new Promise(r => writable.once('drain', r));
+    t.bufs[i] = null;
+  }
+  await t.all;
+  if (t.getErr()) throw t.getErr();
+  return t.getBytes();
+}
+function handleHlsProxy(req, res, p) {
+  const plat = p.k === 'vimeo' ? 'vimeo' : 'twitch';
+  let errBuf = '', responded = false, sent = false, done = false, outBytes = 0;
+  const send502 = why => {
+    if (responded) return; responded = true;
+    let body = 'remux failed [' + why + (errBuf ? ' | stderr: ' + errBuf.replace(/\s+/g, ' ').trim().slice(-160) : '') + ']';
+    if (body.length > 580) body = body.slice(0, 580);
+    console.log('[hls-proxy] ' + plat + ' ' + body);
+    traceRecord({ platform: plat, stage: 'hls-proxy', ok: false, detail: why.slice(0, 120) });
+    if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
+    try { res.end(body); } catch {}
+  };
+  if (req.method === 'HEAD') { res.writeHead(200, { 'Content-Type': 'video/mp4' }); return res.end(); }
+  if (!FFMPEG_BIN) return send502('no usable ffmpeg on this host');
+  if (hlsRemuxActive >= 2) { res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('busy, retry later'); }
+  hlsRemuxActive++;
+  const os = require('os');
+  const ctl = new AbortController();
+  const tmpA = path.join(os.tmpdir(), 'hls-audio-' + process.pid + '-' + Date.now() + '-' + crypto.randomBytes(6).toString('hex') + '.bin');
+  let ff = null;
+  const finish = () => { if (!done) { done = true; hlsRemuxActive--; fs.unlink(tmpA, () => {}); } };
+  const watchdog = setTimeout(() => { try { ctl.abort(); } catch {} try { if (ff) ff.kill('SIGKILL'); } catch {} }, 600000);
+  res.on('close', () => { if (!done) { try { ctl.abort(); } catch {} try { if (ff) ff.kill('SIGKILL'); } catch {} } });
+  (async () => {
+    const budget = { used: 0 };
+    const t0 = Date.now();
+    let vBytes = 0, aBytes = 0;
+    try {
+      if (typeof p.a === 'string' && p.a) aBytes = await hlsDownloadTrack(p.a, tmpA, budget, ctl.signal);
+    } catch (e) {
+      clearTimeout(watchdog); finish();
+      return send502('audio download failed: ' + String((e && e.message) || e).slice(0, 140));
+    }
+    const inArgs = aBytes ? ['-i', 'pipe:0', '-i', tmpA] : ['-i', 'pipe:0'];
+    const mapArgs = aBytes ? ['-map', '0:v:0', '-map', '1:a:0'] : ['-map', '0:v:0', '-map', '0:a?'];
+    try {
+      ff = spawn(FFMPEG_BIN, ['-hide_banner', '-loglevel', 'error', '-analyzeduration', '2000000', '-probesize', '2000000', ...inArgs, ...mapArgs, '-c', 'copy', // ytfix148 缩短管道探测,首字节不等满缓冲
+        '-f', 'mp4', '-movflags', 'frag_keyframe+empty_moov+default_base_moof', 'pipe:1']);
+    } catch (e) {
+      clearTimeout(watchdog); finish();
+      return send502('spawn threw: ' + String((e && e.message) || e).slice(0, 100));
+    }
+    ff.stdout.on('data', chunk => {
+      if (!sent) { sent = true; res.writeHead(200, { 'Content-Type': 'video/mp4', 'Cache-Control': 'no-store' }); }
+      outBytes += chunk.length;
+      if (!res.write(chunk)) { ff.stdout.pause(); res.once('drain', () => { try { ff.stdout.resume(); } catch {} }); }
+    });
+    ff.stderr.on('data', d => { errBuf = (errBuf + d.toString()).slice(-2048); });
+    ff.stdin.on('error', () => {});
+    ff.on('error', err => {
+      clearTimeout(watchdog); finish();
+      if (!sent && !res.headersSent) send502('spawn error: ' + String((err && err.message) || err).slice(0, 100));
+      else { try { res.destroy(); } catch {} }
+    });
+    ff.on('close', (code, signal) => {
+      clearTimeout(watchdog); finish();
+      if (!sent) return send502('ffmpeg exited before first byte exit=' + code + (signal ? ' signal=' + signal : ''));
+      traceRecord({ platform: plat, stage: 'hls-proxy', ok: code === 0, type: 'video', w: p.w || 0, h: p.h || 0, bytes: outBytes, rewrite: 'hls-proxy-short', detail: 'vBytes=' + vBytes + ' aBytes=' + aBytes + ' outBytes=' + outBytes + ' dur=' + (p.dur || 0) + ' ms=' + (Date.now() - t0) + ' exit=' + code });
+      try { res.end(); } catch {}
+    });
+    hlsStreamTrack(p.v, ff.stdin, budget, ctl.signal)
+      .then(n => { vBytes = n; try { ff.stdin.end(); } catch {} })
+      .catch(e => {
+        if (!sent) { try { if (ff) ff.kill('SIGKILL'); } catch {} send502('video stream failed: ' + String((e && e.message) || e).slice(0, 140)); }
+        else { try { if (ff) ff.kill('SIGKILL'); } catch {} try { res.destroy(); } catch {} }
+      });
+  })().catch(e => { clearTimeout(watchdog); finish(); send502('internal: ' + String((e && e.message) || e).slice(0, 120)); });
+}
+
 // ===== Vimeo 免费直链（ytfix28）：播放器页内嵌的 window.playerConfig 自带 progressive
 // 直链数组（2026-12-10 真链核查：1080p h264+AAC 真文件）。注意裸 /video/<id>/config
 // 端点从数据中心 IP 返回错误页，只能用播放器页里内嵌的这一份。没有 progressive 的
@@ -8272,25 +8606,58 @@ async function parseVimeoPlayer(url) {
   const m = String(url).match(/vimeo\.com\/(?:video\/)?(\d+)/i);
   if (!m) return null;
   const id = m[1];
+  // ytfix148: 未公开链接的 ?h=<hash> 必须透传给 player 页,旧版只取数字 ID 丢哈希必 401
+  let hash = '';
+  try { hash = new URL(String(url)).searchParams.get('h') || ''; } catch {}
+  if (!/^[A-Za-z0-9_-]+$/.test(hash)) hash = '';
   const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 12000);
   let html = '';
   try {
-    const r = await fetch(VIMEO_PLAYER_BASE + '/video/' + id, { headers: { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36', 'Referer': 'https://vimeo.com/' + id }, signal: ctl.signal });
-    if (!r.ok) return null;
+    const r = await fetch(VIMEO_PLAYER_BASE + '/video/' + id + (hash ? '?h=' + encodeURIComponent(hash) : ''), { headers: { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36', 'Referer': 'https://vimeo.com/' + id }, signal: ctl.signal });
+    if (!r.ok) { traceRecord({ platform: 'vimeo', stage: 'vimeo-player', ok: false, detail: 'player HTTP ' + r.status + ' hash=' + (hash ? 1 : 0) }); return null; }
     html = await r.text();
   } finally { clearTimeout(to); }
   const cfg = extractPlayerConfig(html);
   const files = cfg && cfg.request && cfg.request.files;
   const prog = files && Array.isArray(files.progressive) ? files.progressive.filter(p => p && typeof p.url === 'string' && /^https?:\/\//i.test(p.url)) : [];
-  if (!prog.length) return null;
   prog.sort((a, b) => ((Number(b.width) || 0) * (Number(b.height) || 0)) - ((Number(a.width) || 0) * (Number(a.height) || 0)));
-  const out = [{ url: prog[0].url, type: 'video' }];
+  let videoItem = null;
+  if (prog.length) {
+    videoItem = { url: prog[0].url, type: 'video', width: Number(prog[0].width) || 0, height: Number(prog[0].height) || 0 };
+    traceRecord({ platform: 'vimeo', stage: 'vimeo-player', ok: true, type: 'video', w: videoItem.width, h: videoItem.height, detail: 'route=progressive tiers=' + prog.map(x => x.width + 'x' + x.height).join(',') });
+  } else {
+    // ytfix148: 纯 DASH/HLS 无 progressive 时取 HLS avc_url 阶梯最高 avc1 档走 hls-proxy
+    // 合流(免费,Render 带宽)。DRM(EXT-X-KEY/skd/drm 路径)识别后落回旧链不碰;
+    // 时长 >60 分钟不接合流(带宽/临时盘),落回旧链。任一步失败 return null 行为同旧版。
+    try {
+      const vid0 = (cfg && cfg.video) || {};
+      const dur = Number(vid0.duration) || 0;
+      const cdns = files && files.hls && files.hls.cdns && typeof files.hls.cdns === 'object' ? Object.values(files.hls.cdns) : [];
+      const avcUrl = (cdns.find(c => c && typeof c.avc_url === 'string' && /^https:\/\//i.test(c.avc_url)) || {}).avc_url || '';
+      if (!avcUrl || !FFMPEG_BIN) { traceRecord({ platform: 'vimeo', stage: 'vimeo-hls', ok: false, detail: 'no avc_url or no ffmpeg dur=' + dur }); return null; }
+      if (dur > 3600) { traceRecord({ platform: 'vimeo', stage: 'vimeo-hls', ok: false, detail: 'over 60min cap dur=' + dur }); return null; }
+      const master = hlsParsePlaylist(await hlsFetchText(avcUrl), avcUrl);
+      if (master.drm) { traceRecord({ platform: 'vimeo', stage: 'vimeo-hls', ok: false, detail: 'drm master refused' }); return null; }
+      const vars = master.variants.filter(v => /avc1/i.test(v.codecs || 'avc1')).sort((a, b) => (b.w * b.h - a.w * a.h) || (b.bandwidth - a.bandwidth));
+      if (!vars.length) { traceRecord({ platform: 'vimeo', stage: 'vimeo-hls', ok: false, detail: 'no avc variant' }); return null; }
+      const top = vars[0];
+      const vpl = hlsParsePlaylist(await hlsFetchText(top.uri), top.uri);
+      if (vpl.drm || !vpl.segs.length) { traceRecord({ platform: 'vimeo', stage: 'vimeo-hls', ok: false, detail: 'drm=' + (vpl.drm ? 1 : 0) + ' segs=' + vpl.segs.length }); return null; }
+      const audio = master.audios.filter(a => !top.audioGroup || a.group === top.audioGroup).pop() || master.audios[master.audios.length - 1] || null;
+      videoItem = { url: hlsProxyUrl({ k: 'vimeo', v: top.uri, a: audio ? audio.uri : '', w: top.w, h: top.h, dur: Math.round(dur) }), type: 'video', width: top.w, height: top.h };
+      traceRecord({ platform: 'vimeo', stage: 'vimeo-hls', ok: true, type: 'video', w: top.w, h: top.h, rewrite: 'hls-proxy-short', detail: 'route=hls tiers=' + vars.map(x => x.w + 'x' + x.h).join(',') + ' segs=' + vpl.segs.length + ' audio=' + (audio ? 1 : 0) + ' dur=' + Math.round(dur) });
+    } catch (e) {
+      traceRecord({ platform: 'vimeo', stage: 'vimeo-hls', ok: false, detail: String((e && e.message) || e).slice(0, 100) });
+      return null;
+    }
+  }
+  const out = [videoItem];
   const vid = (cfg && cfg.video) || {};
   const vimeoCands = [...coverCandsFrom(vid.thumbnail_url)];
   if (vid.thumbs && typeof vid.thumbs === 'object') for (const [k, v] of Object.entries(vid.thumbs)) if (typeof v === 'string') vimeoCands.push({ url: v, width: Number(k) || 0, height: Math.round((Number(k) || 0) * 9 / 16) });
   if (vid.pictures && Array.isArray(vid.pictures.sizes)) for (const sz of vid.pictures.sizes) if (sz && typeof sz.link === 'string') vimeoCands.push({ url: sz.link, width: Number(sz.width) || 0, height: Number(sz.height) || 0 });
   const cover = pickBestCover(vimeoCands) || '';
-  if (cover && /^https?:\/\//i.test(cover) && cover !== prog[0].url) out.push({ url: cover, type: 'image', role: 'cover' });
+  if (cover && /^https?:\/\//i.test(cover) && cover !== videoItem.url) out.push({ url: cover, type: 'image', role: 'cover' });
   return { media: out, text: makeText({ title: typeof vid.title === 'string' ? vid.title : '', author: (vid.owner && typeof vid.owner === 'object' && typeof vid.owner.name === 'string') ? vid.owner.name : '' }, url) };
 }
 
@@ -8323,7 +8690,53 @@ async function parseTwitchClip(url) {
   let vu = top.sourceURL + (top.sourceURL.includes('?') ? '&' : '?') + 'sig=' + encodeURIComponent(tok.signature) + '&token=' + encodeURIComponent(tok.value);
   const out = [{ url: vu, type: 'video' }];
   if (typeof clip.thumbnailURL === 'string' && /^https?:\/\//i.test(clip.thumbnailURL)) out.push({ url: clip.thumbnailURL, type: 'image', role: 'cover' });
+  traceRecord({ platform: 'twitch', stage: 'twitch-clip', ok: true, type: 'video', detail: 'route=clip tiers=' + qs.map(q => q.quality).join(',') + ' dur=' + (clip.durationSeconds || 0) });
   return { media: out, text: makeText({ title: typeof clip.title === 'string' ? clip.title : '' }, url) };
+}
+
+// ytfix148: Twitch VOD(twitch.tv/videos/<id>)限长合流。GQL playbackAccessToken ->
+// usher m3u8 阶梯 -> hls-proxy 服务器拉 .ts 分片 remux(免费,带宽自担)。
+// 限长理由:1080p60 约 7Mbps,30 分钟约 1.6GB,Render Free 带宽/临时盘/手机存相册都
+// 吃不消;故时长上限 30 分钟,且选档时估算体积(bandwidth*dur/8)上限 700MB,
+// 超了自动降档(720/480...)直到 fits,最低档仍超则不接。直播链接不接(无终点),
+// 返回 null 落回旧链。子限/订阅者限定 VOD token 会拒,同样落回旧链。
+const TWITCH_VOD_MAX_SEC = 1800;
+const TWITCH_VOD_MAX_EST_BYTES = 700 * 1024 * 1024;
+async function parseTwitchVod(url) {
+  const m = String(url).match(/twitch\.tv\/videos\/(\d+)/i);
+  if (!m) return null;
+  if (!FFMPEG_BIN) return null;
+  const id = m[1];
+  const query = 'query { video(id: "' + id + '") { title lengthSeconds previewThumbnailURL(width: 1920, height: 1080) owner { displayName } playbackAccessToken(params: {platform: "web", playerBackend: "mediaplayer", playerType: "site"}) { signature value } } }';
+  const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 12000);
+  let d = null;
+  try {
+    const r = await fetch(TWITCH_GQL_URL, { method: 'POST', headers: { 'Client-Id': 'kimne78kx3ncx6brgo4mv6wki5h1ko', 'Content-Type': 'application/json' }, body: JSON.stringify({ query }), signal: ctl.signal });
+    if (!r.ok) { traceRecord({ platform: 'twitch', stage: 'twitch-vod', ok: false, detail: 'gql HTTP ' + r.status }); return null; }
+    d = await r.json().catch(() => null);
+  } finally { clearTimeout(to); }
+  const vod = d && d.data && d.data.video;
+  const tok = vod && vod.playbackAccessToken;
+  if (!vod || !tok || !tok.signature || !tok.value) { traceRecord({ platform: 'twitch', stage: 'twitch-vod', ok: false, detail: 'no vod/token' }); return null; }
+  const dur = Number(vod.lengthSeconds) || 0;
+  if (dur > TWITCH_VOD_MAX_SEC) {
+    traceRecord({ platform: 'twitch', stage: 'twitch-vod', ok: false, detail: 'over 30min cap dur=' + dur });
+    const e = new Error('Twitch 回放过长'); e.buyer = '这条 Twitch 回放太长了，暂时只支持 30 分钟以内的回放和剪辑'; throw e;
+  }
+  const usher = 'https://usher.ttvnw.net/vod/' + id + '.m3u8?sig=' + encodeURIComponent(tok.signature) + '&token=' + encodeURIComponent(tok.value) + '&allow_source=true&player=twitchweb';
+  let master;
+  try { master = hlsParsePlaylist(await hlsFetchText(usher), usher); }
+  catch (e) { traceRecord({ platform: 'twitch', stage: 'twitch-vod', ok: false, detail: 'usher ' + String((e && e.message) || e).slice(0, 80) }); return null; }
+  if (master.drm) { traceRecord({ platform: 'twitch', stage: 'twitch-vod', ok: false, detail: 'drm refused' }); return null; }
+  const vars = master.variants.filter(v => /avc1/i.test(v.codecs || 'avc1')).sort((a, b) => (b.w * b.h - a.w * a.h) || (b.bandwidth - a.bandwidth));
+  if (!vars.length) { traceRecord({ platform: 'twitch', stage: 'twitch-vod', ok: false, detail: 'no variant' }); return null; }
+  const est = v => (v.bandwidth && dur) ? Math.round(v.bandwidth * dur / 8) : 0;
+  const top = vars.find(v => !est(v) || est(v) <= TWITCH_VOD_MAX_EST_BYTES) || null;
+  if (!top) { traceRecord({ platform: 'twitch', stage: 'twitch-vod', ok: false, detail: 'est over 700MB all tiers dur=' + dur }); return null; }
+  const out = [{ url: hlsProxyUrl({ k: 'twitch', v: top.uri, a: '', w: top.w, h: top.h, dur }), type: 'video', width: top.w, height: top.h }];
+  if (typeof vod.previewThumbnailURL === 'string' && /^https?:\/\//i.test(vod.previewThumbnailURL)) out.push({ url: vod.previewThumbnailURL, type: 'image', role: 'cover' });
+  traceRecord({ platform: 'twitch', stage: 'twitch-vod', ok: true, type: 'video', w: top.w, h: top.h, rewrite: 'hls-proxy-short', detail: 'route=vod tiers=' + vars.map(x => x.w + 'x' + x.h).join(',') + ' pick=' + top.w + 'x' + top.h + ' estMB=' + Math.round(est(top) / 1048576) + ' dur=' + dur });
+  return { media: out, text: makeText({ title: typeof vod.title === 'string' ? vod.title : '', author: (vod.owner && typeof vod.owner.displayName === 'string') ? vod.owner.displayName : '' }, url) };
 }
 
 async function parseMediaCore(url, farmat) {
@@ -8393,12 +8806,13 @@ async function parseMediaCore(url, farmat) {
   }
   if (/twitch\.tv/i.test(url)) {
     try {
-      const r = await parseTwitchClip(url);
-      if (r) { const mm = await verifyMedia(r.media); if (mm.length && !isCoverOnly(mm)) { console.log('[parse] via=twitch-clip ok n=' + mm.length, mm.map(x => x.type).join(',')); return { media: mm, text: r.text, ...(r.noCache ? { noCache: true } : {}) }; } }
-    } catch (e) { console.log('[parse] via=twitch-clip FAIL', e.message || ''); }
+      const r = (await parseTwitchClip(url)) || (await parseTwitchVod(url)); // ytfix148 VOD 限长
+      if (r) { const mm = await verifyMedia(r.media); if (mm.length && !isCoverOnly(mm)) { console.log('[parse] via=twitch-free ok n=' + mm.length, mm.map(x => x.type).join(',')); return { media: mm, text: r.text, ...(r.noCache ? { noCache: true } : {}) }; } }
+    } catch (e) { if (e && e.buyer) throw e; console.log('[parse] via=twitch-free FAIL', e.message || ''); }
   }
   const attempts = [];
   if (igPrimary) {
+    if (!process.env.IG_COOKIE) { try { traceRecord({ platform: 'instagram', stage: 'ig-channel', ok: false, detail: 'ig-session absent(no cookie)' }); } catch {} }
     if (process.env.IG_COOKIE) attempts.push(['ig-session', async () => {
       const r = await parseInstagramViaSession(url);
       const m = await verifyMedia(r.media);
@@ -8432,12 +8846,21 @@ async function parseMediaCore(url, farmat) {
       }
       return /tiktok\.com/i.test(url) ? await upgradeTikTokCover(r, url) : r;
     }
-    catch (e) { recordFail(e); console.log('[parse] via=' + via + ' FAIL', e.message || ''); }
+    catch (e) { recordFail(e); console.log('[parse] via=' + via + ' FAIL', e.message || ''); if (igPrimary) { try { traceRecord({ platform: 'instagram', stage: 'ig-channel', ok: false, detail: via + ' fail ' + String(e.message || '').replace(/https?:\/\/\S+/g, '').slice(0, 80) }); } catch {} } }
   }
   // 组合错误文案按实际尝试顺序拼（IG：先备用通道后付费通道；其余：先付费后备用）
   const channelFailMsg = (igPrimary || threadsPrimary)
     ? (big3Msg ? '｜备用通道返回：' + big3Msg : '') + (saverMsg ? '｜付费通道返回：' + saverMsg : '')
     : (saverMsg ? '｜付费通道返回：' + saverMsg : '') + (big3Msg ? '｜备用通道返回：' + big3Msg : '');
+  // ytfix148: 知乎 zvideo 走免费官方 API,不占 TikHub 额度/不受付费封顶影响,优先直达;
+  // 失败落回下面既有链(行为同旧版)。回答/专栏/想法仍走 TikHub,不动。
+  if (/zhihu\.com\/zvideo\/\d+/i.test(url)) {
+    try {
+      const r = await parseZhihu(url);
+      const mm = await verifyMedia(r.media);
+      if (mm.length && !isCoverOnly(mm)) { console.log('[parse] via=zhihu-zvideo-api ok n=' + mm.length); return { media: mm, text: r.text, ...(r.noCache ? { noCache: true } : {}) }; }
+    } catch (e) { if (e && e.buyer) throw e; console.log('[parse] via=zhihu-zvideo-api FAIL', e.message || ''); }
+  }
   // 国内平台 + TikHub 海外平台（Reddit/Lemon8）：先走 TikHub 通道，失败回落
   let tikMsg = '';
   if (TIKHUB_KEY && (DOMESTIC_HOSTS.test(url) || TIKHUB_GLOBAL_HOSTS.test(url))) {
@@ -10151,7 +10574,7 @@ const server = http.createServer(async (req, res) => {
       return res.end(abuf);
     }
     if (req.method === 'GET' && u.pathname === '/admin') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(ADMIN_HTML); }
-    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix147', lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, lastPreview, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, lastIgProxyCodec, lastIgUpstream, lastIgAudio, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, lastImgPng, lastImgServe, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
+    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix150', lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, lastPreview, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, lastIgProxyCodec, lastIgUpstream, lastIgAudio, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, lastImgPng, lastImgServe, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
     if (req.method === 'GET' && u.pathname === '/') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(homePageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/platforms') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(platformsPageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/update') {
@@ -10179,6 +10602,8 @@ const server = http.createServer(async (req, res) => {
     // 跳转路由：指令里「去购买/联系卖家」只打开本站 /shop、/contact，真实地址在后台 linkCfg 里改
     if (req.method === 'GET' && u.pathname === '/shop') { normalizeData(); res.writeHead(302, { 'Location': data.linkCfg.shop, 'Cache-Control': 'no-store' }); return res.end(); }
     if (req.method === 'GET' && u.pathname === '/contact') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }); return res.end(contactPageHtml(buyLangOf(req), overseasOf(req))); }
+    // HLS 合流代理 ytfix148(Vimeo 非 DRM/Twitch VOD,短 ID 即凭证)
+    if ((req.method === 'GET' || req.method === 'HEAD') && u.pathname.startsWith('/api/hls-proxy/')) { const p = await hlsProxyResolveId(u.pathname.slice('/api/hls-proxy/'.length)); if (!p) { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('gone'); } return handleHlsProxy(req, res, p); }
     // B站 DASH 合流代理（签名令牌校验在 handleBiliProxy 内，无需卡密——令牌本身就是凭证）
     if (req.method === 'GET' && u.pathname === '/api/bili-proxy') return handleBiliProxy(req, res, u.searchParams.get('t'));
     // YouTube 分离流合流代理（同款：签名令牌即凭证，无需卡密）
@@ -10384,7 +10809,7 @@ const server = http.createServer(async (req, res) => {
         v.card.useCount++; v.card.lastUsedAt = new Date().toISOString(); saveData(data);
         recordUsage({ kind: 'parse', card: pCard, deviceId: pDev, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: true, ms: Date.now() - parseT0 });
         ledgerEmit({ url: String(b.url || ''), card: pCard, platform: pPlat, tier: ctier, ok: true, ms: Date.now() - parseT0, calls: ledCtx.calls, cacheHit: ledCtx.cacheHit, capBudgetBlocked: cap.blockedPaid });
-        traceRecord({ platform: pPlat, stage: 'parse', ok: true, ...mediaTraceSummary(r.media), detail: 'cacheHit=' + (ledCtx.cacheHit ? 1 : 0) + ' farmat=' + String(b.farmat || '') + ' media=' + (r.media || []).length + ' preview=' + (r.media || []).filter(m => m && m.role === 'preview').length + ' text=' + ((r.text && r.text.platformCn) || '') + '/' + (((r.text && r.text.title) || '').length) }); // ytfix147
+        traceRecord({ platform: pPlat, stage: 'parse', ok: true, ...mediaTraceSummary(r.media), detail: 'cacheHit=' + (ledCtx.cacheHit ? 1 : 0) + ' farmat=' + String(b.farmat || '') + ' media=' + (r.media || []).length + ' types=' + (r.media || []).map(m => (m.type || '?') + ':' + (m.role || '-')).join(',') + ' preview=' + (r.media || []).filter(m => m && m.role === 'preview').length + ' text=' + ((r.text && r.text.platformCn) || '') + '/' + (((r.text && r.text.title) || '').length) }); // ytfix147
         // ytfix145: 下发层补齐 text——旧缓存/某口味 caption 没抓到时 text 为 null 或
         // title/platformCn 为空,指令文件名就成 LU-未命名帖子。平台名按链接补,
         // 标题回退正文首行/作者;克隆后改,不污染缓存对象。
