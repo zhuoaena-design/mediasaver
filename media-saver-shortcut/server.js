@@ -109,7 +109,7 @@ function parseCacheKey(rawUrl, farmat, platId) {
   let f = String(farmat || '').toLowerCase().trim();
   if (platId === 'youtube') f = ['144', '240', '360', '480', '720', '1080', '1440', '2160', 'mp3'].includes(f) ? f : '1080';
   // ytfix125: IG 选档逻辑变更,只升 IG 缓存键版本作废旧小档结果,其它平台缓存不动
-  const cacheVer = (platId === 'instagram' ? 'v14' : platId === 'douyin' ? 'v10' : (platId === 'zhihu' || platId === 'vimeo' || platId === 'twitch') ? 'v9' : 'v8') + (f === 'preview' ? 'pv3' : ''); // ytfix148 zhihu/vimeo/twitch v9; ytfix149 IG embed升档 v14; ytfix150 douyin图文构成修复 v10
+  const cacheVer = (platId === 'instagram' ? 'v15' : platId === 'douyin' ? 'v11' : (platId === 'zhihu' || platId === 'vimeo' || platId === 'twitch') ? 'v10' : 'v9') + (f === 'preview' ? 'pv4' : ''); // ytfix151 全平台图片转PNG,全平台缓存键+1作废旧.jpg下发结果
   return 'mediasaver:parsecache:' + cacheVer + ':' + crypto.createHash('sha256').update(u + '|' + f).digest('hex');
 }
 
@@ -321,7 +321,8 @@ async function imgProxyResolveId(id) {
 // 只补图片扩展名后缀过指令扩展名门。
 function normalizeExistingImgProxy(u) {
   if (typeof u !== 'string' || !u.includes('/api/img-proxy/')) return null;
-  return /\.(jpe?g|png|webp|heic|heif|gif|avif)$/i.test(u) ? u : u + '.jpg';
+  if (/\.gif$/i.test(u)) return u; // ytfix151 GIF动图保原文件
+  return u.replace(/\.(jpe?g|png|webp|heic|heif|avif)$/i, '.png').replace(/(\/api\/img-proxy\/[a-f0-9]{32}(?:\.d)?)$/i, '$1.png'); // ytfix151 旧.jpg代理地址下发时改.png
 }
 function imgProxyUrl(rawUrl, directFallback) {
   // ytfix111: directFallback=true 时加 .d 标记——代理上游取图失败时 302 跳回原图
@@ -333,8 +334,10 @@ function imgProxyUrl(rawUrl, directFallback) {
   const existing = normalizeExistingImgProxy(String(rawUrl));
   if (existing) return existing;
   const extM = String(rawUrl).match(/\.(jpe?g|png|webp|heic|heif|gif|avif)(?:[?#]|$)/i);
-  // webp/heic/avif 代理端转 jpeg 下发,扩展名同步写 jpg,别让文件名与字节对不上。
-  const ext = extM ? ({ jpeg: 'jpg', webp: 'png', heic: 'png', heif: 'png', avif: 'png' }[extM[1].toLowerCase()] || extM[1].toLowerCase()) : 'jpg'; // ytfix142 webp/heic/avif代理转PNG保像素,扩展名同步png;jpeg/png/gif原文件直存不转
+  // ytfix151 Jn定:全平台图片一律转PNG下发(文件大小与像素匹配),扩展名同步.png;
+  // 仅GIF动图保原文件.gif(转PNG只剩首帧)。无扩展名地址默认按PNG下发,代理端嗅探
+  // 真实字节:GIF仍回GIF字节(极罕见无扩展名GIF扩展名对不上,iOS按字节定型)。
+  const ext = (extM && extM[1].toLowerCase() === 'gif') ? 'gif' : 'png';
   return SITE_BASE + '/api/img-proxy/' + imgProxyMintId(rawUrl) + (directFallback ? '.d' : '') + '.' + ext;
 }
 // ytfix111: 手机裸下实测 200 的图床才允许直下兜底(与上方白名单注释同批实测:抖音
@@ -404,8 +407,8 @@ function rewriteImgProxyMedia(result, postUrl, wantPreview) { // ytfix134 wantPr
     const forceProxy = m.type === 'image';
     const out = { ...m, url: rw(m.url, forceProxy) };
     if (!out.role && out.type) { out.role = out.type; changed = true; } // ytfix150 同上:抖音单图图文[cover,正文图无role]保存图片被过滤为0的修复
-    if (Array.isArray(m.variants)) out.variants = m.variants.map(v => (v && typeof v === 'object') ? { ...v, url: rw(v.url) } : v);
-    if (Array.isArray(m.urls)) out.urls = m.urls.map(rw);
+    if (Array.isArray(m.variants)) out.variants = m.variants.map(v => (v && typeof v === 'object') ? { ...v, url: rw(v.url, forceProxy) } : v); // ytfix151 图片variants同强制代理转PNG
+    if (Array.isArray(m.urls)) out.urls = m.urls.map(u => rw(u, forceProxy)); // ytfix151 图片urls同强制代理转PNG
     return out;
   });
   return changed ? { ...result, media } : result;
@@ -455,9 +458,12 @@ function imgMagicFormat(buf) {
 let lastImgPng = null;
 let lastImgServe = null; // ytfix143 最近一次图片下发 fmt/bytes/host,healthz可见 // ytfix142诊断:最近一次转PNG fmt/字节/耗时/缓存命中,healthz可见
 let imgPngChain = Promise.resolve();
+const imgPngInflight = new Map(); // ytfix151 同图并发请求合并同一转码任务,防轮播重复排队
 function transcodeImageToPngFile(buf, fmt) {
   if (!FFMPEG_BIN || !buf || !buf.length) return Promise.resolve(null);
   const key = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 32);
+  const flying = imgPngInflight.get(key);
+  if (flying) return flying; // ytfix151 同字节并发只转一次
   const dst = '/tmp/lu-png-' + key + '.png';
   const job = imgPngChain.then(async () => {
     const t0 = Date.now();
@@ -468,7 +474,7 @@ function transcodeImageToPngFile(buf, fmt) {
       fs.writeFileSync(src, buf);
       await new Promise((resolve, reject) => {
         let ff;
-        try { ff = spawn(FFMPEG_BIN, ['-v', 'error', '-y', '-threads', '1', '-i', src, '-frames:v', '1', '-compression_level', '4', '-f', 'image2', '-vcodec', 'png', tmpOut]); }
+        try { ff = spawn(FFMPEG_BIN, ['-v', 'error', '-y', '-threads', '1', '-i', src, '-frames:v', '1', '-compression_level', '2', '-f', 'image2', '-vcodec', 'png', tmpOut]); }
         catch (e) { return reject(e); }
         const to = setTimeout(() => { try { ff.kill('SIGKILL'); } catch {} reject(new Error('png timeout')); }, 60000);
         ff.stderr.on('data', () => {});
@@ -488,6 +494,8 @@ function transcodeImageToPngFile(buf, fmt) {
     } finally { try { fs.unlinkSync(src); } catch {} }
   });
   imgPngChain = job.catch(() => {});
+  imgPngInflight.set(key, job);
+  job.then(() => imgPngInflight.delete(key), () => imgPngInflight.delete(key));
   return job;
 }
 // ytfix110: img-proxy 失败此前只进 Render 控制台日志,后台看不到,封面成功0失败1无法定位
@@ -622,7 +630,7 @@ async function runSelftest(onlyId) {
   const list = PLATFORMS.filter(p => p.id !== 'other' && (!onlyId || p.id === onlyId));
   const results = [];
   for (const p of list) results.push(await selftestOne(p));
-  return { at: new Date().toISOString(), build: 'ytfix150', results,
+  return { at: new Date().toISOString(), build: 'ytfix151', results,
     summary: { ok: results.filter(r => r.status === '正常').length, bad: results.filter(r => r.status === '异常').length, pending: results.filter(r => r.status === '待测').length } };
 }
 function recordIgProxyFail(stage, detail) {
@@ -766,10 +774,11 @@ async function handleImgProxy(req, res, uParam, sParam) {
     }
     const fmt = imgMagicFormat(bodyBuf);
     lastImgServe = { at: new Date().toISOString(), fmt: fmt || 'unknown', bytes: bodyBuf.length, host: (() => { try { return new URL(target).hostname; } catch { return '?'; } })() }; // ytfix143
-    // ytfix142: jpeg/png/gif原文件直存(字节不动);webp/heic/avif转PNG保像素;
-    // 视频封面抽首帧转PNG。转PNG成品落盘流式下发。
+    // ytfix151 Jn定全平台图片转PNG:jpeg/webp/heic/avif/视频封面首帧一律转PNG;
+    // 已是PNG原文件直存不重编码;GIF动图保原文件(转PNG丢动画)。成品落盘流式下发,
+    // 并发=1排队+threads=1+同图合并+磁盘缓存6h(见transcodeImageToPngFile)。
     let pngOut = null;
-    if (!fmt || fmt === 'webp' || fmt === 'heic' || fmt === 'avif') {
+    if (!fmt || fmt === 'jpeg' || fmt === 'webp' || fmt === 'heic' || fmt === 'avif') {
       pngOut = await transcodeImageToPngFile(bodyBuf, fmt || 'video-frame');
       if (pngOut) { console.log('[img-proxy] transcoded ' + (fmt || 'video-frame') + '->png ' + bodyBuf.length + '->' + pngOut.size); ct = 'image/png'; }
       else if (!fmt) { console.log('[img-proxy] upstream not image bytes ct=' + ct + ' len=' + bodyBuf.length); return failOut('not image bytes ct=' + ct + ' len=' + bodyBuf.length); }
@@ -3502,7 +3511,7 @@ const commentCacheMem = new Map(); // key -> { payload, exp}
 
 function commentCacheKey(platform, identity) {
 // ytfix69: v1 缓存的是加附图之前的结果（6 小时），不换键部署后复测同一帖仍命中无图缓存；ytfix71 换 v4 同理（旧缓存无抖音/B站/X 附图）
-return 'mediasaver:comments:v31:' // ytfix100: v30缓存了标题/作者为空的备忘录头,换键作废 + crypto.createHash('sha256').update(platform + '|' + identity).digest('hex');
+return 'mediasaver:comments:v32:' // ytfix151 评论附图同转PNG换键 // ytfix100: v30缓存了标题/作者为空的备忘录头,换键作废 + crypto.createHash('sha256').update(platform + '|' + identity).digest('hex');
 }
 async function commentCacheGet(key) {
 if (COMMENT_CACHE_OFF) return null;
@@ -10574,7 +10583,7 @@ const server = http.createServer(async (req, res) => {
       return res.end(abuf);
     }
     if (req.method === 'GET' && u.pathname === '/admin') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(ADMIN_HTML); }
-    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix150', lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, lastPreview, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, lastIgProxyCodec, lastIgUpstream, lastIgAudio, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, lastImgPng, lastImgServe, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
+    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'ytfix151', lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, lastPreview, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, lastIgProxyCodec, lastIgUpstream, lastIgAudio, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, lastImgPng, lastImgServe, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
     if (req.method === 'GET' && u.pathname === '/') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(homePageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/platforms') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(platformsPageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/update') {
