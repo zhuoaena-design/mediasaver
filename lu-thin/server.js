@@ -630,7 +630,7 @@ async function runSelftest(onlyId) {
   const list = PLATFORMS.filter(p => p.id !== 'other' && (!onlyId || p.id === onlyId));
   const results = [];
   for (const p of list) results.push(await selftestOne(p));
-  return { at: new Date().toISOString(), build: 'thin-v1', results,
+  return { at: new Date().toISOString(), build: 'thin-v3', results,
     summary: { ok: results.filter(r => r.status === '正常').length, bad: results.filter(r => r.status === '异常').length, pending: results.filter(r => r.status === '待测').length } };
 }
 function recordIgProxyFail(stage, detail) {
@@ -2001,19 +2001,28 @@ async function handleThin(req, res) {
   if (!appGateOk(b)) return json(res, 403, { ok: false, error: '请先安装 LU Moment 后再使用' });
   touchCardMeta(v.card, { ip: cIp, model: cModel, os: cOs });
   const step = String(b.step || 'menu');
+  // thin-v3 服务器更新门：指令内置版本(ver，缺省按1)低于 THIN_LATEST_VER 时，
+  // 菜单只下发更新项、run 不解析只回更新通知。指令里的弹窗被删也绕不过。
+  const clientVer = parseInt(b.ver, 10) || 1;
+  const thinOutdated = clientVer < THIN_LATEST_VER;
   if (step === 'menu') {
     recordUsage({ kind: 'check', card: v.card.key, deviceId: b.deviceId || v.card.deviceId, ok: true, ip: cIp, model: cModel, os: cOs });
-    traceRecord({ platform: 'shortcut', stage: 'thin-menu', ok: true });
+    traceRecord({ platform: 'shortcut', stage: 'thin-menu', ok: true, detail: thinOutdated ? 'outdated v' + clientVer + '<' + THIN_LATEST_VER : '' });
     return json(res, 200, {
-      ok: true, menuTitle: LU_UI.menuTitle, menuText: LU_UI.menuItemsText,
+      ok: true, menuTitle: thinOutdated ? '🎉✨ 保存助手有新版本啦，请更新后继续使用 💖' : LU_UI.menuTitle,
+      menuText: thinOutdated ? '⬇️ 立即更新\n🌙 稍后再说' : LU_UI.menuItemsText,
       daysLeft: daysLeftOf(v.card), expiresAt: v.card.expiresAt,
-      latestVer: (data.appConfig && data.appConfig.latestVer) || 0,
-      updateUrl: mintUpdateUrl(req, v.card, b.deviceId),
+      latestVer: THIN_LATEST_VER,
+      updateUrl: mintUpdateUrl(req, v.card, b.deviceId, 'thin'),
       tier: normTier(v.card.tier), tierLabel: tierLabel(v.card.tier),
     });
   }
   const choice = String(b.choice || '').trim();
   const mode = LU_UI.menuMap[choice] || choice;
+  if (thinOutdated && mode !== '反馈') {
+    const upd = mintUpdateUrl(req, v.card, b.deviceId, 'thin');
+    return json(res, 200, { ok: true, mode: '更新', actions: [thinNotify('🎉✨ 保存助手有新版本啦，请更新后继续使用：' + upd)] });
+  }
   if (mode === '反馈') {
     return json(res, 200, { ok: true, mode, actions: [{ do: 'feedback', url: '', name: '', dir: '', text: '请描述存不下来的情况（链接会自动带上）', cover: '' }] });
   }
@@ -2113,6 +2122,11 @@ function luAioItems(mode,media,fileName,memoText,copyText,plat,url){
 // payload = base64url(JSON {c:卡号, d:设备号, v:latestVer, exp:unix秒})，
 // sig = HMAC-SHA256(secret, 'update:'+payload) 的 base64url。/update 验签+查卡+对设备全过才展示
 // 后台 appConfig.updateUrl（新版 iCloud 链接）；其余一律通用过期页，不露安装链接、不露失败原因。
+// thin-v2：瘦版更新版本与旧版859分离。旧版走后台 appConfig.latestVer/updateUrl（两线共用Redis，
+// 后台保存会重写 appConfig 对象，瘦版字段放进去会被旧后台保存抹掉），瘦版改走本服务环境变量：
+// THIN_LATEST_VER（默认1，与瘦版指令内置版本1对齐，不弹）、THIN_UPDATE_URL（瘦版新版安装链接）。
+const THIN_LATEST_VER = Math.max(0, parseInt(process.env.THIN_LATEST_VER, 10) || 1);
+const THIN_UPDATE_INSTALL_URL = String(process.env.THIN_UPDATE_URL || '').trim();
 function updateTokenSecret() {
   if (process.env.UPDATE_TOKEN_SECRET) return process.env.UPDATE_TOKEN_SECRET;
   normalizeData();
@@ -2125,11 +2139,12 @@ function requestOrigin(req) {
   if (!/^[A-Za-z0-9.\-:\[\]]+$/.test(host)) return '';
   return proto + '://' + host;
 }
-function mintUpdateUrl(req, card, deviceId) {
+function mintUpdateUrl(req, card, deviceId, track) {
   const payload = Buffer.from(JSON.stringify({
     c: card.key,
     d: String(deviceId || card.deviceId || ''),
-    v: (data.appConfig && data.appConfig.latestVer) || 0,
+    v: track === 'thin' ? THIN_LATEST_VER : ((data.appConfig && data.appConfig.latestVer) || 0),
+    tr: track === 'thin' ? 'thin' : '',
     exp: Math.floor(Date.now() / 1000) + 1800,
   }), 'utf8').toString('base64url');
   const sig = crypto.createHmac('sha256', updateTokenSecret()).update('update:' + payload).digest('base64url');
@@ -2150,7 +2165,7 @@ function verifyUpdateToken(t) {
     if (!card || card.status === 'revoked' || !card.activatedAt) return null;
     if (card.expiresAt && Date.now() > new Date(card.expiresAt).getTime()) return null;
     if (p.d !== card.deviceId && p.d !== card.prevDeviceId) return null;
-    return { card, ver: typeof p.v === 'number' ? p.v : 0 };
+    return { card, ver: typeof p.v === 'number' ? p.v : 0, track: p.tr === 'thin' ? 'thin' : '' };
   } catch { return null; }
 }
 
@@ -10778,7 +10793,7 @@ const server = http.createServer(async (req, res) => {
       return res.end(abuf);
     }
     if (req.method === 'GET' && u.pathname === '/admin') { res.writeHead(302, { Location: OLD_SITE_BASE + '/admin' }); return res.end(); }
-    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'thin-v1', thin: 1, aio: 1, lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, lastPreview, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, lastIgProxyCodec, lastIgUpstream, lastIgAudio, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, lastImgPng, lastImgServe, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
+    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'thin-v3', thin: 1, aio: 1, lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, lastPreview, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, lastIgProxyCodec, lastIgUpstream, lastIgAudio, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, lastImgPng, lastImgServe, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
     if (req.method === 'GET' && u.pathname === '/') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(homePageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/platforms') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(platformsPageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/update') {
@@ -10792,8 +10807,11 @@ const server = http.createServer(async (req, res) => {
       if (!vt) {
         inner = '<div class="badge"><i></i>版本更新</div><div class="note">链接已过期，请重新打开指令获取更新。</div>';
       } else {
-        const btn = cfg.updateUrl ? '<a class="btn blk" href="' + esc(cfg.updateUrl) + '">⬇️ 获取新版本</a>' : '<div class="note">系统繁忙，请稍后再试</div>';
-        inner = '<div class="badge"><i></i>版本更新</div><h1 class="heroT">发现新版本：v' + (cfg.latestVer || vt.ver || 0) + '</h1><div class="note">更新教程：先删除旧版指令，再安装新版；名称保持「📥LU保存助手」不要改名。</div>' + btn;
+        const isThin = vt.track === 'thin';
+        const installUrl = isThin ? THIN_UPDATE_INSTALL_URL : cfg.updateUrl;
+        const showVer = isThin ? (vt.ver || THIN_LATEST_VER) : (cfg.latestVer || vt.ver || 0);
+        const btn = installUrl ? '<a class="btn blk" href="' + esc(installUrl) + '">⬇️ 获取新版本</a>' : '<div class="note">系统繁忙，请稍后再试</div>';
+        inner = '<div class="badge"><i></i>版本更新</div><h1 class="heroT">发现新版本：v' + showVer + '</h1><div class="note">更新教程：先删除旧版指令，再安装新版，不要改名。</div>' + btn;
       }
       const html = '<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>保存助手 · 版本更新</title><style>' + PAGE_STYLE + '</style></head><body><div class="wrap nw"><div class="card" style="margin-top:0"><img class="mascot" src="/assets/lu-sleep.jpg" alt="" onerror="this.remove()">' + inner + '</div></div></body></html>';
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }); return res.end(html);
