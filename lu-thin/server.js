@@ -630,7 +630,7 @@ async function runSelftest(onlyId) {
   const list = PLATFORMS.filter(p => p.id !== 'other' && (!onlyId || p.id === onlyId));
   const results = [];
   for (const p of list) results.push(await selftestOne(p));
-  return { at: new Date().toISOString(), build: 'thin-v10', results,
+  return { at: new Date().toISOString(), build: 'thin-v11', results,
     summary: { ok: results.filter(r => r.status === '正常').length, bad: results.filter(r => r.status === '异常').length, pending: results.filter(r => r.status === '待测').length } };
 }
 function recordIgProxyFail(stage, detail) {
@@ -2010,7 +2010,7 @@ function runLog(entry) {
   } catch {}
 }
 function maskCardKey(k) { const x = String(k || ''); return x.length > 8 ? x.slice(0, 4) + '…' + x.slice(-4) : x; }
-const LU_NOTICE_TEXT = '支持抖音（4K）、快手、西瓜、微博（2K）、B站、皮皮虾、公众号等国内平台，及 Ins、X（4K）、YouTube、TikTok 等海外平台最高档保存，图片、视频、封面、文案都能存。\n功能：一键全存、存到文件、保存图片、保存视频、保存封面、提取音频、复制文案、生成实况照片、备份到备忘录、反馈给卖家\n版本区别：国内版支持国内平台、海外版支持海外平台（各 10 项功能）；通用版国内海外都支持，12 项功能全开，视频预览拼图、热门评论为通用版专属。\n小红书请用 LU红书助手。\n免责声明：本工具为个人收藏整理工具，保存动作由您主动发起，保存内容版权归原作者所有，仅供个人学习收藏，请勿商用或二次传播。因使用方式产生的责任由使用者自行承担。\n🌐 官网 lumoment.cn\n— 📥 LU保存助手 @Yelan516_';
+const LU_NOTICE_TEXT = '支持抖音（4K）、快手、微博（2K）、B站等国内平台，及 Ins、X（4K）、YouTube、TikTok 等海外平台最高档保存。\n功能：一键全存、存到文件、保存图片/视频/封面、提取音频、复制文案、生成实况照片、备份到备忘录、反馈给卖家\n\n版本区别：国内版仅国内平台、海外版仅海外平台（各 10 项）；通用版全支持，12 项全开，视频预览拼图、热门评论通用版专属。\n\n小红书请用 LU红书助手。\n\n免责声明：本工具为个人收藏整理工具，保存内容版权归原作者所有，仅供个人学习收藏，请勿商用或二次传播，责任由使用者自行承担。\n\n🌐 官网 lumoment.cn\n— 📥 LU保存助手 @Yelan516_';
 async function handleThin(req, res) {
   touchRequest('thin');
   const t0 = Date.now();
@@ -2064,7 +2064,7 @@ async function handleThin(req, res) {
   if (step === 'menu') {
     recordUsage({ kind: 'check', card: v.card.key, deviceId: b.deviceId || v.card.deviceId, ok: true, ip: cIp, model: cModel, os: cOs });
     traceRecord({ platform: 'shortcut', stage: 'thin-menu', ok: true, detail: thinOutdated ? 'outdated v' + clientVer + '<' + THIN_LATEST_VER : '' }); runLog({ stage: 'menu', ok: !thinOutdated, err: thinOutdated ? 'outdated v' + clientVer : '', card: v.card.key, device: String(b.deviceId || '').slice(0, 40), url: rawInput, tier: normTier(v.card.tier) });
-    const noticeFirst = !thinOutdated && (v.card.noticeVer || 0) < 4;
+    const noticeFirst = !thinOutdated && (v.card.noticeVer || 0) < 5;
     if (noticeFirst) traceRecord({ platform: 'shortcut', stage: 'thin-notice', ok: true, detail: 'first' });
     return json(res, 200, {
       ok: true, menuTitle: thinOutdated ? '✨ 保存助手有新版本啦，请更新后继续使用' : noticeFirst ? '📖 使用须知\n\n' + LU_NOTICE_TEXT : LU_UI.menuTitle,
@@ -2076,8 +2076,8 @@ async function handleThin(req, res) {
     });
   }
   const choice = String(b.choice || '').trim();
-  if (/知道了/.test(choice) && (v.card.noticeVer || 0) < 4) {
-    v.card.noticeAckAt = new Date().toISOString(); v.card.noticeVer = 4; saveData(data);
+  if (/知道了/.test(choice) && (v.card.noticeVer || 0) < 5) {
+    v.card.noticeAckAt = new Date().toISOString(); v.card.noticeVer = 5; saveData(data);
     traceRecord({ platform: 'shortcut', stage: 'thin-notice', ok: true, detail: 'ack' });
     return json(res, 200, { ok: true, mode: '须知确认', actions: [thinNotify('✅ 须知已确认，请再运行一次开始保存')] });
   }
@@ -10866,7 +10866,7 @@ const server = http.createServer(async (req, res) => {
       return res.end(abuf);
     }
     if (req.method === 'GET' && u.pathname === '/admin') { res.writeHead(302, { Location: OLD_SITE_BASE + '/admin' }); return res.end(); }
-    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'thin-v10', thin: 1, aio: 1, lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), lastRuns: (Array.isArray(data.runLog) ? data.runLog.slice(0, 5).map(r => ({ ...r, card: maskCardKey(r.card), url: undefined })) : []), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, lastPreview, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, lastIgProxyCodec, lastIgUpstream, lastIgAudio, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, lastImgPng, lastImgServe, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
+    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'thin-v11', thin: 1, aio: 1, lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), lastRuns: (Array.isArray(data.runLog) ? data.runLog.slice(0, 5).map(r => ({ ...r, card: maskCardKey(r.card), url: undefined })) : []), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, lastPreview, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, lastIgProxyCodec, lastIgUpstream, lastIgAudio, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, lastImgPng, lastImgServe, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
     if (req.method === 'GET' && u.pathname === '/') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(homePageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/platforms') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(platformsPageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/update') {
