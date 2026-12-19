@@ -630,7 +630,7 @@ async function runSelftest(onlyId) {
   const list = PLATFORMS.filter(p => p.id !== 'other' && (!onlyId || p.id === onlyId));
   const results = [];
   for (const p of list) results.push(await selftestOne(p));
-  return { at: new Date().toISOString(), build: 'thin-v6', results,
+  return { at: new Date().toISOString(), build: 'thin-v8', results,
     summary: { ok: results.filter(r => r.status === '正常').length, bad: results.filter(r => r.status === '异常').length, pending: results.filter(r => r.status === '待测').length } };
 }
 function recordIgProxyFail(stage, detail) {
@@ -1988,6 +1988,28 @@ function thinActionsForMode(mode, r, rText, purl) {
   acts.push(thinNotify('已保存 ' + (images.length + videos.length + audios.length) + ' 个 ✅'));
   return acts;
 }
+// thin-v8 全程记录（Jn 2026-12-19「lu保存也要」，同红书 thin16）：每次运行持久记录进共用数据
+// （Redis，重启不丢），失败/慢优先保留、成功先挤掉，封顶 300 条，异步写不阻塞买家。
+function runLog(entry) {
+  try {
+    normalizeData();
+    if (!Array.isArray(data.runLog)) data.runLog = [];
+    const e = { t: new Date().toISOString(), src: 'lu-thin', ...entry };
+    if (e.card) e.card = String(e.card).slice(0, 24);
+    if (e.err) e.err = String(e.err).slice(0, 160);
+    if (e.url) e.url = String(e.url).slice(0, 300);
+    data.runLog.unshift(e);
+    while (data.runLog.length > 300) {
+      let idx = -1;
+      for (let i = data.runLog.length - 1; i >= 0; i--) {
+        if (data.runLog[i].ok && !(data.runLog[i].ms > 60000)) { idx = i; break; }
+      }
+      data.runLog.splice(idx >= 0 ? idx : data.runLog.length - 1, 1);
+    }
+    saveData(data);
+  } catch {}
+}
+function maskCardKey(k) { const x = String(k || ''); return x.length > 8 ? x.slice(0, 4) + '…' + x.slice(-4) : x; }
 const LU_NOTICE_TEXT = '支持抖音（4K）、快手、西瓜、微博（2K）、B站、皮皮虾、公众号等国内平台，及 Ins、X（4K）、YouTube、TikTok 等海外平台最高档保存，图片、视频、封面、文案、热门评论都能存。\n\n支持范围以您购买的版本为准：国内版仅国内平台、海外版仅海外平台、通用版国内海外都支持。\n\n小红书请用 LU红书助手。\n官网 lumoment.cn\n\n备注：如果下方添加无反应，请点跳过设置\n— LU保存助手 @Yelan516_';
 async function handleThin(req, res) {
   touchRequest('thin');
@@ -2021,7 +2043,7 @@ async function handleThin(req, res) {
       revoked: ['💌 这张卡暂时不能用', '💌 联系卖家\n🔑 换一张卡激活'],
     };
     const gm = gateMenus[gateState];
-    traceRecord({ platform: 'shortcut', stage: 'thin-gate', ok: true, detail: gateState + '/' + step0 });
+    traceRecord({ platform: 'shortcut', stage: 'thin-gate', ok: true, detail: gateState + '/' + step0 }); runLog({ stage: 'gate', ok: false, err: gateState, card: String(b.card || ''), device: String(b.deviceId || '').slice(0, 40), url: rawInput });
     if (step0 === 'menu') return json(res, 200, { ok: true, gate: gateState, menuTitle: gm[0], menuText: gm[1], daysLeft: gateState === 'expired' ? 0 : null, expiresAt: null, latestVer: clientVer0, updateUrl: '', tier: '', tierLabel: '' });
     const gchoice = String(b.choice || '').trim();
     if (/购买|续费/.test(gchoice)) return json(res, 200, { ok: true, mode: '购买', actions: [{ do: 'open', url: buyUrl, name: '', dir: '', text: '', cover: '' }] });
@@ -2041,8 +2063,8 @@ async function handleThin(req, res) {
   const thinOutdated = clientVer < THIN_LATEST_VER;
   if (step === 'menu') {
     recordUsage({ kind: 'check', card: v.card.key, deviceId: b.deviceId || v.card.deviceId, ok: true, ip: cIp, model: cModel, os: cOs });
-    traceRecord({ platform: 'shortcut', stage: 'thin-menu', ok: true, detail: thinOutdated ? 'outdated v' + clientVer + '<' + THIN_LATEST_VER : '' });
-    const noticeFirst = !thinOutdated && !v.card.noticeAckAt;
+    traceRecord({ platform: 'shortcut', stage: 'thin-menu', ok: true, detail: thinOutdated ? 'outdated v' + clientVer + '<' + THIN_LATEST_VER : '' }); runLog({ stage: 'menu', ok: !thinOutdated, err: thinOutdated ? 'outdated v' + clientVer : '', card: v.card.key, device: String(b.deviceId || '').slice(0, 40), url: rawInput, tier: normTier(v.card.tier) });
+    const noticeFirst = !thinOutdated && (v.card.noticeVer || 0) < 2;
     if (noticeFirst) traceRecord({ platform: 'shortcut', stage: 'thin-notice', ok: true, detail: 'first' });
     return json(res, 200, {
       ok: true, menuTitle: thinOutdated ? '✨ 保存助手有新版本啦，请更新后继续使用' : noticeFirst ? '📖 使用须知\n\n' + LU_NOTICE_TEXT : LU_UI.menuTitle,
@@ -2054,8 +2076,8 @@ async function handleThin(req, res) {
     });
   }
   const choice = String(b.choice || '').trim();
-  if (/知道了/.test(choice) && !v.card.noticeAckAt) {
-    v.card.noticeAckAt = new Date().toISOString(); saveData(data);
+  if (/知道了/.test(choice) && (v.card.noticeVer || 0) < 2) {
+    v.card.noticeAckAt = new Date().toISOString(); v.card.noticeVer = 2; saveData(data);
     traceRecord({ platform: 'shortcut', stage: 'thin-notice', ok: true, detail: 'ack' });
     return json(res, 200, { ok: true, mode: '须知确认', actions: [thinNotify('✅ 须知已确认，请再运行一次开始保存')] });
   }
@@ -2079,8 +2101,8 @@ async function handleThin(req, res) {
   const isComments = mode === '评论';
   const purl = isComments ? commentUrlOf(rawInput) : rawInput;
   const pPlat = purl ? platformOf(purl).id : '';
-  if (/xiaohongshu\.com|xhslink\.com|xhslink\.cn|rednote\.com/i.test(rawInput)) return json(res, 422, { ok: false, error: '暂不支持小红书链接' });
-  if (!purl || !/^https?:\/\//i.test(purl) && !/https?:\/\//i.test(purl)) return json(res, 422, { ok: false, error: LU_UI.notify.noLink });
+  if (/xiaohongshu\.com|xhslink\.com|xhslink\.cn|rednote\.com/i.test(rawInput)) { runLog({ stage: 'link', ok: false, err: 'xhs-link', card: v.card.key, url: rawInput }); return json(res, 422, { ok: false, error: '暂不支持小红书链接' }); }
+  if (!purl || !/^https?:\/\//i.test(purl) && !/https?:\/\//i.test(purl)) { runLog({ stage: 'link', ok: false, err: 'no-link', card: v.card.key, url: rawInput }); return json(res, 422, { ok: false, error: LU_UI.notify.noLink }); }
   const ctier = normTier(v.card.tier);
   let cchan = channelOfUrl(purl);
   if (isComments) {
@@ -2112,8 +2134,9 @@ async function handleThin(req, res) {
       if (!rText.platform) rText.platform = pPlat;
       if (!rText.title) rText.title = String(rText.body || '').split(/\r?\n/)[0].trim() || rText.author || (rText.platformCn ? rText.platformCn + '帖子' : '帖子');
       actions = thinActionsForMode(mode, r, rText, purl);
-      traceRecord({ platform: pPlat, stage: 'thin-parse', ok: true, ...mediaTraceSummary(r.media), detail: 'mode=' + mode + ' actions=' + actions.length + ' cacheHit=' + (ledCtx.cacheHit ? 1 : 0) });
+      traceRecord({ platform: pPlat, stage: 'thin-parse', ok: true, ...mediaTraceSummary(r.media), detail: 'mode=' + mode + ' actions=' + actions.length + ' cacheHit=' + (ledCtx.cacheHit ? 1 : 0) }); runLog({ stage: 'parse', ok: true, ms: Date.now() - t0, mode, platform: pPlat, actions: actions.length, cached: ledCtx.cacheHit ? 1 : 0, card: v.card.key, url: purl });
     }
+    if (isComments) runLog({ stage: 'parse', ok: true, ms: Date.now() - t0, mode, platform: pPlat, actions: actions.length, card: v.card.key, url: purl });
     await capCommit(cap);
     v.card.useCount++; v.card.lastUsedAt = new Date().toISOString(); saveData(data);
     recordUsage({ kind: isComments ? 'comments' : 'parse', card: v.card.key, deviceId: b.deviceId || v.card.deviceId, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: true, ms: Date.now() - t0 });
@@ -2129,7 +2152,7 @@ async function handleThin(req, res) {
       : /微博视频 oid/.test(rawErr) ? WEIBO_OID_BUYER
       : /链接格式不对/.test(rawErr) ? '链接格式不对，请粘贴完整的分享链接'
       : (isComments ? '这个平台的评论暂时没存成功，可能是平台拦截或系统繁忙，请稍后重试，或换一条分享链接' : '这个链接暂时没解析成功，可能是平台拦截或系统繁忙，请稍后重试，或换一条分享链接');
-    traceRecord({ platform: pPlat || 'shortcut', stage: 'thin-parse', ok: false, detail: rawErr });
+    traceRecord({ platform: pPlat || 'shortcut', stage: 'thin-parse', ok: false, detail: rawErr }); runLog({ stage: 'parse', ok: false, ms: Date.now() - t0, mode, platform: pPlat, err: rawErr, card: v.card.key, url: purl });
     return json(res, 422, { ok: false, error: buyerErr });
   }
 }
@@ -10843,7 +10866,7 @@ const server = http.createServer(async (req, res) => {
       return res.end(abuf);
     }
     if (req.method === 'GET' && u.pathname === '/admin') { res.writeHead(302, { Location: OLD_SITE_BASE + '/admin' }); return res.end(); }
-    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'thin-v6', thin: 1, aio: 1, lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, lastPreview, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, lastIgProxyCodec, lastIgUpstream, lastIgAudio, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, lastImgPng, lastImgServe, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
+    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'thin-v8', thin: 1, aio: 1, lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), lastRuns: (Array.isArray(data.runLog) ? data.runLog.slice(0, 5).map(r => ({ ...r, card: maskCardKey(r.card), url: undefined })) : []), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, lastPreview, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, lastIgProxyCodec, lastIgUpstream, lastIgAudio, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, lastImgPng, lastImgServe, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
     if (req.method === 'GET' && u.pathname === '/') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(homePageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/platforms') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(platformsPageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/update') {
@@ -11257,6 +11280,12 @@ const server = http.createServer(async (req, res) => {
         recordUsage({kind:'run',card:v.card.key,deviceId:b.deviceId||v.card.deviceId,ip:cIp,model:cModel,os:cOs,platform:pPlat,ok:false,ms:Date.now()-runT0,error:rawErr});
         return json(res,422,{ok:false,error:buyerErr,items:[{type:'alert',text:buyerErr},{type:'done'}]});
       }
+    }
+    if (req.method === 'POST' && u.pathname === '/api/app-report') {
+      const b = await readBody(req); const v = validateCard(b, clientIpOf(req));
+      if (v.error) return json(res, v.code, { ok: false, error: v.error });
+      runLog({ stage: 'app-download', ok: b.ok === true || b.ok === 'true', ms: Number(b.ms) || 0, firstByteMs: Number(b.firstByteMs) || 0, slowestSegMs: Number(b.slowestSegMs) || 0, bytes: Number(b.bytes) || 0, host: String(b.host || '').slice(0, 80), err: b.err || '', card: v.card.key, device: String(b.deviceId || '').slice(0, 40) });
+      return json(res, 200, { ok: true });
     }
     if (req.method === 'POST' && u.pathname === '/api/feedback') {
       // 买家在快捷指令里反馈存不下来的链接；需有效卡，防灌水。卖家在后台「买家问题反馈」里看
