@@ -630,7 +630,7 @@ async function runSelftest(onlyId) {
   const list = PLATFORMS.filter(p => p.id !== 'other' && (!onlyId || p.id === onlyId));
   const results = [];
   for (const p of list) results.push(await selftestOne(p));
-  return { at: new Date().toISOString(), build: 'thin-v3', results,
+  return { at: new Date().toISOString(), build: 'thin-v6', results,
     summary: { ok: results.filter(r => r.status === '正常').length, bad: results.filter(r => r.status === '异常').length, pending: results.filter(r => r.status === '待测').length } };
 }
 function recordIgProxyFail(stage, detail) {
@@ -1988,13 +1988,47 @@ function thinActionsForMode(mode, r, rText, purl) {
   acts.push(thinNotify('已保存 ' + (images.length + videos.length + audios.length) + ' 个 ✅'));
   return acts;
 }
+const LU_NOTICE_TEXT = '支持抖音（4K）、快手、西瓜、微博（2K）、B站、皮皮虾、公众号等国内平台，及 Ins、X（4K）、YouTube、TikTok 等海外平台最高档保存，图片、视频、封面、文案、热门评论都能存。\n\n支持范围以您购买的版本为准：国内版仅国内平台、海外版仅海外平台、通用版国内海外都支持。\n\n小红书请用 LU红书助手。\n官网 lumoment.cn\n\n备注：如果下方添加无反应，请点跳过设置\n— LU保存助手 @Yelan516_';
 async function handleThin(req, res) {
   touchRequest('thin');
   const t0 = Date.now();
   const b = await readBody(req);
   const cIp = clientIpOf(req), cModel = typeof b.model === 'string' ? b.model : '', cOs = typeof b.os === 'string' ? b.os : '';
   const rawInput = String(b.url || '');
-  if (!String(b.card || '').trim()) return json(res, 403, { ok: false, error: '尚未激活：请先在 LU Moment 里激活卡密后再使用' });
+  const step0 = String(b.step || 'menu');
+  const clientVer0 = parseInt(b.ver, 10) || 1;
+  // thin-v5 首次激活+购买引导：无卡/卡不存在/未激活/到期/绑他机/作废不再只弹错误，
+  // 服务器下发引导菜单（购买/激活/联系），run 回 open/activate 动作，指令只执行。
+  const gateState = (() => {
+    if (!String(b.card || '').trim()) return 'nocard';
+    const c = findCard(b.card);
+    if (!c) return 'nocard';
+    if (c.status === 'revoked') return 'revoked';
+    if (!c.activatedAt || !c.deviceId) return 'notactivated';
+    if (b.deviceId && c.deviceId !== b.deviceId && c.prevDeviceId !== b.deviceId) return 'bound';
+    if (c.expiresAt && Date.now() > new Date(c.expiresAt).getTime()) return 'expired';
+    return '';
+  })();
+  if (gateState) {
+    normalizeData();
+    const buyUrl = OLD_SITE_BASE + '/buy';
+    const contactUrl = (data.linkCfg && data.linkCfg.contact) || 'https://vlink.cc/yelan';
+    const gateMenus = {
+      nocard: ['✨ 欢迎使用 LU保存助手', '🛍️ 购买年卡\n🔑 我有卡密，去激活\n💌 联系卖家'],
+      notactivated: ['🔑 这张卡还没激活', '🔑 我有卡密，去激活\n🛍️ 购买年卡\n💌 联系卖家'],
+      expired: ['🌙 年卡已到期', '🛍️ 去购买页续费\n💌 联系卖家'],
+      bound: ['🔒 这张卡已绑定其他设备', '💌 联系卖家\n🔑 换一张卡激活'],
+      revoked: ['💌 这张卡暂时不能用', '💌 联系卖家\n🔑 换一张卡激活'],
+    };
+    const gm = gateMenus[gateState];
+    traceRecord({ platform: 'shortcut', stage: 'thin-gate', ok: true, detail: gateState + '/' + step0 });
+    if (step0 === 'menu') return json(res, 200, { ok: true, gate: gateState, menuTitle: gm[0], menuText: gm[1], daysLeft: gateState === 'expired' ? 0 : null, expiresAt: null, latestVer: clientVer0, updateUrl: '', tier: '', tierLabel: '' });
+    const gchoice = String(b.choice || '').trim();
+    if (/购买|续费/.test(gchoice)) return json(res, 200, { ok: true, mode: '购买', actions: [{ do: 'open', url: buyUrl, name: '', dir: '', text: '', cover: '' }] });
+    if (/联系卖家/.test(gchoice)) return json(res, 200, { ok: true, mode: '联系', actions: [{ do: 'open', url: contactUrl, name: '', dir: '', text: '', cover: '' }] });
+    if (/激活/.test(gchoice)) return json(res, 200, { ok: true, mode: '激活', actions: [{ do: 'activate', url: '', name: '', dir: '', text: '请粘贴你的卡密', cover: '' }] });
+    return json(res, 200, { ok: true, mode: '引导', actions: [thinNotify(gm[0])] });
+  }
   const v = validateCard(b, cIp);
   if (v.error) { traceRecord({ platform: 'shortcut', stage: 'thin-gate', ok: false, detail: 'validate-fail' }); return json(res, v.code, { ok: false, error: v.error, daysLeft: v.daysLeft ?? null }); }
   if (!v.card.activatedAt) return json(res, 403, { ok: false, error: '卡密尚未激活，请先激活' });
@@ -2008,9 +2042,11 @@ async function handleThin(req, res) {
   if (step === 'menu') {
     recordUsage({ kind: 'check', card: v.card.key, deviceId: b.deviceId || v.card.deviceId, ok: true, ip: cIp, model: cModel, os: cOs });
     traceRecord({ platform: 'shortcut', stage: 'thin-menu', ok: true, detail: thinOutdated ? 'outdated v' + clientVer + '<' + THIN_LATEST_VER : '' });
+    const noticeFirst = !thinOutdated && !v.card.noticeAckAt;
+    if (noticeFirst) traceRecord({ platform: 'shortcut', stage: 'thin-notice', ok: true, detail: 'first' });
     return json(res, 200, {
-      ok: true, menuTitle: thinOutdated ? '🎉✨ 保存助手有新版本啦，请更新后继续使用 💖' : LU_UI.menuTitle,
-      menuText: thinOutdated ? '⬇️ 立即更新\n🌙 稍后再说' : LU_UI.menuItemsText,
+      ok: true, menuTitle: thinOutdated ? '✨ 保存助手有新版本啦，请更新后继续使用' : noticeFirst ? '📖 使用须知\n\n' + LU_NOTICE_TEXT : LU_UI.menuTitle,
+      menuText: thinOutdated ? '📥 立即更新\n🌙 稍后再说' : noticeFirst ? '✅ 知道了，继续使用' : LU_UI.menuItemsText + '\n📖 使用须知',
       daysLeft: daysLeftOf(v.card), expiresAt: v.card.expiresAt,
       latestVer: THIN_LATEST_VER,
       updateUrl: mintUpdateUrl(req, v.card, b.deviceId, 'thin'),
@@ -2018,10 +2054,24 @@ async function handleThin(req, res) {
     });
   }
   const choice = String(b.choice || '').trim();
+  if (/知道了/.test(choice) && !v.card.noticeAckAt) {
+    v.card.noticeAckAt = new Date().toISOString(); saveData(data);
+    traceRecord({ platform: 'shortcut', stage: 'thin-notice', ok: true, detail: 'ack' });
+    return json(res, 200, { ok: true, mode: '须知确认', actions: [thinNotify('✅ 须知已确认，请再运行一次开始保存')] });
+  }
+  if (/使用须知/.test(choice)) {
+    return json(res, 200, { ok: true, mode: '须知', actions: [
+      { do: 'note', url: '', name: '', dir: '', text: '📖 LU保存助手使用须知\n\n' + LU_NOTICE_TEXT, cover: '' },
+      thinNotify('📖 使用须知已存到备忘录'),
+    ] });
+  }
   const mode = LU_UI.menuMap[choice] || choice;
   if (thinOutdated && mode !== '反馈') {
     const upd = mintUpdateUrl(req, v.card, b.deviceId, 'thin');
-    return json(res, 200, { ok: true, mode: '更新', actions: [thinNotify('🎉✨ 保存助手有新版本啦，请更新后继续使用：' + upd)] });
+    return json(res, 200, { ok: true, mode: '更新', actions: [
+      { do: 'copy', url: '', name: '', dir: '', text: upd, cover: '' },
+      thinNotify('✨ 保存助手有新版本啦，更新链接已复制，粘贴到浏览器打开更新'),
+    ] });
   }
   if (mode === '反馈') {
     return json(res, 200, { ok: true, mode, actions: [{ do: 'feedback', url: '', name: '', dir: '', text: '请描述存不下来的情况（链接会自动带上）', cover: '' }] });
@@ -10793,7 +10843,7 @@ const server = http.createServer(async (req, res) => {
       return res.end(abuf);
     }
     if (req.method === 'GET' && u.pathname === '/admin') { res.writeHead(302, { Location: OLD_SITE_BASE + '/admin' }); return res.end(); }
-    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'thin-v3', thin: 1, aio: 1, lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, lastPreview, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, lastIgProxyCodec, lastIgUpstream, lastIgAudio, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, lastImgPng, lastImgServe, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
+    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'thin-v6', thin: 1, aio: 1, lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, lastPreview, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, lastIgProxyCodec, lastIgUpstream, lastIgAudio, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, lastImgPng, lastImgServe, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
     if (req.method === 'GET' && u.pathname === '/') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(homePageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/platforms') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(platformsPageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/update') {
