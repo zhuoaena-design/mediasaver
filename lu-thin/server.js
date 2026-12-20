@@ -630,7 +630,7 @@ async function runSelftest(onlyId) {
   const list = PLATFORMS.filter(p => p.id !== 'other' && (!onlyId || p.id === onlyId));
   const results = [];
   for (const p of list) results.push(await selftestOne(p));
-  return { at: new Date().toISOString(), build: 'thin-v11', results,
+  return { at: new Date().toISOString(), build: 'thin-v12', results,
     summary: { ok: results.filter(r => r.status === '正常').length, bad: results.filter(r => r.status === '异常').length, pending: results.filter(r => r.status === '待测').length } };
 }
 function recordIgProxyFail(stage, detail) {
@@ -2068,7 +2068,7 @@ async function handleThin(req, res) {
     if (noticeFirst) traceRecord({ platform: 'shortcut', stage: 'thin-notice', ok: true, detail: 'first' });
     return json(res, 200, {
       ok: true, menuTitle: thinOutdated ? '✨ 保存助手有新版本啦，请更新后继续使用' : noticeFirst ? '📖 使用须知\n\n' + LU_NOTICE_TEXT : LU_UI.menuTitle,
-      menuText: thinOutdated ? '📥 立即更新\n🌙 稍后再说' : noticeFirst ? '✅ 知道了，继续使用' : LU_UI.menuItemsText + '\n📖 使用须知',
+      menuText: thinOutdated ? '📥 立即更新\n🌙 稍后再说' : noticeFirst ? '✅ 知道了，继续使用' : (normTier(v.card.tier) === 'all' ? LU_UI.menuItems : LU_UI.menuItems.filter(x => !['拼图', '评论'].includes(LU_UI.menuMap[x]))).join('\n') + '\n📖 使用须知', // thin-v12 版本菜单隐藏:国内/海外10项,拼图/热门评论通用版专属
       daysLeft: daysLeftOf(v.card), expiresAt: v.card.expiresAt,
       latestVer: THIN_LATEST_VER,
       updateUrl: mintUpdateUrl(req, v.card, b.deviceId, 'thin'),
@@ -2098,6 +2098,8 @@ async function handleThin(req, res) {
   if (mode === '反馈') {
     return json(res, 200, { ok: true, mode, actions: [{ do: 'feedback', url: '', name: '', dir: '', text: '请描述存不下来的情况（链接会自动带上）', cover: '' }] });
   }
+  // thin-v12 执行兜底:菜单隐藏后直调拼图/评论也拦截,不解析不扣次数
+  if ((mode === '拼图' || mode === '评论') && normTier(v.card.tier) !== 'all') { runLog({ stage: 'link', ok: false, err: 'tier-feature', mode, card: v.card.key, url: rawInput }); return json(res, 403, { ok: false, error: '该功能为通用版专属，升级通用版即可使用，可联系卖家补差价换卡' }); }
   const isComments = mode === '评论';
   const purl = isComments ? commentUrlOf(rawInput) : rawInput;
   const pPlat = purl ? platformOf(purl).id : '';
@@ -10866,7 +10868,7 @@ const server = http.createServer(async (req, res) => {
       return res.end(abuf);
     }
     if (req.method === 'GET' && u.pathname === '/admin') { res.writeHead(302, { Location: OLD_SITE_BASE + '/admin' }); return res.end(); }
-    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'thin-v11', thin: 1, aio: 1, lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), lastRuns: (Array.isArray(data.runLog) ? data.runLog.slice(0, 5).map(r => ({ ...r, card: maskCardKey(r.card), url: undefined })) : []), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, lastPreview, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, lastIgProxyCodec, lastIgUpstream, lastIgAudio, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, lastImgPng, lastImgServe, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
+    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'thin-v12', thin: 1, aio: 1, lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), lastRuns: (Array.isArray(data.runLog) ? data.runLog.slice(0, 5).map(r => ({ ...r, card: maskCardKey(r.card), url: undefined })) : []), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, lastPreview, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, lastIgProxyCodec, lastIgUpstream, lastIgAudio, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, lastImgPng, lastImgServe, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
     if (req.method === 'GET' && u.pathname === '/') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(homePageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/platforms') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(platformsPageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/update') {
