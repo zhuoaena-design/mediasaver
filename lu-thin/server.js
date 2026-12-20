@@ -109,7 +109,7 @@ function parseCacheKey(rawUrl, farmat, platId) {
   let f = String(farmat || '').toLowerCase().trim();
   if (platId === 'youtube') f = ['144', '240', '360', '480', '720', '1080', '1440', '2160', 'mp3'].includes(f) ? f : '1080';
   // ytfix125: IG 选档逻辑变更,只升 IG 缓存键版本作废旧小档结果,其它平台缓存不动
-  const cacheVer = (platId === 'instagram' ? 'v15' : platId === 'douyin' ? 'v11' : (platId === 'zhihu' || platId === 'vimeo' || platId === 'twitch') ? 'v10' : 'v9') + (f === 'preview' ? 'pv4' : ''); // ytfix151 全平台图片转PNG,全平台缓存键+1作废旧.jpg下发结果
+  const cacheVer = (platId === 'instagram' ? 'v18' : platId === 'douyin' ? 'v14' : (platId === 'zhihu' || platId === 'vimeo' || platId === 'twitch') ? 'v13' : 'v12') + (f === 'preview' ? 'pv7' : '') // thin-v16 封面首帧PNG扩展名+HEIC品牌修复作废v15下发缓存; // ytfix151 全平台图片转PNG,全平台缓存键+1作废旧.jpg下发结果
   return 'mediasaver:parsecache:' + cacheVer + ':' + crypto.createHash('sha256').update(u + '|' + f).digest('hex');
 }
 
@@ -321,8 +321,9 @@ async function imgProxyResolveId(id) {
 // 只补图片扩展名后缀过指令扩展名门。
 function normalizeExistingImgProxy(u) {
   if (typeof u !== 'string' || !u.includes('/api/img-proxy/')) return null;
-  if (/\.gif$/i.test(u)) return u; // ytfix151 GIF动图保原文件
-  return u.replace(/\.(jpe?g|png|webp|heic|heif|avif)$/i, '.png').replace(/(\/api\/img-proxy\/[a-f0-9]{32}(?:\.d)?)$/i, '$1.png'); // ytfix151 旧.jpg代理地址下发时改.png
+  // thin-v16 原图直存:扩展名与实际下发字节一致;webp/avif/bmp/tiff/视频封面首帧代理端转PNG无损故下发.png
+  return u.replace(/\.(webp|avif|bmp|tiff?|mp4|mov|m4v|webm)$/i, '.png').replace(/\.(jpeg|jfif)$/i, '.jpg').replace(/\.heif$/i, '.heic')
+    .replace(/(\/api\/img-proxy\/[a-f0-9]{32}(?:\.d)?)$/i, '$1.jpg');
 }
 function imgProxyUrl(rawUrl, directFallback) {
   // ytfix111: directFallback=true 时加 .d 标记——代理上游取图失败时 302 跳回原图
@@ -333,11 +334,12 @@ function imgProxyUrl(rawUrl, directFallback) {
   // 的 File Extension,iOS 按 URL 路径后缀定型、不认 Content-Disposition。
   const existing = normalizeExistingImgProxy(String(rawUrl));
   if (existing) return existing;
-  const extM = String(rawUrl).match(/\.(jpe?g|png|webp|heic|heif|gif|avif)(?:[?#]|$)/i);
+  const extM = String(rawUrl).match(/\.(jpe?g|jfif|png|webp|heic|heif|gif|avif|bmp|tiff?|mp4|mov|m4v|webm)(?:[?#@]|$)/i) || String(rawUrl).match(/[?&]format=(jpe?g|png|webp|avif|gif)(?:[&#]|$)/i); // thin-v16 视频封面首帧/bmp/tiff转PNG、hdslb@后缀、twimg format= 一并认准
   // ytfix151 Jn定:全平台图片一律转PNG下发(文件大小与像素匹配),扩展名同步.png;
   // 仅GIF动图保原文件.gif(转PNG只剩首帧)。无扩展名地址默认按PNG下发,代理端嗅探
   // 真实字节:GIF仍回GIF字节(极罕见无扩展名GIF扩展名对不上,iOS按字节定型)。
-  const ext = (extM && extM[1].toLowerCase() === 'gif') ? 'gif' : 'png';
+  const rawExt = extM ? extM[1].toLowerCase() : '';
+  const ext = (rawExt === 'jpeg' || rawExt === 'jfif') ? 'jpg' : ['webp','avif','bmp','tif','tiff','mp4','mov','m4v','webm'].includes(rawExt) ? 'png' : rawExt === 'heif' ? 'heic' : (rawExt || 'jpg'); // thin-v16 原图直存,转PNG的下发.png
   return SITE_BASE + '/api/img-proxy/' + imgProxyMintId(rawUrl) + (directFallback ? '.d' : '') + '.' + ext;
 }
 // ytfix111: 手机裸下实测 200 的图床才允许直下兜底(与上方白名单注释同批实测:抖音
@@ -401,7 +403,7 @@ function rewriteImgProxyMedia(result, postUrl, wantPreview) { // ytfix134 wantPr
       return outV;
     }
     // ytfix143: 所有图片一律走本站代理——抖音02:16真机一成一败,imgProxy仅2次
-    // 且lastImgPng=null:失败图未进代理(图床不在白名单如ibytedtos/zjcdn,或地址
+    // 且lastImgConvert=null:失败图未进代理(图床不在白名单如ibytedtos/zjcdn,或地址
     // 无扩展名看不出webp),手机直下webp存不进相册。强制代理后格式嗅探+转PNG+
     // 扩展名下发统一保证,缓存命中下发时同样生效,不用重解析。
     const forceProxy = m.type === 'image';
@@ -446,7 +448,7 @@ function imgMagicFormat(buf) {
   if (buf.toString('latin1', 0, 4) === 'RIFF' && buf.toString('latin1', 8, 12) === 'WEBP') return 'webp';
   if (buf.toString('latin1', 0, 6) === 'GIF87a' || buf.toString('latin1', 0, 6) === 'GIF89a') return 'gif';
   const brand = buf.toString('latin1', 4, 12);
-  if (/^ftyp(heic|heix|hevc|mif1|msf1)/.test(brand)) return 'heic';
+  if (/^ftyp(heic|heix|heim|heis|hevc|hevx|hevm|hevs|avci|mif1|msf1)/.test(brand)) return 'heic'; // thin-v16 HEIC品牌变体原文件直存
   if (/^ftyp(avif|avis)/.test(brand)) return 'avif';
   return '';
 }
@@ -455,26 +457,26 @@ function imgMagicFormat(buf) {
 // 转PNG保像素不二次压缩。转换落盘+并发=1排队+成品磁盘缓存6h,内存只留上游
 // 缓冲(<=30MB既有上限),PNG成品流式下发不整文件进内存。ffmpeg已在服(封面/
 // IG/拼图同路),无新依赖(sharp未装,不引入)。
-let lastImgPng = null;
+let lastImgConvert = null;
 let lastImgServe = null; // ytfix143 最近一次图片下发 fmt/bytes/host,healthz可见 // ytfix142诊断:最近一次转PNG fmt/字节/耗时/缓存命中,healthz可见
-let imgPngChain = Promise.resolve();
-const imgPngInflight = new Map(); // ytfix151 同图并发请求合并同一转码任务,防轮播重复排队
-function transcodeImageToPngFile(buf, fmt) {
+let imgConvertChain = Promise.resolve();
+const imgConvertInflight = new Map(); // ytfix151 同图并发请求合并同一转码任务,防轮播重复排队
+function transcodeImageToPngFile(buf, fmt) { // thin-v15 Jn定不能损画质:webp/avif/视频首帧转PNG无损,像素逐点一致
   if (!FFMPEG_BIN || !buf || !buf.length) return Promise.resolve(null);
   const key = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 32);
-  const flying = imgPngInflight.get(key);
+  const flying = imgConvertInflight.get(key);
   if (flying) return flying; // ytfix151 同字节并发只转一次
   const dst = '/tmp/lu-png-' + key + '.png';
-  const job = imgPngChain.then(async () => {
+  const job = imgConvertChain.then(async () => {
     const t0 = Date.now();
-    try { const st = fs.statSync(dst); if (st.size > 512 && Date.now() - st.mtimeMs < 6 * 3600 * 1000) { lastImgPng = { at: new Date().toISOString(), fmt: fmt || '', inBytes: buf.length, outBytes: st.size, ms: Date.now() - t0, cache: 1 }; return { file: dst, size: st.size }; } } catch {}
+    try { const st = fs.statSync(dst); if (st.size > 512 && Date.now() - st.mtimeMs < 6 * 3600 * 1000) { lastImgConvert = { at: new Date().toISOString(), fmt: fmt || '', inBytes: buf.length, outBytes: st.size, ms: Date.now() - t0, cache: 1 }; return { file: dst, size: st.size }; } } catch {}
     const src = '/tmp/lu-png-in-' + key + '-' + process.pid;
     const tmpOut = dst + '.tmp' + process.pid;
     try {
       fs.writeFileSync(src, buf);
       await new Promise((resolve, reject) => {
         let ff;
-        try { ff = spawn(FFMPEG_BIN, ['-v', 'error', '-y', '-threads', '1', '-i', src, '-frames:v', '1', '-compression_level', '1', '-pred', 'up', '-pix_fmt', 'rgb24', '-f', 'image2', '-vcodec', 'png', tmpOut]); }
+        try { ff = spawn(FFMPEG_BIN, ['-v', 'error', '-y', '-threads', '1', '-i', src, '-frames:v', '1', '-compression_level', '1', '-pix_fmt', 'rgba', '-f', 'image2', '-vcodec', 'png', tmpOut]); }
         catch (e) { return reject(e); }
         const to = setTimeout(() => { try { ff.kill('SIGKILL'); } catch {} reject(new Error('png timeout')); }, 60000);
         ff.stderr.on('data', () => {});
@@ -485,7 +487,7 @@ function transcodeImageToPngFile(buf, fmt) {
       if (imgMagicFormat(head) !== 'png') throw new Error('png magic mismatch');
       fs.renameSync(tmpOut, dst);
       const st = fs.statSync(dst);
-      lastImgPng = { at: new Date().toISOString(), fmt: fmt || '', inBytes: buf.length, outBytes: st.size, ms: Date.now() - t0, cache: 0 };
+      lastImgConvert = { at: new Date().toISOString(), fmt: fmt || '', inBytes: buf.length, outBytes: st.size, ms: Date.now() - t0, cache: 0 };
       return { file: dst, size: st.size };
     } catch (e) {
       try { fs.unlinkSync(tmpOut); } catch {}
@@ -493,9 +495,9 @@ function transcodeImageToPngFile(buf, fmt) {
       return null;
     } finally { try { fs.unlinkSync(src); } catch {} }
   });
-  imgPngChain = job.catch(() => {});
-  imgPngInflight.set(key, job);
-  job.then(() => imgPngInflight.delete(key), () => imgPngInflight.delete(key));
+  imgConvertChain = job.catch(() => {});
+  imgConvertInflight.set(key, job);
+  job.then(() => imgConvertInflight.delete(key), () => imgConvertInflight.delete(key));
   return job;
 }
 // ytfix110: img-proxy 失败此前只进 Render 控制台日志,后台看不到,封面成功0失败1无法定位
@@ -630,7 +632,7 @@ async function runSelftest(onlyId) {
   const list = PLATFORMS.filter(p => p.id !== 'other' && (!onlyId || p.id === onlyId));
   const results = [];
   for (const p of list) results.push(await selftestOne(p));
-  return { at: new Date().toISOString(), build: 'thin-v12', results,
+  return { at: new Date().toISOString(), build: 'thin-v16', results,
     summary: { ok: results.filter(r => r.status === '正常').length, bad: results.filter(r => r.status === '异常').length, pending: results.filter(r => r.status === '待测').length } };
 }
 function recordIgProxyFail(stage, detail) {
@@ -776,11 +778,13 @@ async function handleImgProxy(req, res, uParam, sParam) {
     lastImgServe = { at: new Date().toISOString(), fmt: fmt || 'unknown', bytes: bodyBuf.length, host: (() => { try { return new URL(target).hostname; } catch { return '?'; } })() }; // ytfix143
     // ytfix151 Jn定全平台图片转PNG:jpeg/webp/heic/avif/视频封面首帧一律转PNG;
     // 已是PNG原文件直存不重编码;GIF动图保原文件(转PNG丢动画)。成品落盘流式下发,
-    // 并发=1排队+threads=1+同图合并+磁盘缓存6h(见transcodeImageToPngFile)。
+    // 并发=1排队+threads=1+同图合并+磁盘缓存6h(见transcodeImageToJpegFile)。
+    // thin-v15 Jn定不能损画质:jpeg/png/gif/heic原文件字节直存;仅webp/avif(相册存不了)
+    // 与视频封面首帧转PNG无损(像素逐点一致)。不再全转PNG(慢),也不转JPEG(损画质)。
     let pngOut = null;
-    if (!fmt || fmt === 'jpeg' || fmt === 'webp' || fmt === 'heic' || fmt === 'avif') {
+    if (!fmt || fmt === 'webp' || fmt === 'avif') {
       pngOut = await transcodeImageToPngFile(bodyBuf, fmt || 'video-frame');
-      if (pngOut) { console.log('[img-proxy] transcoded ' + (fmt || 'video-frame') + '->png ' + bodyBuf.length + '->' + pngOut.size); ct = 'image/png'; }
+      if (pngOut) { console.log('[img-proxy] transcoded ' + (fmt || 'video-frame') + '->png(lossless) ' + bodyBuf.length + '->' + pngOut.size); ct = 'image/png'; }
       else if (!fmt) { console.log('[img-proxy] upstream not image bytes ct=' + ct + ' len=' + bodyBuf.length); return failOut('not image bytes ct=' + ct + ' len=' + bodyBuf.length); }
       else { console.log('[img-proxy] png transcode FAIL fmt=' + fmt + ' ffmpeg=' + (FFMPEG_BIN ? 'yes' : 'none') + ', serving original'); recordImgProxyFail(target, 'png transcode FAIL fmt=' + fmt + ' ffmpeg=' + (FFMPEG_BIN ? 'yes' : 'none')); ct = 'image/' + fmt; }
     } else {
@@ -798,7 +802,7 @@ async function handleImgProxy(req, res, uParam, sParam) {
     // ytfix37：补文件名+扩展名，快捷指令靠它给下载文件定型（代理地址本身无扩展名）。
     try {
       const base = decodeURIComponent(new URL(target).pathname.split('/').filter(Boolean).pop() || 'image');
-      const extByCt = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'image/heic': '.heic', 'image/gif': '.gif', 'image/avif': '.avif' };
+      const extByCt = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/heic': '.heic', 'image/heif': '.heic', 'image/gif': '.gif', 'image/avif': '.png', 'image/webp': '.png', 'image/bmp': '.png', 'image/tiff': '.png' };
       const ext = extByCt[String(ct).split(';')[0].trim().toLowerCase()] || '.jpg';
       const stem = base.replace(/\.[A-Za-z0-9]{2,5}$/, '').replace(/[^A-Za-z0-9._-]/g, '_') || 'image';
       headers['Content-Disposition'] = 'inline; filename="' + stem + ext + '"';
@@ -1859,10 +1863,10 @@ const LU_SIG = '@Yelan516_';
 const LU_UI = {
   v: 1,
   menuTitle: 'LU保存助手为你：',
-  menuItems: ['🌸 一键全存 · 全部保存','💾 存到文件 · 文件归档','📸 保存图片 · 最高档直存','🎬 保存视频 · 最高画质','🖼️ 保存封面 · 高清大图','🎧 提取音频 · 原声提取','📋 复制文案 · 标题正文','◎ 实况照片 · 动态 Live 图','📥 备份到备忘录 · 整帖保存','🎞️ 视频预览拼图 · 分镜网格','💬 热门评论 · 点赞最高','💌 反馈给卖家'],
-  menuItemsText: '🌸 一键全存 · 全部保存\n💾 存到文件 · 文件归档\n📸 保存图片 · 最高档直存\n🎬 保存视频 · 最高画质\n🖼️ 保存封面 · 高清大图\n🎧 提取音频 · 原声提取\n📋 复制文案 · 标题正文\n◎ 实况照片 · 动态 Live 图\n📥 备份到备忘录 · 整帖保存\n🎞️ 视频预览拼图 · 分镜网格\n💬 热门评论 · 点赞最高\n💌 反馈给卖家',
+  menuItems: ['🌸 一键全存 · 全部保存','💾 存到文件 · 文件归档','📸 保存图片 · 原图直存','🎬 保存视频 · 最高画质','🖼️ 保存封面 · 高清大图','🎧 提取音频 · 原声提取','📋 复制文案 · 标题正文','◎ 实况照片 · 动态 Live 图','📥 备份到备忘录 · 整帖保存','🎞️ 视频预览拼图 · 分镜网格','💬 热门评论 · 点赞最高','💌 反馈给卖家'],
+  menuItemsText: '🌸 一键全存 · 全部保存\n💾 存到文件 · 文件归档\n📸 保存图片 · 原图直存\n🎬 保存视频 · 最高画质\n🖼️ 保存封面 · 高清大图\n🎧 提取音频 · 原声提取\n📋 复制文案 · 标题正文\n◎ 实况照片 · 动态 Live 图\n📥 备份到备忘录 · 整帖保存\n🎞️ 视频预览拼图 · 分镜网格\n💬 热门评论 · 点赞最高\n💌 反馈给卖家',
   // ytfix153: 菜单文字->保存模式 映射服务器下发,指令用两次获取字典值代替12个如果块;短版键保留兼容
-  menuMap: {'🌸 一键全存 · 全部保存': '全存', '💾 存到文件 · 文件归档': '文件', '📸 保存图片 · 最高档直存': '图片', '🎬 保存视频 · 最高画质': '视频', '🖼️ 保存封面 · 高清大图': '封面', '🎧 提取音频 · 原声提取': '音频', '📋 复制文案 · 标题正文': '文本', '◎ 实况照片 · 动态 Live 图': '实况', '📥 备份到备忘录 · 整帖保存': '备忘录', '🎞️ 视频预览拼图 · 分镜网格': '拼图', '💬 热门评论 · 点赞最高': '评论', '💌 反馈给卖家': '反馈', '📥 一键全存': '全存', '📁 存到文件': '文件', '🖼️ 保存图片': '图片', '🎬 保存视频': '视频', '🌅 保存封面': '封面', '🎵 提取音频': '音频', '📄 复制文案': '文本', '📝 备份到备忘录': '备忘录', '🎞️ 视频预览拼图 · 分镜网格': '拼图', '💬 热门评论': '评论', '✨ 实况照片': '实况', '🛠️ 反馈': '反馈'},
+  menuMap: {'🌸 一键全存 · 全部保存': '全存', '💾 存到文件 · 文件归档': '文件', '📸 保存图片 · 原图直存': '图片', '📸 保存图片 · 最高档直存': '图片', '🎬 保存视频 · 最高画质': '视频', '🖼️ 保存封面 · 高清大图': '封面', '🎧 提取音频 · 原声提取': '音频', '📋 复制文案 · 标题正文': '文本', '◎ 实况照片 · 动态 Live 图': '实况', '📥 备份到备忘录 · 整帖保存': '备忘录', '🎞️ 视频预览拼图 · 分镜网格': '拼图', '💬 热门评论 · 点赞最高': '评论', '💌 反馈给卖家': '反馈', '📥 一键全存': '全存', '📁 存到文件': '文件', '🖼️ 保存图片': '图片', '🎬 保存视频': '视频', '🌅 保存封面': '封面', '🎵 提取音频': '音频', '📄 复制文案': '文本', '📝 备份到备忘录': '备忘录', '🎞️ 视频预览拼图 · 分镜网格': '拼图', '💬 热门评论': '评论', '✨ 实况照片': '实况', '🛠️ 反馈': '反馈'},
   sig: LU_SIG,
   notify: {
     title: 'LU保存助手',
@@ -1923,9 +1927,9 @@ function luCommentsMemo(r) {
 // 回 actions[] 给指令逐个执行。门禁/档位/封顶/账本与 parse 同序同口径。
 function thinExtOf(m) {
   const u = String((m && m.url) || '');
-  const hit = u.match(/\.(png|jpe?g|webp|gif|mp4|mov|m4a|mp3|aac)(?:[?#]|$)/i) || u.match(/\.(png|jpe?g|webp|gif|mp4|mov|m4a|mp3|aac)\./i);
-  if (hit) return '.' + hit[1].toLowerCase().replace('jpeg', 'jpg');
-  return m && m.type === 'video' ? '.mp4' : (m && m.type === 'audio' ? '.m4a' : '.png');
+  const hit = u.match(/\.(png|jpe?g|jfif|webp|avif|heic|heif|gif|bmp|tiff?|mp4|mov|m4v|webm|m4a|mp3|aac)(?:[?#@]|$)/i) || u.match(/\.(png|jpe?g|jfif|webp|avif|heic|heif|gif|bmp|tiff?|mp4|mov|m4v|webm|m4a|mp3|aac)\./i) || u.match(/[?&]format=(jpe?g|png|webp|avif|gif)(?:[&#]|$)/i);
+  if (hit) { const e = hit[1].toLowerCase(); if (m && m.type === 'image' && ['mp4','mov','m4v','webm','bmp','tif','tiff','webp','avif'].includes(e)) return '.png'; return '.' + (e === 'jpeg' || e === 'jfif' ? 'jpg' : e === 'webp' || e === 'avif' ? 'png' : e === 'heif' ? 'heic' : e); } // thin-v16 图片动作的视频封面首帧下发PNG,文件名同步.png
+  return m && m.type === 'video' ? '.mp4' : (m && m.type === 'audio' ? '.m4a' : '.jpg'); // thin-v16 原图直存
 }
 function thinMediaActions(list, kind, fileName) {
   const arr = (list || []).filter(m => m && m.url);
@@ -2126,7 +2130,7 @@ async function handleThin(req, res) {
       if (r.comments && r.comments.length) actions.push({ do: 'note', url: '', name: '', dir: '', text: memo, cover: '' });
       const imgs = String(r.commentImagesText || '').split(/\r?\n/).map(s => s.trim()).filter(s => /^https?:\/\//i.test(s));
       const base = 'LU热门评论' + LU_SIG + '-' + luStamp();
-      imgs.forEach((u, i) => actions.push({ do: 'photo', url: u, name: base + (imgs.length > 1 ? '-' + (i + 1) : '') + '.png', dir: base, text: '', cover: '' }));
+      imgs.forEach((u, i) => actions.push({ do: 'photo', url: u, name: base + (imgs.length > 1 ? '-' + (i + 1) : '') + thinExtOf({ url: u, type: 'image' }), dir: base, text: '', cover: '' }));
       if (!actions.length) actions.push(thinNotify('这条帖子暂时没有可保存的热门评论'));
       else actions.push(thinNotify(LU_UI.notify.commentsSaved));
     } else {
@@ -2163,7 +2167,7 @@ async function handleThin(req, res) {
 // 两段式:无 choice -> phase=menu 下发菜单项;带 choice -> phase=action 下发动作项。
 // item.type: menu/ask/notify/alert/photo/file/audio/copy/memo/open/app_youtube/app_live/done
 // 旧 /api/check|parse|comments|feedback 不动,旧指令无感;门禁与 parse 同序(验卡/激活/appGate/小红书/档位/封顶)。
-function luAioExt(m){const u=String((m&&m.url)||'');const mm=u.match(/\.(mp4|mov|m4a|mp3|png|jpe?g|webp|gif)(?:[?#]|$)/i);if(mm)return '.'+mm[1].toLowerCase().replace('jpeg','jpg');return m&&m.type==='video'?'.mp4':m&&m.type==='audio'?'.m4a':'.png';}
+function luAioExt(m){const u=String((m&&m.url)||'');const mm=u.match(/\.(mp4|mov|m4v|webm|m4a|mp3|aac|png|jpe?g|jfif|webp|avif|heic|heif|gif|bmp|tiff?)(?:[?#@]|$)/i)||u.match(/[?&]format=(jpe?g|png|webp|avif|gif)(?:[&#]|$)/i);if(mm){const e=mm[1].toLowerCase();if(m&&m.type==='image'&&['mp4','mov','m4v','webm','bmp','tif','tiff','webp','avif'].includes(e))return '.png';return '.'+(e==='jpeg'||e==='jfif'?'jpg':e==='webp'||e==='avif'?'png':e==='heif'?'heic':e);}return m&&m.type==='video'?'.mp4':m&&m.type==='audio'?'.m4a':'.jpg';} // thin-v16 与thinExtOf同口径
 function luAioItems(mode,media,fileName,memoText,copyText,plat,url){
   const list=(media||[]).filter(m=>m&&typeof m.url==='string'&&/^https?:\/\//i.test(m.url));
   const imgs=list.filter(m=>m.type==='image'&&m.role!=='cover'&&m.role!=='preview');
@@ -3796,7 +3800,7 @@ const commentCacheMem = new Map(); // key -> { payload, exp}
 
 function commentCacheKey(platform, identity) {
 // ytfix69: v1 缓存的是加附图之前的结果（6 小时），不换键部署后复测同一帖仍命中无图缓存；ytfix71 换 v4 同理（旧缓存无抖音/B站/X 附图）
-return 'mediasaver:comments:v32:' // ytfix151 评论附图同转PNG换键 // ytfix100: v30缓存了标题/作者为空的备忘录头,换键作废 + crypto.createHash('sha256').update(platform + '|' + identity).digest('hex');
+return 'mediasaver:comments:v34:' // thin-v16 评论附图扩展名修复换键 // ytfix151 评论附图同转PNG换键 // ytfix100: v30缓存了标题/作者为空的备忘录头,换键作废 + crypto.createHash('sha256').update(platform + '|' + identity).digest('hex');
 }
 async function commentCacheGet(key) {
 if (COMMENT_CACHE_OFF) return null;
@@ -10868,7 +10872,7 @@ const server = http.createServer(async (req, res) => {
       return res.end(abuf);
     }
     if (req.method === 'GET' && u.pathname === '/admin') { res.writeHead(302, { Location: OLD_SITE_BASE + '/admin' }); return res.end(); }
-    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'thin-v12', thin: 1, aio: 1, lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), lastRuns: (Array.isArray(data.runLog) ? data.runLog.slice(0, 5).map(r => ({ ...r, card: maskCardKey(r.card), url: undefined })) : []), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, lastPreview, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, lastIgProxyCodec, lastIgUpstream, lastIgAudio, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, lastImgPng, lastImgServe, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
+    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'thin-v16', thin: 1, aio: 1, lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), lastRuns: (Array.isArray(data.runLog) ? data.runLog.slice(0, 5).map(r => ({ ...r, card: maskCardKey(r.card), url: undefined })) : []), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, lastPreview, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, lastIgProxyCodec, lastIgUpstream, lastIgAudio, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, lastImgConvert, lastImgServe, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
     if (req.method === 'GET' && u.pathname === '/') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(homePageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/platforms') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(platformsPageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/update') {
@@ -11256,7 +11260,7 @@ const server = http.createServer(async (req, res) => {
           const r=await ledgerAls.run(ledCtx,()=>fetchHotComments(pPlat,inputUrl));
           items=[{type:'notify',text:LU_UI.notify.downloading}];
           if(r.comments&&r.comments.length)items.push({type:'memo',text:luCommentsMemo(r)});
-          String(r.commentImagesText||'').split(/\s+/).filter(x=>/^https?:\/\//i.test(x)).slice(0,20).forEach((x,i)=>items.push({type:'photo',url:x,name:'LU评论附图-'+(i+1)+'.png'}));
+          String(r.commentImagesText||'').split(/\s+/).filter(x=>/^https?:\/\//i.test(x)).slice(0,20).forEach((x,i)=>items.push({type:'photo',url:x,name:'LU评论附图-'+(i+1)+thinExtOf({url:x,type:'image'})}));
           if(items.length===1)items=[{type:'alert',text:'这条帖子暂时没有可保存的热门评论'}];
           else items.push({type:'notify',text:LU_UI.notify.commentsSaved});
           items.push({type:'done'});
