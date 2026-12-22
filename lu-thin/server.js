@@ -632,7 +632,7 @@ async function runSelftest(onlyId) {
   const list = PLATFORMS.filter(p => p.id !== 'other' && (!onlyId || p.id === onlyId));
   const results = [];
   for (const p of list) results.push(await selftestOne(p));
-  return { at: new Date().toISOString(), build: 'thin-v18', results,
+  return { at: new Date().toISOString(), build: 'thin-v19', results,
     summary: { ok: results.filter(r => r.status === '正常').length, bad: results.filter(r => r.status === '异常').length, pending: results.filter(r => r.status === '待测').length } };
 }
 function recordIgProxyFail(stage, detail) {
@@ -1961,6 +1961,21 @@ function thinActionsForMode(mode, r, rText, purl) {
   }
   if (mode === '实况') {
     if (!videos.length) return [thinNotify('⚠️这条帖子没有动态视频，生成不了实况照片')];
+    // thin-v19 多实况帖（Jn 2026-12-22 微博 9 实况只存 1 张）：带 role=live 的动效视频
+    // 逐个下发 live 动作，静图优先取配对 stillUrl，其次同序图片；普通视频帖（无
+    // role=live）保持旧行为：首个视频 + 封面/首图，一字不变。
+    const liveVids = videos.filter(v => v && v.role === 'live');
+    if (liveVids.length) {
+      const acts = [];
+      liveVids.forEach((v, i) => {
+        const cover = v.stillUrl || (images[i] && images[i].url) || (covers[0] && covers[0].url) || '';
+        if (!cover) return;
+        acts.push({ do: 'live', url: v.url, name: fileName + (liveVids.length > 1 ? '-' + (i + 1) : '') + thinExtOf(v), dir: fileName, text: '', cover });
+      });
+      if (!acts.length) return [thinNotify('⚠️这条帖子没有图片，生成不了实况照片')];
+      acts.push(thinNotify(acts.length > 1 ? '已保存 ' + acts.length + ' 张实况照片到相册 ✅' : '实况照片已存入相册 ✅'));
+      return acts;
+    }
     const cover = (covers[0] && covers[0].url) || (images[0] && images[0].url) || '';
     if (!cover) return [thinNotify('⚠️这条帖子没有图片，生成不了实况照片')];
     return [{ do: 'live', url: videos[0].url, name: fileName + thinExtOf(videos[0]), dir: fileName, text: '', cover }, thinNotify('实况照片已存入相册 ✅')];
@@ -10982,7 +10997,7 @@ const server = http.createServer(async (req, res) => {
       return res.end(abuf);
     }
     if (req.method === 'GET' && u.pathname === '/admin') { res.writeHead(302, { Location: OLD_SITE_BASE + '/admin' }); return res.end(); }
-    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'thin-v18', thin: 1, aio: 1, lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), lastRuns: (Array.isArray(data.runLog) ? data.runLog.slice(0, 5).map(r => ({ ...r, card: maskCardKey(r.card), url: undefined })) : []), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, lastPreview, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, lastIgProxyCodec, lastIgUpstream, lastIgAudio, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, lastImgConvert, lastImgServe, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
+    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'thin-v19', thin: 1, aio: 1, lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), lastRuns: (Array.isArray(data.runLog) ? data.runLog.slice(0, 5).map(r => ({ ...r, card: maskCardKey(r.card), url: undefined })) : []), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, lastPreview, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, lastIgProxyCodec, lastIgUpstream, lastIgAudio, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, lastImgConvert, lastImgServe, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
     if (req.method === 'GET' && u.pathname === '/') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(homePageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/platforms') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(platformsPageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/update') {
