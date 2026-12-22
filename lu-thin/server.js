@@ -632,7 +632,7 @@ async function runSelftest(onlyId) {
   const list = PLATFORMS.filter(p => p.id !== 'other' && (!onlyId || p.id === onlyId));
   const results = [];
   for (const p of list) results.push(await selftestOne(p));
-  return { at: new Date().toISOString(), build: 'thin-v16', results,
+  return { at: new Date().toISOString(), build: 'thin-v18', results,
     summary: { ok: results.filter(r => r.status === '正常').length, bad: results.filter(r => r.status === '异常').length, pending: results.filter(r => r.status === '待测').length } };
 }
 function recordIgProxyFail(stage, detail) {
@@ -920,7 +920,7 @@ async function parseMediaCached(rawUrl, farmat, platId) {
         t: Date.now(),
         tier: plan.tier,
         exp: plan.ttlSec ? Date.now() + plan.ttlSec * 1000 : null,
-        result: { media: r.media, text: r.text || null },
+        result: { media: r.media, text: r.text || null, meta: r.meta || null },
       };
       const payload = JSON.stringify(wrapper);
       if (payload.length <= 200 * 1024) {
@@ -2123,6 +2123,7 @@ async function handleThin(req, res) {
   const ledCtx = { calls: [], cacheHit: false, cap };
   try {
     let actions;
+    let heatMeta = null;
     if (isComments) {
       const r = await ledgerAls.run(ledCtx, () => fetchHotComments(pPlat, purl));
       actions = [];
@@ -2140,6 +2141,7 @@ async function handleThin(req, res) {
       if (!rText.platform) rText.platform = pPlat;
       if (!rText.title) rText.title = String(rText.body || '').split(/\r?\n/)[0].trim() || rText.author || (rText.platformCn ? rText.platformCn + '帖子' : '帖子');
       actions = thinActionsForMode(mode, r, rText, purl);
+      heatMeta = r.meta || null;
       traceRecord({ platform: pPlat, stage: 'thin-parse', ok: true, ...mediaTraceSummary(r.media), detail: 'mode=' + mode + ' actions=' + actions.length + ' cacheHit=' + (ledCtx.cacheHit ? 1 : 0) }); runLog({ stage: 'parse', ok: true, ms: Date.now() - t0, mode, platform: pPlat, actions: actions.length, cached: ledCtx.cacheHit ? 1 : 0, card: v.card.key, url: purl });
     }
     if (isComments) runLog({ stage: 'parse', ok: true, ms: Date.now() - t0, mode, platform: pPlat, actions: actions.length, card: v.card.key, url: purl });
@@ -2147,7 +2149,7 @@ async function handleThin(req, res) {
     v.card.useCount++; v.card.lastUsedAt = new Date().toISOString(); saveData(data);
     recordUsage({ kind: isComments ? 'comments' : 'parse', card: v.card.key, deviceId: b.deviceId || v.card.deviceId, ip: cIp, model: cModel, os: cOs, platform: pPlat, ok: true, ms: Date.now() - t0 });
     ledgerEmit({ url: purl, card: v.card.key, platform: pPlat, tier: ctier, ok: true, ms: Date.now() - t0, calls: ledCtx.calls, cacheHit: ledCtx.cacheHit, capBudgetBlocked: cap.blockedPaid });
-    return json(res, 200, { ok: true, mode, platform: pPlat, actions, daysLeft: daysLeftOf(v.card) });
+    return json(res, 200, { ok: true, mode, platform: pPlat, actions, daysLeft: daysLeftOf(v.card), meta: heatMeta });
   } catch (e) {
     await capCommit(cap);
     const rawErr = String((e && e.message) || e);
@@ -2876,7 +2878,7 @@ async function youtubeAllInOneFallback(url, f) {
     const th = cover || (typeof d.thumb === 'string' ? d.thumb : null);
     if (th && /^https?:\/\//i.test(th) && !out.find(m => m.url === th)) out.push({ url: th, type: 'image', role: 'cover' });
     console.log('[parse] youtube via all-in-one fallback h=' + pick.height);
-    return { media: out, text: makeText({ title: (typeof d.title === 'string' && d.title) || (typeof d.caption === 'string' ? d.caption : '') }, url) };
+    return { media: out, text: makeText({ title: (typeof d.title === 'string' && d.title) || (typeof d.caption === 'string' ? d.caption : '') }, url), meta: heatMetaOf(d) };
   } catch { return null; }
 }
 
@@ -3070,7 +3072,7 @@ async function parseYouTubeViaInnertube(url, tier) {
   { const cu = await ytBestCover(vid); if (cu) out.push({ url: cu, type: 'image', role: 'cover' }); }
   console.log('[yt] innertube tier=' + tier + ' pick v=itag' + pick.video.itag + ' ' + pick.video.width + 'x' + pick.video.height + ' a=itag' + pick.audio.itag);
   const vd = d.videoDetails || {};
-  return { media: out, text: makeText({ title: typeof vd.title === 'string' ? vd.title : '', author: typeof vd.author === 'string' ? vd.author : '' }, url) };
+  return { media: out, text: makeText({ title: typeof vd.title === 'string' ? vd.title : '', author: typeof vd.author === 'string' ? vd.author : '' }, url), meta: heatMetaOf(vd) };
 }
 
 // ===== YouTube TikHub 自适应流（2026-12-07 新增，排在 Innertube 之前）：Innertube 路
@@ -3342,7 +3344,7 @@ async function parseYouTubeViaTikHubAdaptive(url, tier) {
   { const cu = await ytBestCover(vid); if (cu) out.push({ url: cu, type: 'image', role: 'cover' }); }
   console.log('[yt-tikhub] tier=' + tier + ' pick v=itag' + resolved.v.src.itag + ' ' + resolved.v.src.width + 'x' + resolved.v.src.height + ' a=itag' + resolved.a.src.itag);
   const text = makeText({ title: strFieldDeep(usable.data, ['title']), author: strFieldDeep(usable.data, ['author', 'channel_name', 'ownerChannelName']) }, url);
-  return { media: out, text };
+  return { media: out, text, meta: heatMetaOf(usable.data) };
 }
 
 // ===== TEMP 诊断捕获（/api/diag-renditions 专用，普查完随路由一并删）：诊断进行中时，
@@ -3486,7 +3488,7 @@ async function parseViaSaver(url, farmat) {
     }
     if (!out.length || isCoverOnly(out)) throw new Error('付费解析通道没有返回媒体');
     console.log('[parse] youtube farmat=' + f + ' n=' + out.length, out.map(x => x.type).join(','));
-    return { media: out, text: makeText({ title: typeof d.title === 'string' ? d.title : '', body: typeof d.description === 'string' ? d.description : '', author: (typeof d.author === 'string' && d.author) || (typeof d.channel === 'string' ? d.channel : '') }, url) };
+    return { media: out, text: makeText({ title: typeof d.title === 'string' ? d.title : '', body: typeof d.description === 'string' ? d.description : '', author: (typeof d.author === 'string' && d.author) || (typeof d.channel === 'string' ? d.channel : '') }, url), meta: heatMetaOf(d) };
   }
   ledgerNote('saver', '/api/all-in-one-downloader-api');
   const r = await fetch(`${SAVER_BASE}/api/all-in-one-downloader-api?url=${encodeURIComponent(url)}`, {
@@ -3619,7 +3621,7 @@ async function parseViaSaver(url, farmat) {
   const saverParts = st || {};
   if (/instagram\.com/i.test(url) && !saverParts.body && !saverParts.title) saverParts.body = strFieldDeep(d, ['caption_text', 'caption']);
   if (/instagram\.com/i.test(url) && !saverParts.author) saverParts.author = strFieldDeep(d, ['username']);
-  return { media, text: makeText(saverParts, url), ...(igAudioHit ? { audioUrl: igAudioHit.url, audioSource: igAudioHit.source } : {}) };
+  return { media, text: makeText(saverParts, url), meta: heatMetaOf(d), ...(igAudioHit ? { audioUrl: igAudioHit.url, audioSource: igAudioHit.source } : {}) };
 }
 
 // ===== 国内解析通道（TikHub）：抖音/小红书/快手/B站/微博/西瓜/头条/皮皮虾/知乎/公众号，失败自动回落到免费解析 =====
@@ -3782,6 +3784,94 @@ function bytedanceAuthor(data) {
   const ui = deepFind(data, 'user_info');
   if (ui && typeof ui === 'object') return ui.name || ui.nickname || ui.screen_name || '';
   return '';
+}
+
+// ===== 热度 meta（2026-12-22 Jn 批准）：只透传各平台详情载荷里已有的点赞/收藏/评论/转发/观看，
+// 零额外接口调用、零新增成本。缺项省略（不给 0 冒充），全缺返回 null，旧指令/App 无感。
+// 防误取：跳过评论/回复/相关推荐子树（评论点赞字段与帖子同名）；优先取带多项指标的
+// statistics/stat/interact 类容器，其次多指标对象，单指标只认无歧义字段名。
+function heatNum(v) {
+  if (v === null || v === undefined || v === '') return null;
+  if (typeof v === 'object') { const c = heatNum(v.count); return c; }
+  if (typeof v === 'number') return Number.isFinite(v) && v >= 0 ? Math.round(v) : null;
+  const t = String(v).trim().replace(/,/g, '');
+  const m = t.match(/^([\d.]+)\s*(万|亿|w|k|m)?$/i);
+  if (!m) return null;
+  let n = parseFloat(m[1]);
+  const u = (m[2] || '').toLowerCase();
+  if (u === '万' || u === 'w') n *= 1e4; else if (u === '亿') n *= 1e8;
+  else if (u === 'k') n *= 1e3; else if (u === 'm') n *= 1e6;
+  return Number.isFinite(n) && n >= 0 ? Math.round(n) : null;
+}
+const HEAT_ALIASES = {
+  likes: ['digg_count', 'attitudes_count', 'like_count', 'likes_count', 'liked_count', 'likedCount', 'voteup_count', 'heart_count', 'praise_count', 'likeCount'],
+  collects: ['collect_count', 'collected_count', 'collectedCount', 'bookmark_count', 'fav_count', 'favorites_count', 'favoriteCount'],
+  comments: ['comment_count', 'comments_count', 'commentCount', 'num_comments', 'commentsCount'],
+  shares: ['share_count', 'shares_count', 'shareCount', 'reposts_count', 'repost_count', 'retweet_count', 'forward_count'],
+  views: ['play_count', 'view_count', 'views_count', 'viewCount', 'playCount', 'read_count', 'watched_count', 'viewsCount', 'plays'],
+};
+const HEAT_SKIP_KEYS = /^(comments?|replies|reply_list|comment_list|sub_?comments?|related|recommend.*|similar.*|hot_?comments?|top_?replies)$/i;
+function heatFromObject(o, inStat) {
+  if (!o || typeof o !== 'object' || Array.isArray(o)) return null;
+  const out = {};
+  for (const [metric, keys] of Object.entries(HEAT_ALIASES)) {
+    for (const k of keys) { const v = heatNum(o[k]); if (v !== null) { out[metric] = v; break; } }
+  }
+  // 歧义字段只在语境明确时认：B站 stat{like,favorite,reply,share,view}；X legacy{favorite_count+retweet_count}；
+  // Reddit{score+num_comments}；IG/Threads 节点{like_count 已在别名表}；Telegram{views}
+  if (inStat) {
+    if (out.likes === undefined) { const v = heatNum(o.like); if (v !== null) out.likes = v; }
+    if (out.collects === undefined) { const v = heatNum(o.favorite); if (v !== null) out.collects = v; }
+    if (out.comments === undefined) { const v = heatNum(o.reply); if (v !== null) out.comments = v; }
+    if (out.shares === undefined) { const v = heatNum(o.share); if (v !== null) out.shares = v; }
+    if (out.views === undefined) { const v = heatNum(o.view); if (v !== null) out.views = v; }
+  }
+  if (o.retweet_count !== undefined && o.favorite_count !== undefined && out.likes === undefined) {
+    const v = heatNum(o.favorite_count); if (v !== null) out.likes = v;
+  }
+  if (o.num_comments !== undefined && o.score !== undefined && out.likes === undefined) {
+    const v = heatNum(o.score); if (v !== null) out.likes = v;
+  }
+  if (out.views === undefined && o.views !== undefined && (typeof o.views === 'number' || (o.views && typeof o.views === 'object'))) {
+    const v = heatNum(o.views); if (v !== null) out.views = v;
+  }
+  if (out.comments === undefined && o.reply_count !== undefined && (o.retweet_count !== undefined || o.favorite_count !== undefined)) {
+    const v = heatNum(o.reply_count); if (v !== null) out.comments = v;
+  }
+  return Object.keys(out).length ? out : null;
+}
+function heatMetaOf(node) {
+  try {
+    if (!node || typeof node !== 'object') return null;
+    let best = null, bestScore = -1;
+    const cands = [];
+    const seen = new Set();
+    const walk = (n, depth, inStat) => {
+      if (!n || typeof n !== 'object' || depth > 9 || seen.has(n)) return;
+      seen.add(n);
+      if (Array.isArray(n)) { for (const x of n.slice(0, 30)) walk(x, depth + 1, false); return; }
+      const got = heatFromObject(n, inStat);
+      if (got) {
+        const cnt = Object.keys(got).length;
+        // 容器(stat/statistics/interact)与多指标优先；同分取先遇到的（主帖通常在推荐之前）
+        const score = cnt * 10 + (inStat ? 5 : 0) - depth * 0.1;
+        if (cnt >= 2 || inStat || depth <= 4) { cands.push({ got, score }); if (score > bestScore) { best = got; bestScore = score; } }
+      }
+      for (const [k, v] of Object.entries(n)) {
+        if (!v || typeof v !== 'object' || HEAT_SKIP_KEYS.test(k)) continue;
+        walk(v, depth + 1, /^(stat|statistics|stats|interact_?info|interactInfo)$/i.test(k));
+      }
+    };
+    walk(node, 0, false);
+    if (best) { // 主对象缺的项（如 X 的 views 在 legacy 旁）从次优候选补齐，不覆盖已有
+      const merged = { ...best };
+      for (const c of cands.sort((a, b) => b.score - a.score)) {
+        for (const [k, v] of Object.entries(c.got)) if (merged[k] === undefined) merged[k] = v;
+      }
+      return merged;
+    }
+    return best;
+  } catch { return null; }
 }
 
 
@@ -4793,7 +4883,7 @@ async function parseXiaohongshu(url) {
     }
   }
   if (!out.length) collectMedia(d1, out);
-  return { media: out, text: makeText({ title: typeof note.title === 'string' ? note.title : '', body: typeof note.desc === 'string' ? note.desc : '', author: (note.user && (note.user.nickname || note.user.nick_name)) || '' }, url) };
+  return { media: out, text: makeText({ title: typeof note.title === 'string' ? note.title : '', body: typeof note.desc === 'string' ? note.desc : '', author: (note.user && (note.user.nickname || note.user.nick_name)) || '' }, url), meta: heatMetaOf(note) };
 }
 
 // 在载荷里递归找图集对象（带 list 数组的 atlas）：web 在 photo.ext_params.atlas，
@@ -5174,7 +5264,7 @@ async function parseBilibili(url) {
   const ownerObj = (dd.owner && typeof dd.owner === 'object') ? dd.owner : (deepFind(dd, 'owner') || deepFind(dd, 'up_info'));
   const biliAuthor = (ownerObj && typeof ownerObj === 'object' ? (ownerObj.name || ownerObj.uname || ownerObj.nickname || '') : '')
     || strFieldDeep(dd, ['up_name', 'author_name']);
-  return { media: out, text: makeText({ title: typeof dd.title === 'string' ? dd.title : '', body: typeof dd.desc === 'string' ? dd.desc : '', author: biliAuthor }, url) };
+  return { media: out, text: makeText({ title: typeof dd.title === 'string' ? dd.title : '', body: typeof dd.desc === 'string' ? dd.desc : '', author: biliAuthor }, url), meta: heatMetaOf(dd) };
 }
 
 // 微博 web_v2 的 playback_list（media_info.playback_list）：实测 [0] 是最高档（1080p），
@@ -5485,7 +5575,7 @@ async function parseWeibo(url) {
   }
   const textSrc = data || {};
   const rawText = deepFind(textSrc, 'text') || deepFind(textSrc, 'title');
-  return { media: out, text: makeText({ body: typeof rawText === 'string' ? rawText : '', bodyIsHtml: true, author: strField(textSrc, ['screen_name']) }, url) };
+  return { media: out, text: makeText({ body: typeof rawText === 'string' ? rawText : '', bodyIsHtml: true, author: strField(textSrc, ['screen_name']) }, url), meta: heatMetaOf(textSrc) };
 }
 
 // ===== 字节系（西瓜/头条/皮皮虾）共用提取工具 =====
@@ -5657,7 +5747,7 @@ async function parseXigua(url) {
     const p2 = partsOf(pdObj);
     if (p2 && (p2.title || p2.body)) textParts = p2;
   }
-  return { media: out, text: makeText(textParts || {}, url) };
+  return { media: out, text: makeText(textParts || {}, url), meta: heatMetaOf(pdObj) };
 }
 
 function extractToutiaoImages(data, out) {
@@ -5745,6 +5835,7 @@ async function toutiaoArticleSsr(id, url) {
 }
 
 async function parseToutiao(url) {
+  let heatData = null; // 热度 meta 原始载荷（只透传已有字段）
   let target = url;
   let m = target.match(/toutiao\.com\/(?:video|article)\/(\d{10,})/) || target.match(/toutiao\.com\/a(\d{10,})/);
   if (!m) {
@@ -5774,12 +5865,14 @@ async function parseToutiao(url) {
   };
   const tryVideo = async () => {
     const d = await tikhub('/api/v1/toutiao/app/get_video_info?group_id=' + encodeURIComponent(id));
+    heatData = d;
     grabText(d);
     extractByteDance(d, out);
     if (!out.length) collectMedia(d, out);
   };
   const tryArticle = async () => {
     const d = await tikhub('/api/v1/toutiao/app/get_article_info?group_id=' + encodeURIComponent(id));
+    heatData = d;
     grabText(d);
     extractToutiaoImages(d, out);
     if (!out.length) { extractByteDance(d, out); if (!out.length) collectMedia(d, out); }
@@ -5798,12 +5891,14 @@ async function parseToutiao(url) {
     // （参数名是 aweme_id 不是 group_id）。只在 app 全空时才花这两次调用。
     const tryWebVideo = async () => {
       const d = await tikhub('/api/v1/toutiao/web/get_video_info?aweme_id=' + encodeURIComponent(id));
+    heatData = d;
       grabText(d);
       extractByteDance(d, out);
       if (!out.length) collectMedia(d, out);
     };
     const tryWebArticle = async () => {
       const d = await tikhub('/api/v1/toutiao/web/get_article_info?aweme_id=' + encodeURIComponent(id));
+    heatData = d;
       grabText(d);
       extractToutiaoImages(d, out);
       if (!out.length) { extractByteDance(d, out); if (!out.length) collectMedia(d, out); }
@@ -5820,7 +5915,7 @@ async function parseToutiao(url) {
   if (!out.length) throw firstErr || new Error('头条解析没有返回媒体');
   let bestParts = null;
   for (const p of textCands) { if (!bestParts || (p.body || '').length > (bestParts.body || '').length) bestParts = p; }
-  return { media: out, text: makeText(bestParts || {}, url) };
+  return { media: out, text: makeText(bestParts || {}, url), meta: heatMetaOf(heatData) };
 }
 
 async function parsePipixia(url) {
@@ -5926,7 +6021,7 @@ async function parsePipixia(url) {
   if (!out.length) collectMedia(data, out);
   const it = item && typeof item === 'object' ? item : {};
   const authorObj = it.author || it.user;
-  return { media: out, text: makeText({ title: typeof it.title === 'string' ? it.title : (video && typeof video.title === 'string' ? video.title : ''), body: typeof it.content === 'string' ? it.content : (video && typeof video.text === 'string' ? video.text : ''), author: (authorObj && typeof authorObj === 'object' ? (authorObj.name || authorObj.nickname || '') : '') || strField(it, ['author_name']) }, url) };
+  return { media: out, text: makeText({ title: typeof it.title === 'string' ? it.title : (video && typeof video.title === 'string' ? video.title : ''), body: typeof it.content === 'string' ? it.content : (video && typeof video.text === 'string' ? video.text : ''), author: (authorObj && typeof authorObj === 'object' ? (authorObj.name || authorObj.nickname || '') : '') || strField(it, ['author_name']) }, url), meta: heatMetaOf(it) };
 }
 
 // ===== 知乎 / 公众号共用：正文 HTML 提取 =====
@@ -6104,7 +6199,7 @@ async function parseZhihu(url) {
   if (zhTitle && headline && zhTitle === headline) zhTitle = '';
   // ytfix40: 纯文字回答独立买家文案，与真解析失败区分（不落 OG 冲成通用报错）
   if (!out.length && (body || zhTitle)) { const e = new Error('知乎纯文字内容无媒体'); e.buyer = '这条知乎内容是纯文字，没有图片或视频可保存'; throw e; }
-  return { media: out, text: makeText({ title: zhTitle, body, bodyIsHtml, author }, url) };
+  return { media: out, text: makeText({ title: zhTitle, body, bodyIsHtml, author }, url), meta: heatMetaOf(data) };
 }
 
 // 知乎视频（zvideo）：TikHub 的知乎接口没有 zvideo 详情端点（2026-12-06 对照 OpenAPI 全表确认，
@@ -6135,7 +6230,7 @@ async function parseZhihuZvideo(url, id) {
         if (top.width) { vid.width = top.width; vid.height = top.height; }
         traceRecord({ platform: 'zhihu', stage: 'zvideo-api', ok: true, type: 'video', w: top.width || 0, h: top.height || 0, detail: 'tiers=' + [...new Set(rends.map(x => (x.name || '?') + ':' + x.width + 'x' + x.height))].join(',') + ' media=' + out.length });
         const author = (d.author && typeof d.author === 'object' && typeof d.author.name === 'string') ? d.author.name : '';
-        return { media: out, text: makeText({ title: typeof d.title === 'string' ? d.title : '', body: typeof d.description === 'string' ? d.description : '', author }, url) };
+        return { media: out, text: makeText({ title: typeof d.title === 'string' ? d.title : '', body: typeof d.description === 'string' ? d.description : '', author }, url), meta: heatMetaOf(d) };
       }
       traceRecord({ platform: 'zhihu', stage: 'zvideo-api', ok: false, detail: 'api ok but no video media=' + out.length });
     } else {
@@ -6328,7 +6423,7 @@ async function parseWechatMp(url) {
   }
   const { htmlImgCount, gotImgs, incomplete } = comp;
   if (incomplete) console.log('[wechatmp] incomplete htmlImgs=' + htmlImgCount + ' gotImgs=' + gotImgs + ' videoHint=' + videoHint + ' noCache');
-  return { media: out, text: makeText(tp || {}, url), ...(incomplete ? { noCache: true } : {}) };
+  return { media: out, text: makeText(tp || {}, url), meta: heatMetaOf(rawData), ...(incomplete ? { noCache: true } : {}) };
 }
 
 // ===== Reddit（TikHub reddit_app）：帖子详情 → 图集原图 / 视频。注意：reddit_video 的 fallback_url 是 DASH 视频轨（通常无声），
@@ -6487,7 +6582,7 @@ async function parseReddit(url) {
   // 载荷结构与预期不同时（app 接口的格式化结构），对整包再扫一遍（提取全走 deepFind，不会重复添加）
   if (!out.length) extractReddit(data, out);
   if (!out.length) collectMedia(data, out);
-  return { media: out, text: makeText({ title: (typeof post.postTitle === 'string' && post.postTitle) || (typeof post.title === 'string' ? post.title : strField(post, ['postTitle', 'title'])), body: typeof post.selftext === 'string' ? post.selftext : '', author: (typeof post.author === 'string' ? post.author : '') || (post.authorInfo && typeof post.authorInfo === 'object' ? (post.authorInfo.name || '') : '') || strField(data, ['author_name', 'username', 'user_name']) }, url) };
+  return { media: out, text: makeText({ title: (typeof post.postTitle === 'string' && post.postTitle) || (typeof post.title === 'string' ? post.title : strField(post, ['postTitle', 'title'])), body: typeof post.selftext === 'string' ? post.selftext : '', author: (typeof post.author === 'string' ? post.author : '') || (post.authorInfo && typeof post.authorInfo === 'object' ? (post.authorInfo.name || '') : '') || strField(data, ['author_name', 'username', 'user_name']) }, url), meta: heatMetaOf(data) };
 }
 
 // ===== Lemon8（TikHub lemon8_app）：作品详情 → 图片 + 视频（字节系结构，防御式提取）
@@ -6651,7 +6746,7 @@ async function parseLemon8(url) {
   const author = (authorObj && typeof authorObj === 'object' ? (authorObj.nickname || authorObj.nick_name || authorObj.name || authorObj.unique_id || '') : (typeof authorObj === 'string' ? authorObj : ''))
     || strFieldDeep(data, ['author_name']);
   // 标题与正文分开取（旧版把 title 塞进 body，标题位反而是空的）
-  return { media: out, text: makeText({ title: strFieldDeep(data, ['title', 'note_title']), body: strFieldDeep(data, ['desc', 'caption', 'content', 'text']), author }, url) };
+  return { media: out, text: makeText({ title: strFieldDeep(data, ['title', 'note_title']), body: strFieldDeep(data, ['desc', 'caption', 'content', 'text']), author }, url), meta: heatMetaOf(data) };
 }
 
 // ===== 海外三巨头备用通道（TikHub）：YouTube/Instagram/TikTok 平时走 SaverAPI（包月划算），
@@ -6862,7 +6957,7 @@ async function parseTikTokViaTikHub(url) {
   let text = null;
   if (aw) text = makeText({ body: typeof aw.desc === 'string' ? aw.desc : '', author: tAuthor }, url);
   if (!text) text = makeText({ body: strFieldDeep(data, ['desc', 'caption', 'title']), author: tAuthor }, url);
-  return { media, text };
+  return { media, text, meta: heatMetaOf(typeof data !== 'undefined' ? data : null) };
 }
 
 // ---- Instagram（备用）：v2 fetch_post_info 取 media info（video_versions 按面积选最大档，冲 1080p）----
@@ -8027,7 +8122,7 @@ async function parseInstagramViaSession(url) {
   const usr = (node.user && typeof node.user === 'object' ? node.user : null)
     || (node.owner && typeof node.owner === 'object' ? node.owner : null); // ytfix145
   const text = makeText({ body: typeof cap === 'string' ? cap : '', author: usr ? (usr.username || usr.full_name || '') : '' }, url);
-  return { media, text, dashAudio, dashAudioSource: deepAudio ? deepAudio.source : '' };
+  return { media, text, meta: heatMetaOf(node), dashAudio, dashAudioSource: deepAudio ? deepAudio.source : '' };
 }
 
 async function parseInstagramViaTikHub(url) {
@@ -8056,7 +8151,7 @@ async function parseInstagramViaTikHub(url) {
     const seenS = new Set(); const mediaS = out.filter(x => x && x.url && !seenS.has(x.url) && seenS.add(x.url));
     if (!mediaS.length) throw new Error('备用通道没有返回媒体');
     const authorS = stM ? stM[1] : strFieldDeep(data, ['username']);
-    return { media: mediaS, text: makeText({ author: authorS }, url) };
+    return { media: mediaS, text: makeText({ author: authorS }, url), meta: heatMetaOf(data) };
   }
   const data = await tikhub('/api/v1/instagram/v2/fetch_post_info?code_or_url=' + encodeURIComponent(url));
   // ytfix143: 先找轮播父节点,深搜首命中可能是轮播子条目,只剩一张图
@@ -8080,7 +8175,7 @@ async function parseInstagramViaTikHub(url) {
     : (node && typeof node.caption_text === 'string' ? node.caption_text : '');
   const usr = node && ((node.user && typeof node.user === 'object' && node.user) || (node.owner && typeof node.owner === 'object' && node.owner));
   const text = makeText({ body: typeof cap === 'string' && cap ? cap : strFieldDeep(data, ['caption_text', 'caption']), author: (usr && (usr.username || usr.full_name)) || strFieldDeep(data, ['username']) }, url);
-  return { media, text };
+  return { media, text, meta: heatMetaOf(typeof data !== 'undefined' ? data : null) };
 }
 
 // ---- YouTube（备用）：web_v2 get_video_streams 取流信息；只认音画合成档（与付费通道兜底同一条红线）。
@@ -8140,7 +8235,7 @@ async function parseYouTubeViaTikHub(url, farmat) {
     { const cu = await ytBestCover(vid); if (cu) out.push({ url: cu, type: 'image', role: 'cover' }); }
   }
   const text = makeText({ title: strFieldDeep(data, ['title']), author: strFieldDeep(data, ['author', 'channel_name', 'ownerChannelName']) }, url);
-  return { media: out, text };
+  return { media: out, text, meta: heatMetaOf(data) };
 }
 
 // ---- Threads（主通道，ytfix35）：TikHub fetch_post_detail_v2（$0.002/次）返回 IG 同构
@@ -8163,7 +8258,7 @@ async function parseThreadsViaTikHub(url) {
     : (node && typeof node.caption_text === 'string' ? node.caption_text : '');
   const usr = node && ((node.user && typeof node.user === 'object' && node.user) || (node.owner && typeof node.owner === 'object' && node.owner));
   const text = makeText({ body: typeof cap === 'string' && cap ? cap : strFieldDeep(data, ['caption_text', 'caption']), author: (usr && (usr.username || usr.full_name)) || strFieldDeep(data, ['username']) }, url);
-  return { media, text };
+  return { media, text, meta: heatMetaOf(typeof data !== 'undefined' ? data : null) };
 }
 
 async function parseViaTikHubBig3(url, farmat) {
@@ -8346,7 +8441,7 @@ async function parseTelegram(url) {
   const chanObj = deepFind(data, 'channel');
   const author = (chanObj && typeof chanObj === 'object' ? (chanObj.title || chanObj.name || chanObj.username || '') : '')
     || (typeof n.author === 'string' ? n.author : '') || embedAuthor || channel;
-  return { media: out, text: makeText({ body: rawBody, bodyIsHtml: /<[a-z][^>]*>/i.test(rawBody), author }, url) };
+  return { media: out, text: makeText({ body: rawBody, bodyIsHtml: /<[a-z][^>]*>/i.test(rawBody), author }, url), meta: heatMetaOf(data) };
 }
 
 // ---- B站动态（2026-12-07 扩容）：bilibili.com/opus/<id>、t.bilibili.com/<id>。
@@ -8403,7 +8498,7 @@ async function parseBilibiliDynamic(url) {
     if (!body && opusNode.summary && typeof opusNode.summary.text === 'string') body = opusNode.summary.text;
   }
   if (!body) body = strFieldDeep(data, ['text']);
-  return { media: out, text: makeText({ title, body, author }, url) };
+  return { media: out, text: makeText({ title, body, author }, url), meta: heatMetaOf(data) };
 }
 
 // ---- YouTube 社区帖子（2026-12-07 扩容）：youtube.com/post/<id>。
@@ -8468,20 +8563,22 @@ async function parseYouTubePost(url, postId) {
   const postObj = (data && data.post && typeof data.post === 'object') ? data.post : null;
   const author = (postObj && typeof postObj.author_name === 'string' && postObj.author_name.trim()) ? postObj.author_name
     : strFieldDeep(data, ['author_name']) || strFieldDeep(data, ['author', 'channel_name', 'channelName']);
-  return { media: out, text: makeText({ body, author }, url) };
+  return { media: out, text: makeText({ body, author }, url), meta: heatMetaOf(data) };
 }
 
 async function parseViaTikHub(url) {
   let out = [];
   let text = null;
   let noCache = false; // ytfix42: 子解析器完整性标记透传（旧版在此丢弃，残缺照常缓存）
-  const takeSub = (r) => { out = r.media; text = r.text; if (r && r.noCache) noCache = true; };
+  let meta = null; // 热度 meta 透传
+  const takeSub = (r) => { out = r.media; text = r.text; if (r && r.meta) meta = r.meta; if (r && r.noCache) noCache = true; };
   if (/(douyin\.com|iesdouyin\.com)/i.test(url)) {
     const data = await tikhub('/api/v1/douyin/web/fetch_one_video_by_share_url?share_url=' + encodeURIComponent(url));
     out = extractDouyin(data);
     if (!out.length) collectMedia(data, out);
     out = await upgradeDouyinCover(out, url);
     text = douyinText(data, url);
+    meta = heatMetaOf(data);
   } else if (/(xiaohongshu\.com|xhslink\.com|xhslink\.cn|rednote\.com)/i.test(url)) {
     takeSub(await parseXiaohongshu(url));
   } else if (/(kuaishou\.com|gifshow\.com)/i.test(url)) {
@@ -8579,6 +8676,7 @@ async function parseViaTikHub(url) {
       } catch {}
     }
     text = makeText({ body: strField(ksData, ['caption', 'description', 'desc']), author: strField(ksData, ['userName', 'user_name', 'nickname', 'author_name']) }, url);
+    meta = heatMetaOf(ksData);
   } else if (/(bilibili\.com|b23\.tv)/i.test(url)) {
     // 动态（opus / t.bilibili.com 数字帖）走动态提取，其余仍是视频解析（b23 短链在各自函数里跟随跳转后判定）
     if (/opus\/\d{10,}|t\.bilibili\.com\/\d{10,}/i.test(url)) {
@@ -8616,7 +8714,7 @@ async function parseViaTikHub(url) {
   const seen = new Set();
   out = out.filter(x => x && x.url && !seen.has(x.url) && seen.add(x.url));
   if (!out.length || isCoverOnly(out)) throw new Error('解析通道没有返回媒体');
-  return { media: out, text, ...(noCache ? { noCache: true } : {}) };
+  return { media: out, text, meta, ...(noCache ? { noCache: true } : {}) };
 }
 
 // ===== 链接质检：上游偶尔返回签名失效的坏链接，手机下载到的是 "Bad URL hash" 之类的错误文本。
@@ -8956,7 +9054,7 @@ async function parseVimeoPlayer(url) {
   if (vid.pictures && Array.isArray(vid.pictures.sizes)) for (const sz of vid.pictures.sizes) if (sz && typeof sz.link === 'string') vimeoCands.push({ url: sz.link, width: Number(sz.width) || 0, height: Number(sz.height) || 0 });
   const cover = pickBestCover(vimeoCands) || '';
   if (cover && /^https?:\/\//i.test(cover) && cover !== videoItem.url) out.push({ url: cover, type: 'image', role: 'cover' });
-  return { media: out, text: makeText({ title: typeof vid.title === 'string' ? vid.title : '', author: (vid.owner && typeof vid.owner === 'object' && typeof vid.owner.name === 'string') ? vid.owner.name : '' }, url) };
+  return { media: out, text: makeText({ title: typeof vid.title === 'string' ? vid.title : '', author: (vid.owner && typeof vid.owner === 'object' && typeof vid.owner.name === 'string') ? vid.owner.name : '' }, url), meta: heatMetaOf(vid) };
 }
 
 // ===== Twitch 剪辑免费直链（ytfix28）：公开 GQL（网页端公开 Client-Id）拿剪辑的
@@ -8989,7 +9087,7 @@ async function parseTwitchClip(url) {
   const out = [{ url: vu, type: 'video' }];
   if (typeof clip.thumbnailURL === 'string' && /^https?:\/\//i.test(clip.thumbnailURL)) out.push({ url: clip.thumbnailURL, type: 'image', role: 'cover' });
   traceRecord({ platform: 'twitch', stage: 'twitch-clip', ok: true, type: 'video', detail: 'route=clip tiers=' + qs.map(q => q.quality).join(',') + ' dur=' + (clip.durationSeconds || 0) });
-  return { media: out, text: makeText({ title: typeof clip.title === 'string' ? clip.title : '' }, url) };
+  return { media: out, text: makeText({ title: typeof clip.title === 'string' ? clip.title : '' }, url), meta: heatMetaOf(clip) };
 }
 
 // ytfix148: Twitch VOD(twitch.tv/videos/<id>)限长合流。GQL playbackAccessToken ->
@@ -9034,7 +9132,7 @@ async function parseTwitchVod(url) {
   const out = [{ url: hlsProxyUrl({ k: 'twitch', v: top.uri, a: '', w: top.w, h: top.h, dur }), type: 'video', width: top.w, height: top.h }];
   if (typeof vod.previewThumbnailURL === 'string' && /^https?:\/\//i.test(vod.previewThumbnailURL)) out.push({ url: vod.previewThumbnailURL, type: 'image', role: 'cover' });
   traceRecord({ platform: 'twitch', stage: 'twitch-vod', ok: true, type: 'video', w: top.w, h: top.h, rewrite: 'hls-proxy-short', detail: 'route=vod tiers=' + vars.map(x => x.w + 'x' + x.h).join(',') + ' pick=' + top.w + 'x' + top.h + ' estMB=' + Math.round(est(top) / 1048576) + ' dur=' + dur });
-  return { media: out, text: makeText({ title: typeof vod.title === 'string' ? vod.title : '', author: (vod.owner && typeof vod.owner.displayName === 'string') ? vod.owner.displayName : '' }, url) };
+  return { media: out, text: makeText({ title: typeof vod.title === 'string' ? vod.title : '', author: (vod.owner && typeof vod.owner.displayName === 'string') ? vod.owner.displayName : '' }, url), meta: heatMetaOf(vod) };
 }
 
 async function parseMediaCore(url, farmat) {
@@ -9066,7 +9164,7 @@ async function parseMediaCore(url, farmat) {
     if (!/youtube\.com|youtu\.be/i.test(url)) { m = await verifyMedia(m); if (!m.length) throw new Error('付费通道返回的链接已失效'); }
     if (isCoverOnly(m)) throw new Error('付费通道只返回封面');
     console.log('[parse] via=saver ok n=' + m.length, m.map(x => x.type + ':' + x.url.slice(0, 60)).join(' | '));
-    return { media: m, text: r.text, ...(r.noCache ? { noCache: true } : {}) };
+    return { media: m, text: r.text, meta: r.meta || null, ...(r.noCache ? { noCache: true } : {}) };
   };
   const tryBig3 = async () => {
     const r = await parseViaTikHubBig3(url, farmat);
@@ -9074,7 +9172,7 @@ async function parseMediaCore(url, farmat) {
     if (!/(youtube\.com|youtu\.be)/i.test(url)) { m = await verifyMedia(m); if (!m.length) throw new Error('备用通道返回的链接已失效'); }
     if (isCoverOnly(m)) throw new Error('备用通道只返回封面');
     console.log('[parse] via=tikhub-big3 ok n=' + m.length, m.map(x => x.type + ':' + x.url.slice(0, 60)).join(' | '));
-    return { media: m, text: r.text, ...(r.noCache ? { noCache: true } : {}) };
+    return { media: m, text: r.text, meta: r.meta || null, ...(r.noCache ? { noCache: true } : {}) };
   };
   // YouTube 高画质（2026-12-07 新增）：买家选 1080/2160 时先试分离流 + 本站合流代理
   // （1080 AVC / 2160 AV1，都是带声单文件），顺序 TikHub 自适应流 → Innertube——
@@ -9099,13 +9197,13 @@ async function parseMediaCore(url, farmat) {
   if (/vimeo\.com/i.test(url)) {
     try {
       const r = await parseVimeoPlayer(url);
-      if (r) { const mm = await verifyMedia(r.media); if (mm.length && !isCoverOnly(mm)) { console.log('[parse] via=vimeo-player ok n=' + mm.length, mm.map(x => x.type).join(',')); return { media: mm, text: r.text, ...(r.noCache ? { noCache: true } : {}) }; } }
+      if (r) { const mm = await verifyMedia(r.media); if (mm.length && !isCoverOnly(mm)) { console.log('[parse] via=vimeo-player ok n=' + mm.length, mm.map(x => x.type).join(',')); return { media: mm, text: r.text, meta: r.meta || null, ...(r.noCache ? { noCache: true } : {}) }; } }
     } catch (e) { console.log('[parse] via=vimeo-player FAIL', e.message || ''); }
   }
   if (/twitch\.tv/i.test(url)) {
     try {
       const r = (await parseTwitchClip(url)) || (await parseTwitchVod(url)); // ytfix148 VOD 限长
-      if (r) { const mm = await verifyMedia(r.media); if (mm.length && !isCoverOnly(mm)) { console.log('[parse] via=twitch-free ok n=' + mm.length, mm.map(x => x.type).join(',')); return { media: mm, text: r.text, ...(r.noCache ? { noCache: true } : {}) }; } }
+      if (r) { const mm = await verifyMedia(r.media); if (mm.length && !isCoverOnly(mm)) { console.log('[parse] via=twitch-free ok n=' + mm.length, mm.map(x => x.type).join(',')); return { media: mm, text: r.text, meta: r.meta || null, ...(r.noCache ? { noCache: true } : {}) }; } }
     } catch (e) { if (e && e.buyer) throw e; console.log('[parse] via=twitch-free FAIL', e.message || ''); }
   }
   const attempts = [];
@@ -9116,7 +9214,7 @@ async function parseMediaCore(url, farmat) {
       const m = await verifyMedia(r.media);
       if (!m.length || isCoverOnly(m)) throw new Error('IG 会话通道返回的链接已失效');
       console.log('[parse] via=ig-session ok n=' + m.length, m.map(x => x.type + ':' + x.url.slice(0, 60)).join(' | '));
-      return { media: m, text: r.text, ...(r.noCache ? { noCache: true } : {}) };
+      return { media: m, text: r.text, meta: r.meta || null, ...(r.noCache ? { noCache: true } : {}) };
     }, e => { console.log('[parse] via=ig-session FAIL', e.message || ''); }]);
     if (TIKHUB_KEY && BIG3_HOSTS.test(url)) attempts.push(['tikhub-big3', tryBig3, e => { big3Msg = e.message || ''; }]);
     if (SAVER_KEY && SAVER_HOSTS.test(url)) attempts.push(['saver', trySaver, e => { saverMsg = e.message || ''; }]);
@@ -9156,7 +9254,7 @@ async function parseMediaCore(url, farmat) {
     try {
       const r = await parseZhihu(url);
       const mm = await verifyMedia(r.media);
-      if (mm.length && !isCoverOnly(mm)) { console.log('[parse] via=zhihu-zvideo-api ok n=' + mm.length); return { media: mm, text: r.text, ...(r.noCache ? { noCache: true } : {}) }; }
+      if (mm.length && !isCoverOnly(mm)) { console.log('[parse] via=zhihu-zvideo-api ok n=' + mm.length); return { media: mm, text: r.text, meta: r.meta || null, ...(r.noCache ? { noCache: true } : {}) }; }
     } catch (e) { if (e && e.buyer) throw e; console.log('[parse] via=zhihu-zvideo-api FAIL', e.message || ''); }
   }
   // 国内平台 + TikHub 海外平台（Reddit/Lemon8）：先走 TikHub 通道，失败回落
@@ -9171,7 +9269,7 @@ async function parseMediaCore(url, farmat) {
         throw new Error('返回的链接已失效');
       }
       console.log('[parse] via=tikhub ok n=' + m.length, m.map(x => x.type + ':' + x.url.slice(0, 60)).join(' | '));
-      return { media: m, text: r.text, ...(r.noCache ? { noCache: true } : {}) };
+      return { media: m, text: r.text, meta: r.meta || null, ...(r.noCache ? { noCache: true } : {}) };
     }
     catch (e) {
       // ytfix37：带买家引导文案的失败（如微博视频 oid 全路线失败）直接上抛，
@@ -10490,11 +10588,23 @@ function handleIgProxy(req, res, p) {
     if (e0 && e0.file && e0.exp > Date.now() && fs.existsSync(e0.file) && e0.codec !== 'av1' && e0.codec !== 'vp9') {
       (async () => {
         const bytes = e0.bytes || fs.statSync(e0.file).size;
+        // 巡检修复20261221: 含音轨预备缓存直发补 Range(206),与无音轨 serveFile 一致;
+        // 此前整文件200回分段/探活请求,手机断开后 Premature close 被误记 remux 失败。
+        const range = /^bytes=(\d+)-(\d*)$/.exec(String(req.headers.range || ''));
+        let start = 0, end = bytes - 1, status = 200;
+        if (range) { start = Math.min(Number(range[1]), bytes - 1); end = range[2] ? Math.min(Number(range[2]), bytes - 1) : bytes - 1; if (end >= start) status = 206; else { start = 0; end = bytes - 1; } }
+        const headers = { 'Content-Type': 'video/mp4', 'Content-Disposition': 'inline; filename="video.mp4"', 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-store', 'Content-Length': String(end - start + 1) };
+        if (status === 206) headers['Content-Range'] = 'bytes ' + start + '-' + end + '/' + bytes;
         lastIgProxyBytes = { at: new Date().toISOString(), bytes, upstreamLen: bytes, mode: 'prepared-cache:' + (e0.source || 'ig-cdn') + '+audio' };
-        res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Disposition': 'inline; filename="video.mp4"', 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-store', 'Content-Length': String(bytes) });
-        await pipeline(fs.createReadStream(e0.file), res);
+        res.writeHead(status, headers);
+        await pipeline(fs.createReadStream(e0.file, { start, end }), res);
         igProxyOkCount++; clearTimeout(watchdog); finish();
-      })().catch(e => { try { fail('ig prepared serve failed: ' + emsg(e)); } catch {} });
+      })().catch(e => {
+        // 客户端主动断开(探活/取消/分段重试)不是服务器失败,不记 fail 不回502
+        const m = emsg(e);
+        if (/premature close|ECONNRESET|EPIPE|aborted/i.test(m)) { clearTimeout(watchdog); finish(); return; }
+        try { fail('ig prepared serve failed: ' + m); } catch {}
+      });
       return;
     }
     try { igPrepare(p._id, p.v, p.s || '', p.a); } catch {}
@@ -10872,7 +10982,7 @@ const server = http.createServer(async (req, res) => {
       return res.end(abuf);
     }
     if (req.method === 'GET' && u.pathname === '/admin') { res.writeHead(302, { Location: OLD_SITE_BASE + '/admin' }); return res.end(); }
-    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'thin-v16', thin: 1, aio: 1, lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), lastRuns: (Array.isArray(data.runLog) ? data.runLog.slice(0, 5).map(r => ({ ...r, card: maskCardKey(r.card), url: undefined })) : []), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, lastPreview, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, lastIgProxyCodec, lastIgUpstream, lastIgAudio, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, lastImgConvert, lastImgServe, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
+    if (req.method === 'GET' && (u.pathname === '/healthz' || (u.pathname === '/' && (u.searchParams.get('format') === 'json' || (String(req.headers.accept || '').indexOf('application/json') >= 0 && String(req.headers.accept || '').indexOf('text/html') < 0))))) return json(res, 200, { ok: true, build: 'thin-v18', thin: 1, aio: 1, lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), lastRuns: (Array.isArray(data.runLog) ? data.runLog.slice(0, 5).map(r => ({ ...r, card: maskCardKey(r.card), url: undefined })) : []), lastIgVariant, lastParseRewrite, lastDouyinCoverUpgrade, lastPreview, igProxyHitCount, igProxyOkCount, igProxyFailCount, lastIgProxyFail, lastIgProxyBytes, lastIgProxyCodec, lastIgUpstream, lastIgAudio, imgProxyFailCount, lastImgProxyFail, imgProxyHitCount, imgProxyOkCount, lastImgConvert, lastImgServe, service: 'media-saver-card-server', saverApi: !!SAVER_KEY, tikhub: !!TIKHUB_KEY, store: USE_REDIS && redisReady ? 'redis' : 'file' });
     if (req.method === 'GET' && u.pathname === '/') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(homePageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/platforms') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(platformsPageHtml(buyLangOf(req))); }
     if (req.method === 'GET' && u.pathname === '/update') {
@@ -11118,7 +11228,7 @@ const server = http.createServer(async (req, res) => {
         if (!rText.platformCn) rText.platformCn = (PLATFORMS.find(x => x.id === pPlat) || {}).name || '';
         if (!rText.platform) rText.platform = pPlat;
         if (!rText.title) rText.title = String(rText.body || '').split(/\r?\n/)[0].trim() || rText.author || (rText.platformCn ? rText.platformCn + '帖子' : '帖子'); // ytfix147 标题永不空
-        const resp = { ok: true, ui: LU_UI, fileName: luFileName(rText, pPlat), memoText: luMemoText(rText, purl), copyText: luCopyText(rText), media: r.media, platform: pPlat, daysLeft: daysLeftOf(v.card), expiresAt: v.card.expiresAt, text: rText };
+        const resp = { ok: true, ui: LU_UI, fileName: luFileName(rText, pPlat), memoText: luMemoText(rText, purl), copyText: luCopyText(rText), media: r.media, platform: pPlat, daysLeft: daysLeftOf(v.card), expiresAt: v.card.expiresAt, text: rText, meta: r.meta || null };
         return json(res, 200, resp);
       } catch (e) {
         // 解析失败自动记录（断链侦测）：能走到这里的都是真正尝试过解析的失败（通道报错/业务错误/没返回可用媒体/质检全灭）。
